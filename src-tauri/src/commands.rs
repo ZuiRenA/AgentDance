@@ -273,3 +273,14 @@ pub(crate) async fn refresh_provider_models(
     let config = engine.config();
     Ok(agentdance_core::discovery::refresh_provider_models(&config).await)
 }
+
+#[tauri::command]
+pub(crate) fn rename_session(
+    engine: Engine<'_>,
+    session_id: String,
+    title: String,
+) -> CommandResult<Session> {
+    engine
+        .rename_session(&session_id, title)
+        .map_err(error_text)
+}

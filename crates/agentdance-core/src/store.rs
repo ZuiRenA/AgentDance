@@ -102,7 +102,17 @@ impl Store {
         write_json(&self.session_path(&session.id)?, session)
     }
     pub fn delete_session(&self, id: &str) -> Result<()> {
-        Ok(fs::remove_file(self.session_path(id)?)?)
+        let path = self.session_path(id)?;
+        let directory = self
+            .root
+            .join("attachments")
+            .join(Uuid::parse_str(id)?.to_string());
+        match fs::remove_dir_all(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(fs::remove_file(path)?)
     }
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let entries = match fs::read_dir(self.root.join("sessions")) {

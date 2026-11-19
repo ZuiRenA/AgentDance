@@ -152,6 +152,10 @@ pub struct ProviderHealth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkflowEvent {
+    SessionUpdated {
+        session_id: String,
+        title: String,
+    },
     MessageAdded {
         session_id: String,
         message: Message,

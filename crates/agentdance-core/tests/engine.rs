@@ -745,3 +745,149 @@ async fn refresh_merges_live_agy_models_and_ignores_errors() {
         agentdance_core::discovery::discover_provider_models(&config)
     );
 }
+
+#[tokio::test]
+async fn first_message_titles_default_sessions_before_agent_starts() {
+    for default in ["Session 1", "会话 1"] {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+        let session = engine.create_session(default, temp.path().into()).unwrap();
+        let mut events = engine.subscribe();
+        engine
+            .post_message(&session.id, "@codex # Build\n a parser")
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.get_session(&session.id).unwrap().title,
+            "Build a parser"
+        );
+        assert!(
+            matches!(events.try_recv().unwrap(), WorkflowEvent::SessionUpdated { session_id, title } if session_id == session.id && title == "Build a parser")
+        );
+        engine
+            .rename_session(&session.id, "My custom title")
+            .unwrap();
+        engine
+            .post_message(&session.id, "@codex another request")
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.get_session(&session.id).unwrap().title,
+            "My custom title"
+        );
+    }
+}
+
+#[test]
+fn rename_persists_and_emits_update() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let session = engine.create_session("Board", temp.path().into()).unwrap();
+    let mut events = engine.subscribe();
+    let renamed = engine.rename_session(&session.id, "  New title  ").unwrap();
+    assert_eq!(renamed.title, "New title");
+    assert_eq!(engine.get_session(&session.id).unwrap().title, "New title");
+    let event = events.try_recv().unwrap();
+    assert_eq!(
+        serde_json::to_value(&event).unwrap()["type"],
+        "session_updated"
+    );
+    assert!(
+        matches!(event, WorkflowEvent::SessionUpdated { session_id, title } if session_id == session.id && title == "New title")
+    );
+    assert!(engine.rename_session(&session.id, " \n ").is_err());
+    assert_eq!(engine.get_session(&session.id).unwrap().title, "New title");
+}
+
+#[test]
+fn deletion_removes_session_and_attachments() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let session = engine.create_session("Board", temp.path().into()).unwrap();
+    engine
+        .save_attachment(&session.id, "file.txt", b"hello", "text/plain")
+        .unwrap();
+    let directory = temp.path().join("attachments").join(&session.id);
+    assert!(directory.exists());
+    engine.delete_session(&session.id).unwrap();
+    assert!(!directory.exists());
+    assert!(!temp
+        .path()
+        .join("sessions")
+        .join(format!("{}.json", session.id))
+        .exists());
+    assert!(engine.list_sessions().unwrap().is_empty());
+    let session = engine
+        .create_session("No files", temp.path().into())
+        .unwrap();
+    engine.delete_session(&session.id).unwrap();
+}
+
+#[test]
+fn title_derivation_handles_mentions_unicode_and_attachments() {
+    use agentdance_core::board::{derive_session_title, is_default_session_title};
+    for title in [
+        "",
+        " New session ",
+        "新会话",
+        "BOARD",
+        "sEsSiOn 23",
+        "会话 42",
+    ] {
+        assert!(is_default_session_title(title), "{title}");
+    }
+    for title in ["Session notes", "Session 1 draft", "会话 abc", "Custom"] {
+        assert!(!is_default_session_title(title), "{title}");
+    }
+    assert_eq!(
+        derive_session_title("@gemini @codex @claude @all # hello\n world", &[]).as_deref(),
+        Some("hello world")
+    );
+    assert_eq!(
+        derive_session_title(&"界".repeat(29), &[]),
+        Some(format!("{}…", "界".repeat(28)))
+    );
+    assert_eq!(
+        derive_session_title(&"界".repeat(28), &[]),
+        Some("界".repeat(28))
+    );
+    assert_eq!(derive_session_title("@all #", &[]), None);
+    let temp = tempfile::tempdir().unwrap();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let session = engine.create_session("Board", temp.path().into()).unwrap();
+    let file = engine
+        .save_attachment(&session.id, "设计图.png", b"image", "image/png")
+        .unwrap();
+    assert_eq!(
+        derive_session_title("@all", &[file]).as_deref(),
+        Some("设计图.png")
+    );
+}
+
+#[tokio::test]
+async fn pipeline_titles_session_before_agent_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let session = engine.create_session("Board", temp.path().into()).unwrap();
+    let mut events = engine.subscribe();
+    engine
+        .run_pipeline(
+            "second-opinion",
+            "# Plan\n a parser",
+            temp.path().into(),
+            Some(&session.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.get_session(&session.id).unwrap().title,
+        "Plan a parser"
+    );
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        WorkflowEvent::PipelineStarted { .. }
+    ));
+    assert!(
+        matches!(events.try_recv().unwrap(), WorkflowEvent::SessionUpdated { title, .. } if title == "Plan a parser")
+    );
+}

@@ -38,6 +38,7 @@ pub fn run() {
             commands::create_session,
             commands::get_session,
             commands::delete_session,
+            commands::rename_session,
             commands::update_session_workspace,
             commands::post_board_message,
             commands::save_attachment,

@@ -32,6 +32,38 @@ pub fn parse_mentions(text: &str) -> Vec<ProviderKind> {
     result
 }
 
+pub fn is_default_session_title(title: &str) -> bool {
+    static DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:new session|新会话|board|session [0-9]+|会话 [0-9]+)?$").unwrap()
+    });
+    DEFAULT.is_match(title.trim())
+}
+
+pub fn derive_session_title(content: &str, attachments: &[Attachment]) -> Option<String> {
+    static MENTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(^|[^\w@])@(gemini|codex|claude|all)\b").unwrap());
+    let stripped = MENTION.replace_all(content, "$1");
+    let title = stripped
+        .trim_start_matches(|ch: char| ch.is_whitespace() || "#-*>`".contains(ch))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let title = if title.is_empty() {
+        attachments.first()?.name.trim().to_owned()
+    } else {
+        title
+    };
+    if title.is_empty() {
+        return None;
+    }
+    let mut chars = title.chars();
+    let mut title: String = chars.by_ref().take(28).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    Some(title)
+}
+
 pub struct AgentEngine {
     store: Store,
     registry: ProviderRegistry,
@@ -106,6 +138,36 @@ impl AgentEngine {
         self.store.save_session(&session)?;
         Ok(session)
     }
+    pub fn rename_session(&self, id: &str, title: impl Into<String>) -> Result<Session> {
+        let title = title.into().trim().to_owned();
+        anyhow::ensure!(!title.is_empty(), "session title must not be empty");
+        let _guard = self.store.lock_sessions()?;
+        let mut session = self.get_session(id)?;
+        session.title = title.clone();
+        session.updated_at = Utc::now();
+        self.store.save_session(&session)?;
+        self.emit(WorkflowEvent::SessionUpdated {
+            session_id: id.into(),
+            title,
+        });
+        Ok(session)
+    }
+    pub(crate) fn auto_title_session(&self, id: &str, content: &str) -> Result<()> {
+        let _guard = self.store.lock_sessions()?;
+        let mut session = self.get_session(id)?;
+        if is_default_session_title(&session.title) {
+            if let Some(title) = derive_session_title(content, &[]) {
+                session.title = title.clone();
+                session.updated_at = Utc::now();
+                self.store.save_session(&session)?;
+                self.emit(WorkflowEvent::SessionUpdated {
+                    session_id: id.into(),
+                    title,
+                });
+            }
+        }
+        Ok(())
+    }
     pub fn delete_session(&self, id: &str) -> Result<()> {
         let _guard = self.store.lock_sessions()?;
         self.store.delete_session(id)
@@ -118,10 +180,27 @@ impl AgentEngine {
     ) -> Result<Session> {
         let _guard = self.store.lock_sessions()?;
         let mut session = self.get_session(id)?;
+        let title = if is_default_session_title(&session.title) {
+            messages
+                .iter()
+                .find(|message| matches!(message.author, Author::User))
+                .and_then(|message| derive_session_title(&message.content, &message.attachments))
+        } else {
+            None
+        };
+        if let Some(title) = &title {
+            session.title = title.clone();
+        }
         session.messages.extend(messages.iter().cloned());
         session.artifacts.extend(artifacts.iter().cloned());
         session.updated_at = Utc::now();
         self.store.save_session(&session)?;
+        if let Some(title) = title {
+            self.emit(WorkflowEvent::SessionUpdated {
+                session_id: id.into(),
+                title,
+            });
+        }
         for message in messages {
             self.emit(WorkflowEvent::MessageAdded {
                 session_id: session.id.clone(),

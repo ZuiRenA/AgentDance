@@ -72,6 +72,138 @@ const time = (value: string, language: string) =>
 const explain = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
+function SessionRow({
+  session,
+  active,
+  disabled,
+  select,
+  remove,
+  rename,
+}: {
+  session: Session;
+  active: boolean;
+  disabled: boolean;
+  select: () => void;
+  remove: () => void;
+  rename: (title: string) => void;
+}) {
+  const t = useTranslations();
+  const [confirming, setConfirming] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState(session.title);
+  const root = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
+  const editOpen = useRef(false);
+  useEffect(() => {
+    if (!confirming) return;
+    const outside = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setConfirming(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setConfirming(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [confirming]);
+  useEffect(() => {
+    if (editing) {
+      input.current?.focus();
+      input.current?.select();
+    }
+  }, [editing]);
+  function startRename() {
+    if (disabled) return;
+    setConfirming(false);
+    setTitle(session.title);
+    editOpen.current = true;
+    setEditing(true);
+  }
+  function finishRename(save: boolean) {
+    if (!editOpen.current) return;
+    editOpen.current = false;
+    setEditing(false);
+    const next = title.trim();
+    if (save && next && next !== session.title) rename(next);
+  }
+  return (
+    <div ref={root} className={"session-row " + (active ? "active" : "")}>
+      {editing ? (
+        <input
+          ref={input}
+          className="session-title-input"
+          aria-label={t.renameSession}
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          onBlur={() => finishRename(true)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+            if (event.key === "Enter" || event.key === "Escape") {
+              event.preventDefault();
+              finishRename(event.key === "Enter");
+            }
+          }}
+        />
+      ) : (
+        <button
+          className="session-select"
+          aria-current={active ? "true" : undefined}
+          onClick={select}
+        >
+          <MessageSquare size={15} />
+          <span onDoubleClick={startRename}>{session.title}</span>
+          {!confirming && <small>{session.messages.length}</small>}
+        </button>
+      )}
+      {confirming ? (
+        <div className="session-confirm">
+          <button
+            className="confirm-delete"
+            disabled={disabled}
+            onClick={remove}
+          >
+            {t.confirmDeleteAction}
+          </button>
+          <button
+            className="icon-button"
+            title={t.cancelDelete}
+            aria-label={t.cancelDelete}
+            onClick={() => setConfirming(false)}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      ) : (
+        !editing && (
+          <>
+            <button
+              className="icon-button session-rename"
+              title={t.renameSession}
+              aria-label={t.renameSession}
+              disabled={disabled}
+              onClick={startRename}
+            >
+              <Pencil size={14} />
+            </button>
+            <button
+              className="icon-button delete"
+              title={t.deleteSession}
+              aria-label={t.deletePrefix + session.title}
+              disabled={disabled}
+              onClick={() => setConfirming(true)}
+            >
+              <Trash2 size={14} />
+            </button>
+          </>
+        )
+      )}
+    </div>
+  );
+}
+
 function AgentModelSwitcher({
   model,
   catalog,
@@ -500,6 +632,16 @@ function Studio({
       if (disposed) return;
       if ("session_id" in event) {
         const sessionId = event.session_id;
+        if (event.type === "session_updated") {
+          setSessions((current) =>
+            current.map((session) =>
+              session.id === sessionId
+                ? { ...session, title: event.title }
+                : session,
+            ),
+          );
+          return;
+        }
         if (event.type === "message_added" || event.type === "artifact_added") {
           setSessions((current) =>
             current.map((session) => {
@@ -705,16 +847,26 @@ function Studio({
   }
 
   function deleteSession(session: Session) {
-    if (!window.confirm(t.confirmDelete)) return;
     void change(async () => {
       await api.deleteSession(session.id);
+      setAttachmentsBySession((current) => {
+        const next = { ...current };
+        delete next[session.id];
+        return next;
+      });
       setSessions((current) =>
         current.filter((item) => item.id !== session.id),
       );
-      if (activeId === session.id)
-        selectSession(
-          visibleSessions.find((item) => item.id !== session.id)?.id ?? "",
+      if (activeId === session.id) {
+        const index = visibleSessions.findIndex(
+          (item) => item.id === session.id,
         );
+        selectSession(
+          visibleSessions[index + 1]?.id ??
+            visibleSessions[index - 1]?.id ??
+            "",
+        );
+      }
     });
   }
 
@@ -1281,31 +1433,33 @@ function Studio({
             </h2>
             {visibleSessions.length ? (
               visibleSessions.map((session) => (
-                <div
-                  className={
-                    "session-row " + (activeId === session.id ? "active" : "")
-                  }
+                <SessionRow
                   key={session.id}
-                >
-                  <button
-                    className="session-select"
-                    aria-current={activeId === session.id ? "true" : undefined}
-                    onClick={() => selectSession(session.id)}
-                  >
-                    <MessageSquare size={15} />
-                    <span>{session.title}</span>
-                    <small>{session.messages.length}</small>
-                  </button>
-                  <button
-                    className="icon-button delete"
-                    title={t.deleteSession}
-                    aria-label={t.deletePrefix + session.title}
-                    disabled={pending}
-                    onClick={() => deleteSession(session)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
+                  session={session}
+                  active={activeId === session.id}
+                  disabled={pending}
+                  select={() => selectSession(session.id)}
+                  remove={() => deleteSession(session)}
+                  rename={(title) =>
+                    void change(async () => {
+                      const updated = await api.renameSession(
+                        session.id,
+                        title,
+                      );
+                      setSessions((current) =>
+                        current.map((item) =>
+                          item.id === session.id
+                            ? {
+                                ...item,
+                                title: updated.title,
+                                updated_at: updated.updated_at,
+                              }
+                            : item,
+                        ),
+                      );
+                    })
+                  }
+                />
               ))
             ) : (
               <p className="muted">

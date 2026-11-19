@@ -111,7 +111,7 @@ impl AgentEngine {
         });
         let result = async {
             if let Some(session_id) = session_id {
-                self.get_session(session_id)?;
+                self.auto_title_session(session_id, goal)?;
             }
             ensure!(!definition.stages.is_empty(), "pipeline must have a stage");
             let mut stages = HashMap::new();

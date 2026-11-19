@@ -138,6 +138,7 @@ export interface PipelineRun {
 }
 
 export type WorkflowEvent =
+  | { type: "session_updated"; session_id: string; title: string }
   | { type: "message_added"; session_id: string; message: Message }
   | { type: "artifact_added"; session_id: string; artifact: Artifact }
   | {
