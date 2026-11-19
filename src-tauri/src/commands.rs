@@ -244,6 +244,9 @@ pub(crate) async fn open_external_link(target: String) -> CommandResult<()> {
             return Err(format!("File or directory not found: {path}"));
         }
         path
+    } else if let Some(thread_id) = target.strip_prefix("codex://threads/") {
+        let id = uuid::Uuid::parse_str(thread_id).map_err(|_| "Invalid Codex thread ID")?;
+        format!("codex://threads/{id}")
     } else if target.starts_with("https://") || target.starts_with("http://") {
         target
     } else {

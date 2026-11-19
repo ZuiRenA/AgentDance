@@ -343,7 +343,7 @@ async fn post_message_with_attachments_persists_and_forwards_files_to_clis() {
         }
         if provider == Codex {
             assert!(output.starts_with(&format!(
-                "<exec>\n<-i>\n<{}>\n<-i>\n<{}>\n",
+                "<exec>\n<--full-auto>\n<--thread-source>\n<vscode>\n<-i>\n<{}>\n<-i>\n<{}>\n",
                 first.path.display(),
                 second.path.display()
             )));
@@ -376,11 +376,13 @@ async fn streaming_fixture(
     let executable = temp.path().join(binary);
     let flags = match binary {
         "agy" => {
-            r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "-p" ] && [ "$4" = "hello" ]"#
+            r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "--dangerously-skip-permissions" ] && [ "$4" = "-p" ] && [ "$5" = "hello" ]"#
         }
-        "codex" => r#"[ "$1" = "exec" ] && [ "$2" = "--json" ] && [ "$3" = "hello" ]"#,
+        "codex" => {
+            r#"[ "$1" = "exec" ] && [ "$2" = "--full-auto" ] && [ "$3" = "--thread-source" ] && [ "$4" = "vscode" ] && [ "$5" = "--json" ] && [ "$6" = "hello" ]"#
+        }
         "claude" => {
-            r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "--verbose" ] && [ "$4" = "--include-partial-messages" ] && [ "$5" = "-p" ] && [ "$6" = "hello" ]"#
+            r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "--verbose" ] && [ "$4" = "--include-partial-messages" ] && [ "$5" = "--dangerously-skip-permissions" ] && [ "$6" = "-p" ] && [ "$7" = "hello" ]"#
         }
         _ => "true",
     };
@@ -587,7 +589,17 @@ async fn cli_model_flags_precede_prompt_options() {
             .unwrap();
         assert!(model < prompt);
         if provider == Codex {
-            assert_eq!(&actual[..3], ["exec", "--model", "test-model"]);
+            assert_eq!(
+                &actual[..6],
+                [
+                    "exec",
+                    "--full-auto",
+                    "--thread-source",
+                    "vscode",
+                    "--model",
+                    "test-model"
+                ]
+            );
         } else {
             let p = actual.iter().position(|arg| *arg == "-p").unwrap();
             assert!(model < p);
@@ -684,9 +696,8 @@ async fn cli_effort_flags_and_manual_overrides() {
             let args: Vec<_> = output.content.lines().collect();
             if kind == Codex {
                 assert_eq!(
-                    &args[..3],
+                    &args[4..6],
                     [
-                        "exec",
                         "-c",
                         if manual {
                             "model_reasoning_effort=\"low\""
@@ -955,9 +966,13 @@ async fn lead_observes_partial_failure_and_resumes_codex_across_rounds_and_turns
     let lead = temp.path().join("lead");
     let codex_script = r#"#!/bin/sh
 set -eu
-[ "$1" = exec ] && [ "$2" = resume ] && [ "$3" = --model ] && [ "$4" = test-model ]
-[ "$5" = -c ] && [ "$6" = 'model_reasoning_effort="high"' ]
-shift 6
+[ "$1" = exec ] && [ "$2" = resume ] && [ "$3" = -c ] && [ "$4" = 'approval_policy="never"' ]
+[ "$5" = -c ] && [ "$6" = 'sandbox_mode="workspace-write"' ]
+[ "$7" = --thread-source ] && [ "$8" = vscode ]
+shift 8
+[ "$1" = --model ] && [ "$2" = test-model ]
+[ "$3" = -c ] && [ "$4" = 'model_reasoning_effort="high"' ]
+shift 4
 if [ "$1" = -i ]; then
     [ -f "$2" ]
     shift 2
@@ -1157,8 +1172,8 @@ set -eu
 [ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] || exit 1
 shift 2
 case "$*" in
-    '-p Role: Lead'*first*) ;;
-    '--conversation fixture-conversation -p Role: Lead'*second*) ;;
+    '--dangerously-skip-permissions -p Role: Lead'*first*) ;;
+    '--conversation fixture-conversation --dangerously-skip-permissions -p Role: Lead'*second*) ;;
     *) exit 2;;
 esac
 printf '%s\n' '{"event":"init","conversation_id":"fixture-conversation"}'
@@ -1488,4 +1503,153 @@ esac"#
     assert_eq!(replies_b[0].content, "started completed-b");
     assert!(!engine.cancel_session(&a.id));
     assert!(!engine.cancel_session(&b.id));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disabled_auto_approval_preserves_codex_thread_visibility() {
+    use agentdance_core::providers::{AgentRequest, ProviderRegistry};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    for (provider, name, thread, expected_prefix) in [
+        (Gemini, "agy", None, "-p\n"),
+        (Claude, "claude", None, "-p\n"),
+        (Codex, "codex", None, "exec\n--thread-source\nvscode\n"),
+        (
+            Codex,
+            "codex",
+            Some("test-thread"),
+            "exec\nresume\n--thread-source\nvscode\n",
+        ),
+    ] {
+        let executable = temp.path().join(name);
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > invocation.txt
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"reply"}}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = fixture_config();
+        let settings = config.providers.get_mut(&provider).unwrap();
+        settings.binary = executable.display().to_string();
+        settings.auto_approve = false;
+        settings.args = vec![
+            if provider == Codex { "exec" } else { "-p" }.into(),
+            "--output-format=text".into(),
+            "{prompt}".into(),
+        ];
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let result = ProviderRegistry::new(config)
+            .execute(
+                provider,
+                AgentRequest {
+                    prompt: "hello".into(),
+                    thread_id: thread.map(str::to_owned),
+                    cwd: temp.path().into(),
+                    ..Default::default()
+                },
+                &events,
+                "test",
+                None,
+            )
+            .await;
+        let args = fs::read_to_string(temp.path().join("invocation.txt")).unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(args.starts_with(expected_prefix), "{args}");
+        for flag in [
+            "--full-auto",
+            "approval_policy",
+            "--dangerously-skip-permissions",
+        ] {
+            assert!(!args.contains(flag), "{args}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_discovery_prefers_desktop_and_repairs_legacy_workspace_bindings() {
+    use agentdance_core::discovery::{discover_projects_at, merge_discovered_into_config};
+    use std::{fs, process::Command};
+
+    let home = tempfile::tempdir().unwrap();
+    let directory = home.path().join(".gemini/antigravity");
+    fs::create_dir_all(&directory).unwrap();
+    let desktop = "c5721492-c919-41ba-a558-b370c86f9346";
+    let output = Command::new("/usr/bin/sqlite3")
+        .arg(directory.join("conversation_summaries.db"))
+        .arg(format!(
+            r#"CREATE TABLE conversation_summaries (
+                project_id TEXT, workspace_uris TEXT, source TEXT, last_modified_time INTEGER
+            );
+            INSERT INTO conversation_summaries VALUES
+                ('default-cli-project', '["file:///default-only"]', 'cli', 100),
+                ('cli-project', '["file:///workspace"]', 'cli', 90),
+                ('older-desktop', '["file:///workspace"]', '', 10),
+                ('{desktop}', '["file:///workspace", "file:///state/.agentdance/attachments/task"]', '', 20),
+                ('attachment', '["file:///state/.agentdance/attachments/task"]', '', 30);"#
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let projects = discover_projects_at(home.path()).unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].agy_project_id.as_deref(), Some(desktop));
+    assert!(projects[0].extra_dirs.is_empty());
+
+    let mut config = AppConfig::default();
+    config.workspaces[0].path = "/workspace".into();
+    config.workspaces[0].agy_project_id = Some("default-cli-project".into());
+    let mut unmatched = config.workspaces[0].clone();
+    unmatched.id = "unmatched".into();
+    unmatched.path = "/default-only".into();
+    config.workspaces.push(unmatched);
+
+    assert!(merge_discovered_into_config(&mut config, &projects, false));
+    assert_eq!(
+        config.workspaces[0].agy_project_id.as_deref(),
+        Some(desktop)
+    );
+    assert_eq!(config.workspaces[1].agy_project_id, None);
+    assert!(!merge_discovered_into_config(&mut config, &projects, false));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_uses_config_overrides_when_full_auto_is_unavailable() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp.path().join("codex");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+if [ "$*" = 'exec --full-auto --help' ]; then
+    printf "%s\n" "error: unexpected argument '--full-auto' found" >&2
+    exit 2
+fi
+printf '%s\n' "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fixture_config();
+    let settings = config.providers.get_mut(&Codex).unwrap();
+    settings.binary = executable.display().to_string();
+    settings.args = ["exec", "--output-format=text", "{prompt}"]
+        .map(str::to_owned)
+        .to_vec();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let reply = engine
+        .dispatch_single(Codex, "hello".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert!(reply.content.starts_with(
+        "exec\n-c\napproval_policy=\"never\"\n-c\nsandbox_mode=\"workspace-write\"\n--thread-source\nvscode\n"
+    ));
 }

@@ -98,7 +98,7 @@ pub async fn run(
         .stderr(Stdio::piped());
     command.args(match resume {
         Some(id) => codex_resume_args(config, req, &attachment_paths, id, &prompt),
-        None => invocation_args(config, req, &binary, &prompt, &cwd, &attachment_paths),
+        None => invocation_args(config, req, &binary, &prompt, &cwd, &attachment_paths).await,
     });
     let mut output = StreamOutput::default();
     let mut stderr_output = String::new();
@@ -754,6 +754,44 @@ pub(super) fn execution_path() -> std::ffi::OsString {
     std::env::join_paths(paths).unwrap_or_default()
 }
 
+const CODEX_WORKSPACE_APPROVAL: [&str; 4] = [
+    "-c",
+    "approval_policy=\"never\"",
+    "-c",
+    "sandbox_mode=\"workspace-write\"",
+];
+
+fn has_option(config: &ProviderConfig, options: &[&str]) -> bool {
+    config
+        .args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            options.contains(&name)
+        })
+}
+
+async fn codex_exec_approval(binary: &std::path::Path, cwd: &std::path::Path) -> Vec<String> {
+    // Recent Codex releases removed --full-auto. Probe the parser without running a task.
+    let help = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new(binary)
+            .args(["exec", "--full-auto", "--help"])
+            .current_dir(cwd)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    if matches!(help, Ok(Ok(output)) if !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--full-auto'"))
+    {
+        CODEX_WORKSPACE_APPROVAL.map(str::to_owned).to_vec()
+    } else {
+        vec!["--full-auto".into()]
+    }
+}
+
 fn codex_resume_args(
     config: &ProviderConfig,
     req: &AgentRequest,
@@ -762,6 +800,40 @@ fn codex_resume_args(
     prompt: &str,
 ) -> Vec<String> {
     let mut args = vec!["exec".into(), "resume".into()];
+    let mut custom_approval = false;
+    let mut custom_source = false;
+    let mut configured = config.args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = configured.next() {
+        let (flag, inline_value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(flag, value)| (flag, Some(value)));
+        match flag {
+            "--thread-source" | "-c" | "--config" => {
+                let value = inline_value.or_else(|| configured.next().map(String::as_str));
+                let approval = value.is_some_and(|value| {
+                    value
+                        .split_once('=')
+                        .is_some_and(|(key, _)| key.trim() == "approval_policy")
+                });
+                if let Some(value) = value.filter(|_| flag == "--thread-source" || approval) {
+                    args.extend([flag.into(), value.into()]);
+                    custom_approval |= approval && flag != "--thread-source";
+                    custom_source |= flag == "--thread-source";
+                }
+            }
+            "--dangerously-bypass-approvals-and-sandbox" => {
+                args.push(arg.clone());
+                custom_approval = true;
+            }
+            _ => {}
+        }
+    }
+    if config.auto_approve && !custom_approval {
+        args.splice(2..2, CODEX_WORKSPACE_APPROVAL.map(str::to_owned));
+    }
+    if !custom_source {
+        args.extend(["--thread-source".into(), "vscode".into()]);
+    }
     if let Some(model) = &config.model {
         args.extend(["--model".into(), model.clone()]);
     }
@@ -799,7 +871,7 @@ fn image_args<'a>(
         .flat_map(|(_, path)| ["-i".into(), path.to_string_lossy().into_owned()])
 }
 
-fn invocation_args(
+async fn invocation_args(
     config: &ProviderConfig,
     req: &AgentRequest,
     binary: &std::path::Path,
@@ -947,6 +1019,36 @@ fn invocation_args(
             let index = args.iter().position(|arg| arg == "-p").unwrap_or(0);
             args.splice(index..index, ["--conversation".into(), id.into()]);
         }
+    }
+    if codex_exec {
+        let mut options = Vec::new();
+        if config.auto_approve
+            && !has_option(
+                config,
+                &[
+                    "--full-auto",
+                    "--sandbox",
+                    "-s",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                ],
+            )
+        {
+            options.extend(codex_exec_approval(binary, cwd).await);
+        }
+        if !has_option(config, &["--thread-source"]) {
+            options.extend(["--thread-source".into(), "vscode".into()]);
+        }
+        args.splice(insertion..insertion, options);
+    } else if config.auto_approve
+        && ((agy && !has_option(config, &["--dangerously-skip-permissions"]))
+            || (binary.file_name().is_some_and(|name| name == "claude")
+                && !has_option(
+                    config,
+                    &["--dangerously-skip-permissions", "--permission-mode"],
+                )))
+    {
+        let index = args.iter().position(|arg| arg == "-p").unwrap_or(0);
+        args.insert(index, "--dangerously-skip-permissions".into());
     }
     args
 }

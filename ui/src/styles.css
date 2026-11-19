@@ -1067,6 +1067,11 @@ pre {
   align-items: center;
   gap: 7px;
 }
+.provider-auto-approve {
+  display: flex;
+  margin-top: 9px;
+  white-space: normal;
+}
 .provider-fields {
   display: grid;
   grid-template-columns: 1fr 135px;
@@ -2009,7 +2014,6 @@ pre {
 
 .delegate-card .delegate-task {
   margin: 8px 0 0;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

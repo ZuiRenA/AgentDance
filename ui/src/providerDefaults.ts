@@ -10,6 +10,7 @@ export function defaultProvider(provider: Provider): ProviderConfig {
     model: null,
     reasoning_effort: null,
     enabled: true,
+    auto_approve: true,
     timeout_secs: 300,
   };
 }

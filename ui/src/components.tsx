@@ -778,6 +778,16 @@ export function Settings({
                     />
                   </label>
                 </div>
+                <label className="switch provider-auto-approve">
+                  <input
+                    type="checkbox"
+                    checked={fields.auto_approve}
+                    onChange={(event) =>
+                      patch(provider, { auto_approve: event.target.checked })
+                    }
+                  />
+                  {t.autoApprove}
+                </label>
                 {provider === "gemini" &&
                   presets.map((preset) => (
                     <button

@@ -13,7 +13,13 @@ pub struct ProviderConfig {
     /// Inactivity timeout in seconds; zero disables the watchdog.
     pub timeout_secs: u64,
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_approve: bool,
 }
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -87,6 +93,7 @@ impl Default for AppConfig {
                         reasoning_effort: None,
                         timeout_secs: 600,
                         enabled: true,
+                        auto_approve: true,
                     },
                 )
             })

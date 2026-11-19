@@ -54,6 +54,7 @@ export interface ProviderConfig {
   reasoning_effort: string | null;
   timeout_secs: number;
   enabled: boolean;
+  auto_approve: boolean;
 }
 
 export type ThemeMode = "system" | "dark" | "light";

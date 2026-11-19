@@ -7,6 +7,8 @@ use std::{
     process::Command,
 };
 
+const DEFAULT_AGY_CLI_PROJECT: &str = "default-cli-project";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredProject {
     pub name: String,
@@ -94,13 +96,27 @@ pub fn parse_agy_projects(json: &str) -> Result<Vec<DiscoveredProject>> {
     let rows: Vec<Row> = serde_json::from_str(json)?;
     let mut projects = Vec::new();
     for row in rows {
-        if row.project_id.is_empty() || row.project_id == "outside-of-project" {
+        if matches!(
+            row.project_id.as_str(),
+            "" | "outside-of-project" | DEFAULT_AGY_CLI_PROJECT
+        ) {
             continue;
         }
         let Ok(uris) = serde_json::from_str::<Vec<String>>(&row.workspace_uris) else {
             continue;
         };
-        let paths: Vec<_> = uris.iter().filter_map(|uri| decode_uri(uri)).collect();
+        let paths: Vec<_> = uris
+            .iter()
+            .filter_map(|uri| decode_uri(uri))
+            .filter(|path| {
+                !path
+                    .components()
+                    .zip(path.components().skip(1))
+                    .any(|(parent, child)| {
+                        parent.as_os_str() == ".agentdance" && child.as_os_str() == "attachments"
+                    })
+            })
+            .collect();
         if let Some(path) = paths.first() {
             projects.push(DiscoveredProject {
                 name: basename(path),
@@ -136,7 +152,8 @@ pub fn merge_projects(
             if project.codex_project_id.is_some() && project.name != basename(&project.path) {
                 existing.name = project.name.clone();
             }
-            if project.agy_project_id.is_some() {
+            // AGY rows arrive in preference order. Keep the first binding.
+            if existing.agy_project_id.is_none() {
                 existing.agy_project_id = project.agy_project_id;
             }
             if project.codex_project_id.is_some() {
@@ -159,7 +176,18 @@ pub fn merge_discovered_into_config(
     import_new: bool,
 ) -> bool {
     let before = config.workspaces.clone();
-    for project in merge_projects(discovered.iter().cloned()) {
+    for workspace in &mut config.workspaces {
+        if workspace.agy_project_id.as_deref() == Some(DEFAULT_AGY_CLI_PROJECT) {
+            workspace.agy_project_id = None;
+        }
+    }
+    let discovered = discovered.iter().cloned().map(|mut project| {
+        if project.agy_project_id.as_deref() == Some(DEFAULT_AGY_CLI_PROJECT) {
+            project.agy_project_id = None;
+        }
+        project
+    });
+    for project in merge_projects(discovered) {
         if let Some(workspace) = config
             .workspaces
             .iter_mut()
@@ -193,6 +221,10 @@ pub fn discover_projects() -> Result<Vec<DiscoveredProject>> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Ok(Vec::new());
     };
+    discover_projects_at(&home)
+}
+
+pub fn discover_projects_at(home: &Path) -> Result<Vec<DiscoveredProject>> {
     let mut projects = Vec::new();
     let codex = home.join(".codex/.codex-global-state.json");
     if codex.exists() {
@@ -200,7 +232,17 @@ pub fn discover_projects() -> Result<Vec<DiscoveredProject>> {
     }
     let agy = home.join(".gemini/antigravity/conversation_summaries.db");
     if agy.exists() {
-        let output = Command::new("/usr/bin/sqlite3").args(["-readonly", "-json"]).arg(agy).arg("SELECT DISTINCT project_id, workspace_uris FROM conversation_summaries WHERE project_id != '' AND project_id != 'outside-of-project' AND workspace_uris != '';").output().context("reading AGY projects")?;
+        let output = Command::new("/usr/bin/sqlite3")
+            .args(["-readonly", "-json"])
+            .arg(agy)
+            .arg(
+                "SELECT project_id, workspace_uris FROM conversation_summaries
+                 WHERE project_id NOT IN ('', 'outside-of-project', 'default-cli-project')
+                   AND workspace_uris != ''
+                 ORDER BY CASE WHEN source = '' THEN 0 ELSE 1 END, last_modified_time DESC;",
+            )
+            .output()
+            .context("reading AGY projects")?;
         anyhow::ensure!(
             output.status.success(),
             "AGY project query failed: {}",

@@ -112,13 +112,7 @@ function inline(text: string) {
       const link = part.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (link) {
         const [, label, url] = link;
-        const thread = url.match(codexThread);
-        if (thread?.[0] === url) {
-          return (
-            <ThreadPill key={key} value={url} id={thread[1]} label={label} />
-          );
-        }
-        if (url.startsWith("codex:"))
+        if (url.startsWith("codex:") && url.match(codexThread)?.[0] !== url)
           return <Fragment key={key}>{part}</Fragment>;
         if (url.startsWith("file://") || url.startsWith("/")) {
           const fragment = url.match(/#L(\d+)(?:-L?(\d+))?$/);
@@ -248,7 +242,9 @@ function DelegationBlock({ text, label }: { text: string; label: string }) {
                 />
               )}
             </div>
-            <p className="delegate-task">{inline(task)}</p>
+            <div className="delegate-task">
+              <Markdown content={task} allowDelegation={false} />
+            </div>
           </section>
         );
       })}
@@ -256,7 +252,13 @@ function DelegationBlock({ text, label }: { text: string; label: string }) {
   );
 }
 
-export function Markdown({ content }: { content: string }) {
+export function Markdown({
+  content,
+  allowDelegation = true,
+}: {
+  content: string;
+  allowDelegation?: boolean;
+}) {
   const t = useTranslations();
   const lines = content.split(/\r?\n/);
   const blocks = [];
@@ -275,7 +277,7 @@ export function Markdown({ content }: { content: string }) {
       const label = opening[1].trim();
       const text = code.join("\n");
       blocks.push(
-        /^(?:json\s+)?delegate$/i.test(label) ? (
+        allowDelegation && /^(?:json\s+)?delegate$/i.test(label) ? (
           <DelegationBlock key={key} text={text} label={label} />
         ) : (
           <CodeBlock key={key} text={text} label={label || t.code} />
