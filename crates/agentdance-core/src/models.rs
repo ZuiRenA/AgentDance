@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{collections::HashMap, fmt, path::PathBuf, str::FromStr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +130,8 @@ pub struct Session {
     pub workspace_path: PathBuf,
     pub messages: Vec<Message>,
     pub artifacts: Vec<Artifact>,
+    #[serde(default)]
+    pub provider_threads: HashMap<ProviderKind, String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -166,6 +168,11 @@ pub enum WorkflowEvent {
         role: Option<String>,
     },
     AgentChunk {
+        session_id: String,
+        provider: ProviderKind,
+        chunk: String,
+    },
+    AgentThinking {
         session_id: String,
         provider: ProviderKind,
         chunk: String,

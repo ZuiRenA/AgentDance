@@ -1943,3 +1943,76 @@ pre {
   background: var(--danger);
   color: white;
 }
+
+.thinking.live {
+  opacity: 1;
+}
+
+.thinking pre {
+  max-height: 16rem;
+  overflow: auto;
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.82rem;
+}
+
+.delegation-list {
+  display: grid;
+  gap: 8px;
+  margin-block: 10px;
+  min-width: 0;
+}
+
+.delegate-card {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+
+.delegate-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.delegate-role,
+.md-thread-link {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 0.8em;
+}
+
+.delegate-role {
+  color: var(--text-muted);
+}
+
+.md-thread-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--accent);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: baseline;
+}
+
+.md-thread-link svg {
+  flex: none;
+}
+
+.delegate-card .delegate-task {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.delegate-invalid {
+  color: var(--text-muted);
+}

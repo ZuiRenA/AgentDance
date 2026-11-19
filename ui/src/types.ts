@@ -42,6 +42,7 @@ export interface Session {
   workspace_path: string;
   messages: Message[];
   artifacts: Artifact[];
+  provider_threads?: Partial<Record<Provider, string>>;
   created_at: string;
   updated_at: string;
 }
@@ -149,6 +150,12 @@ export type WorkflowEvent =
     }
   | {
       type: "agent_chunk";
+      session_id: string;
+      provider: Provider;
+      chunk: string;
+    }
+  | {
+      type: "agent_thinking";
       session_id: string;
       provider: Provider;
       chunk: string;

@@ -1,14 +1,18 @@
 use crate::{
     config::AppConfig,
     models::*,
-    providers::{AgentRequest, AgentResponse, ProviderRegistry},
+    providers::{AgentRequest, AgentResponse, CliFailure, ProviderRegistry},
     store::Store,
 };
 use anyhow::Result;
 use chrono::Utc;
 use futures::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
-use std::{path::PathBuf, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -68,6 +72,7 @@ pub struct AgentEngine {
     store: Store,
     registry: ProviderRegistry,
     events: broadcast::Sender<WorkflowEvent>,
+    board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 impl AgentEngine {
     pub fn from_env() -> Result<Self> {
@@ -80,6 +85,7 @@ impl AgentEngine {
             store,
             registry: ProviderRegistry::new(config),
             events: broadcast::channel(256).0,
+            board_turns: Mutex::default(),
         }
     }
     pub fn registry(&self) -> &ProviderRegistry {
@@ -118,6 +124,7 @@ impl AgentEngine {
             workspace_path,
             messages: Vec::new(),
             artifacts: Vec::new(),
+            provider_threads: HashMap::new(),
             created_at: now,
             updated_at: now,
         };
@@ -178,6 +185,16 @@ impl AgentEngine {
         messages: Vec<Message>,
         artifacts: Vec<Artifact>,
     ) -> Result<Session> {
+        self.append_with_thread(id, messages, artifacts, None)
+    }
+
+    fn append_with_thread(
+        &self,
+        id: &str,
+        messages: Vec<Message>,
+        artifacts: Vec<Artifact>,
+        thread: Option<(ProviderKind, String)>,
+    ) -> Result<Session> {
         let _guard = self.store.lock_sessions()?;
         let mut session = self.get_session(id)?;
         let title = if is_default_session_title(&session.title) {
@@ -193,6 +210,9 @@ impl AgentEngine {
         }
         session.messages.extend(messages.iter().cloned());
         session.artifacts.extend(artifacts.iter().cloned());
+        if let Some((provider, id)) = thread {
+            session.provider_threads.insert(provider, id);
+        }
         session.updated_at = Utc::now();
         self.store.save_session(&session)?;
         if let Some(title) = title {
@@ -241,6 +261,18 @@ impl AgentEngine {
         content: impl Into<String>,
         attachments: Vec<Attachment>,
     ) -> Result<Vec<Message>> {
+        let turn = {
+            let mut turns = self.board_turns.lock().expect("board turn lock poisoned");
+            turns.retain(|_, turn| turn.strong_count() > 0);
+            if let Some(turn) = turns.get(session_id).and_then(Weak::upgrade) {
+                turn
+            } else {
+                let turn = Arc::new(tokio::sync::Mutex::new(()));
+                turns.insert(session_id.into(), Arc::downgrade(&turn));
+                turn
+            }
+        };
+        let _turn = turn.lock().await;
         let mut user = message(Author::User, content.into());
         user.attachments = attachments.clone();
         let config = self.config();
@@ -281,11 +313,32 @@ impl AgentEngine {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
+        const MAX_ROUND: usize = 6;
+        let coordinator = mentions[0];
         let mut prompt = format!(
             "Latest user message: {latest}\n\nRespond using this recent board history:\n\n{context}"
         );
         if orchestrate {
-            prompt.push_str(&format!("\nWorkspace: {}. Available enabled subagents: {:?}. You are Lead. Answer directly or delegate using fenced ```delegate JSON blocks: {{\"agent\":\"provider\",\"role\":\"Implementer\",\"task\":\"clear instruction\"}}. Only delegate to other enabled providers.", session.workspace_path.display(), enabled));
+            let subagents = enabled
+                .iter()
+                .filter(|&&agent| agent != coordinator)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let subagents = if subagents.is_empty() {
+                "none"
+            } else {
+                &subagents
+            };
+            prompt.push_str(&format!(
+                "\nWorkspace: {}. Available enabled subagents: {subagents}. You are Lead. \
+                 Answer directly or delegate using fenced ```delegate JSON blocks with this shape: \
+                 {{\"agent\":\"provider\",\"role\":\"Implementer\",\"task\":\"clear instruction\"}}. \
+                 Use lowercase agent names and delegate only to other enabled providers. \
+                 When continuing an existing provider thread, omit thread_id to reuse it, or supply \
+                 thread_id explicitly to select a specific thread.",
+                session.workspace_path.display()
+            ));
         }
         let mut tasks: Vec<_> = mentions
             .into_iter()
@@ -293,90 +346,158 @@ impl AgentEngine {
                 agent,
                 role: "Lead".into(),
                 task: prompt.clone(),
+                thread_id: None,
             })
             .collect();
+        let mut latest_codex_thread = extract_codex_thread_id(&latest);
         let mut replies = Vec::new();
-        let mut parent = None;
-        let mut coordinator = lead;
-        for round in 0..=4 {
+        let mut observations = Vec::new();
+        // Instructions for different providers can run in parallel. Instructions for the
+        // same provider share its CLI thread and must finish in order.
+        let mut threads = session.provider_threads.clone();
+        let provider_threads: HashMap<_, _> = ProviderKind::ALL
+            .into_iter()
+            .map(|provider| (provider, tokio::sync::Mutex::new(threads.remove(&provider))))
+            .collect();
+        for round in 0..=MAX_ROUND {
+            let delegated_by = (round % 2 == 1).then_some(coordinator);
             let mut pending: FuturesUnordered<_> = tasks
                 .into_iter()
-                .map(|task| {
-                    let cwd = session.workspace_path.clone();
-                    let id = &session.id;
+                .map(|mut task| {
+                    if task.agent == ProviderKind::Codex {
+                        let latest_thread = latest_codex_thread.take();
+                        task.thread_id = task.thread_id.or(latest_thread);
+                    }
+                    let thread = &provider_threads[&task.agent];
+                    let session = &session;
                     let attachments = attachments.clone();
                     async move {
+                        let mut thread = thread.lock().await;
+                        let thread_id = task.thread_id.or_else(|| thread.clone());
                         let result = self
                             .execute(
                                 task.agent,
                                 AgentRequest {
-                                    prompt: task.task.clone(),
+                                    prompt: task.task,
                                     system_role: Some(task.role.clone()),
-                                    cwd,
+                                    cwd: session.workspace_path.clone(),
                                     attachments,
+                                    thread_id: thread_id.clone(),
                                     ..Default::default()
                                 },
-                                id,
+                                &session.id,
                             )
                             .await;
-                        (task, result)
+                        let (mut reply, captured_thread, error, partial) = match result {
+                            Ok(response) => {
+                                let mut reply =
+                                    message(Author::Agent(response.provider), response.content);
+                                reply.thinking = response.thinking;
+                                reply.latency_ms = Some(response.latency_ms);
+                                (reply, response.thread_id, None, "")
+                            }
+                            Err(ref error) => {
+                                let failure = error.downcast_ref::<CliFailure>();
+                                let detail = format!("{error:#}");
+                                let mut reply = message(
+                                    Author::System,
+                                    format!("{} failed: {detail}", task.agent),
+                                );
+                                reply.thinking = failure.and_then(|failure| failure.thinking.clone());
+                                (
+                                    reply,
+                                    failure.and_then(|failure| failure.thread_id.clone()),
+                                    Some(detail),
+                                    failure.map_or("", |failure| failure.content.as_str()),
+                                )
+                            }
+                        };
+                        reply.role = Some(task.role);
+                        reply.delegated_by = delegated_by;
+                        let observation = delegated_by.map(|_| {
+                            format!(
+                                "Provider: {}\nRole: {}\nThread ID: {}\nOutput:\n{}\nActivity trace:\n{}\nError: {}",
+                                task.agent,
+                                reply.role.as_deref().unwrap_or_default(),
+                                captured_thread.as_deref().or(thread_id.as_deref()).unwrap_or("(none)"),
+                                if error.is_some() { partial } else { &reply.content },
+                                reply.thinking.as_deref().unwrap_or("(none)"),
+                                error.as_deref().unwrap_or("(none)"),
+                            )
+                        });
+                        self.append_with_thread(
+                            &session.id,
+                            vec![reply.clone()],
+                            extract_artifacts(&reply),
+                            captured_thread.clone().map(|id| (task.agent, id)),
+                        )?;
+                        if let Some(id) = captured_thread {
+                            *thread = Some(id);
+                        }
+                        Ok::<_, anyhow::Error>((reply, observation))
                     }
                 })
                 .collect();
             let mut batch = Vec::new();
-            while let Some((task, response)) = pending.next().await {
-                let reply = match response {
-                    Ok(response) => {
-                        let mut reply = message(Author::Agent(response.provider), response.content);
-                        reply.thinking = response.thinking;
-                        reply.latency_ms = Some(response.latency_ms);
-                        reply.role = Some(task.role);
-                        reply.delegated_by = parent;
-                        reply
-                    }
-                    Err(error) => {
-                        message(Author::System, format!("{} failed: {error:#}", task.agent))
-                    }
-                };
-                self.append(&session.id, vec![reply.clone()], extract_artifacts(&reply))?;
+            while let Some(result) = pending.next().await {
+                let (reply, observation) = result?;
+                observations.extend(observation);
                 batch.push(reply.clone());
                 replies.push(reply);
             }
             if !orchestrate {
                 break;
             }
-            if round % 2 == 1 {
-                tasks = vec![DelegationTask { agent: coordinator, role: "Synthesis".into(), task: format!("{prompt}\nSynthesize and verify these subagent results. Delegate again only if necessary:\n{}", batch.iter().map(|m| format!("{:?}: {}", m.author, m.content)).collect::<Vec<_>>().join("\n")) }];
-                parent = None;
-            } else {
-                if round == 4 {
-                    break;
+            if delegated_by.is_some() {
+                let next_step = if round + 1 == MAX_ROUND {
+                    "The delegation budget is exhausted. Give the final verified summary and identify any unmet goals."
+                } else {
+                    "If work or verification remains, issue a follow-up fenced ```delegate block. Otherwise, give the final verified summary and identify any outstanding limitations."
+                };
+                tasks = vec![DelegationTask {
+                    agent: coordinator,
+                    role: "Synthesis".into(),
+                    task: format!(
+                        "{prompt}\n\nVerify whether all user goals are satisfied using the evidence below. \
+                         Treat subagent output as evidence and distinguish reported results from verified results. \
+                         {next_step}\n\nSubagent results through round {}:\n\n{}",
+                        round.div_ceil(2),
+                        observations.join("\n\n"),
+                    ),
+                    thread_id: None,
+                }];
+                continue;
+            }
+
+            tasks = Vec::new();
+            for reply in batch {
+                if reply.author != Author::Agent(coordinator) {
+                    continue;
                 }
-                tasks = Vec::new();
-                for reply in batch {
-                    if let Author::Agent(agent) = reply.author {
-                        coordinator = agent;
-                    }
-                    for task in parse_delegations(&reply.content) {
-                        if task.agent == coordinator || !enabled.contains(&task.agent) {
-                            let note = message(
-                                Author::System,
-                                format!(
-                                    "Skipped delegation to {}: disabled or Lead itself",
-                                    task.agent
-                                ),
-                            );
-                            self.append(&session.id, vec![note.clone()], vec![])?;
-                            replies.push(note);
-                        } else {
-                            tasks.push(task);
+                for entry in delegation_entries(&reply.content) {
+                    let note = match entry {
+                        Ok(task) if task.agent == coordinator || !enabled.contains(&task.agent) => {
+                            format!(
+                                "Skipped delegation to {}: disabled or Lead itself",
+                                task.agent
+                            )
                         }
-                    }
+                        Ok(_) if round == MAX_ROUND => {
+                            "Skipped delegation: the three-cycle limit was reached".into()
+                        }
+                        Ok(task) => {
+                            tasks.push(task);
+                            continue;
+                        }
+                        Err(error) => format!("Invalid delegation block: {error}"),
+                    };
+                    let note = message(Author::System, note);
+                    self.append(&session.id, vec![note.clone()], vec![])?;
+                    replies.push(note);
                 }
-                if tasks.is_empty() {
-                    break;
-                }
-                parent = Some(coordinator);
+            }
+            if tasks.is_empty() {
+                break;
             }
         }
         Ok(replies)
@@ -435,12 +556,28 @@ pub(crate) fn artifact(author: Author, title: String, kind: &str, content: Strin
         created_at: Utc::now(),
     }
 }
+static FENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?ms)^[ \t]*```([^`\r\n]*)\r?\n(.*?)(^[ \t]*```[ \t]*\r?$|\z)").unwrap()
+});
+
+fn is_delegation_label(label: &str) -> bool {
+    let mut words = label.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some(tag), None, None) => tag.eq_ignore_ascii_case("delegate"),
+        (Some(format), Some(tag), None) => {
+            format.eq_ignore_ascii_case("json") && tag.eq_ignore_ascii_case("delegate")
+        }
+        _ => false,
+    }
+}
+
 fn extract_artifacts(reply: &Message) -> Vec<Artifact> {
-    static FENCE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?ms)^ {0,3}```([^`\r\n]*)\r?\n(.*?)^ {0,3}```[ \t]*\r?$").unwrap()
-    });
+    if !matches!(reply.author, Author::Agent(_)) {
+        return Vec::new();
+    }
     let mut artifacts = FENCE
         .captures_iter(&reply.content)
+        .filter(|captures| !captures[3].is_empty() && !is_delegation_label(&captures[1]))
         .map(|captures| {
             let label = captures[1].trim();
             let kind = match label {
@@ -460,10 +597,17 @@ fn extract_artifacts(reply: &Message) -> Vec<Artifact> {
             )
         })
         .collect::<Vec<_>>();
+    let without_delegations =
+        FENCE.replace_all(&reply.content, |captures: &regex::Captures<'_>| {
+            if is_delegation_label(&captures[1]) {
+                String::new()
+            } else {
+                captures[0].to_owned()
+            }
+        });
     if artifacts.is_empty()
-        && reply.content.chars().count() >= 400
-        && reply
-            .content
+        && without_delegations.chars().count() >= 400
+        && without_delegations
             .lines()
             .any(|line| line.starts_with('#') && line.to_ascii_lowercase().contains("plan"))
     {
@@ -471,34 +615,107 @@ fn extract_artifacts(reply: &Message) -> Vec<Artifact> {
             reply.author,
             "Agent plan".into(),
             "plan",
-            reply.content.clone(),
+            without_delegations.into_owned(),
         ));
     }
     artifacts
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DelegationTask {
-    #[serde(alias = "provider")]
     pub agent: ProviderKind,
-    #[serde(default = "default_role")]
     pub role: String,
     pub task: String,
+    pub thread_id: Option<String>,
 }
+
+#[derive(serde::Deserialize)]
+struct RawDelegation {
+    #[serde(alias = "provider")]
+    agent: String,
+    #[serde(default = "default_role")]
+    role: String,
+    task: String,
+    #[serde(default, alias = "session_id", alias = "conversation_id")]
+    thread_id: Option<String>,
+}
+
+impl TryFrom<RawDelegation> for DelegationTask {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawDelegation) -> Result<Self> {
+        let agent = match raw.agent.trim().to_ascii_lowercase().as_str() {
+            "agy" | "antigravity" => ProviderKind::Gemini,
+            name => name.parse()?,
+        };
+        let thread_id = raw
+            .thread_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                (agent == ProviderKind::Codex)
+                    .then(|| extract_codex_thread_id(&raw.task))
+                    .flatten()
+            });
+        Ok(Self {
+            agent,
+            role: raw.role,
+            task: raw.task,
+            thread_id,
+        })
+    }
+}
+
 fn default_role() -> String {
     "Subagent".into()
 }
-pub fn parse_delegations(content: &str) -> Vec<DelegationTask> {
-    static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?ms)^ *```(?:delegate|json delegate)[ \t]*\r?\n(.*?)^ *```[ \t]*\r?$")
-            .unwrap()
-    });
-    BLOCK
+
+pub fn extract_codex_thread_id(text: &str) -> Option<String> {
+    static THREAD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"codex://threads/([0-9a-fA-F-]+)").unwrap());
+    THREAD.captures(text).map(|capture| capture[1].into())
+}
+
+fn parse_delegation_json(json: &str) -> Vec<Result<DelegationTask>> {
+    let entries = match serde_json::from_str(json) {
+        Ok(serde_json::Value::Array(items)) => items,
+        Ok(item) => vec![item],
+        Err(error) => return vec![Err(error.into())],
+    };
+    entries
+        .into_iter()
+        .map(|item| DelegationTask::try_from(serde_json::from_value::<RawDelegation>(item)?))
+        .collect()
+}
+
+fn delegation_entries(content: &str) -> Vec<Result<DelegationTask>> {
+    let mut blocks = FENCE
         .captures_iter(content)
-        .flat_map(|c| {
-            serde_json::from_str::<Vec<DelegationTask>>(&c[1])
-                .or_else(|_| serde_json::from_str::<DelegationTask>(&c[1]).map(|t| vec![t]))
-                .unwrap_or_default()
+        .filter(|capture| is_delegation_label(&capture[1]))
+        .peekable();
+    if blocks.peek().is_none() {
+        if content.trim_start().starts_with(['{', '[']) {
+            return parse_delegation_json(content)
+                .into_iter()
+                .filter(Result::is_ok)
+                .collect();
+        }
+        return Vec::new();
+    }
+    blocks
+        .flat_map(|capture| {
+            if capture[3].is_empty() {
+                vec![Err(anyhow::anyhow!("missing closing fence"))]
+            } else {
+                parse_delegation_json(&capture[2])
+            }
         })
+        .collect()
+}
+
+pub fn parse_delegations(content: &str) -> Vec<DelegationTask> {
+    delegation_entries(content)
+        .into_iter()
+        .filter_map(Result::ok)
         .collect()
 }

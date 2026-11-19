@@ -1,5 +1,7 @@
 mod cli;
 
+pub(crate) use cli::CliFailure;
+
 use crate::{config::AppConfig, models::*, store::Store};
 use anyhow::{ensure, Context, Result};
 use futures::future::join_all;
@@ -14,6 +16,8 @@ use tokio::{process::Command, sync::broadcast, time::timeout};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentRequest {
     pub prompt: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub system_role: Option<String>,
     pub cwd: PathBuf,
     pub agy_project_id: Option<String>,
@@ -25,6 +29,8 @@ pub struct AgentRequest {
 pub struct AgentResponse {
     pub provider: ProviderKind,
     pub content: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
     pub thinking: Option<String>,
     pub latency_ms: u64,
 }
@@ -70,32 +76,46 @@ impl ProviderRegistry {
             provider,
             role: req.system_role.clone(),
         });
-        let settings = self.config();
-        if let Some(workspace) = settings.workspaces.iter().find(|workspace| {
-            crate::discovery::normalized_path(&workspace.path)
-                == crate::discovery::normalized_path(&req.cwd)
-        }) {
-            req.agy_project_id = workspace.agy_project_id.clone();
-            req.extra_dirs = workspace.extra_dirs.clone();
+        let thinking = |chunk| {
+            let _ = event_tx.send(WorkflowEvent::AgentThinking {
+                session_id: session_id.into(),
+                provider,
+                chunk,
+            });
+        };
+        let result = async {
+            let settings = self.config();
+            if let Some(workspace) = settings.workspaces.iter().find(|workspace| {
+                crate::discovery::normalized_path(&workspace.path)
+                    == crate::discovery::normalized_path(&req.cwd)
+            }) {
+                req.agy_project_id = workspace.agy_project_id.clone();
+                req.extra_dirs = workspace.extra_dirs.clone();
+            }
+            let config = settings
+                .providers
+                .get(&provider)
+                .with_context(|| format!("{provider} is not configured"))?;
+            ensure!(config.enabled, "{provider} is disabled");
+            let path = which::which_in(&config.binary, Some(cli::execution_path()), &req.cwd)
+                .with_context(|| {
+                    format!("{provider}: cannot resolve executable {}", config.binary)
+                })?;
+            cli::run(provider, config, &req, path, chunk, thinking).await
         }
-        let config = settings
-            .providers
-            .get(&provider)
-            .with_context(|| format!("{provider} is not configured"))?;
-        ensure!(config.enabled, "{provider} is disabled");
-        let path = which::which_in(&config.binary, Some(cli::execution_path()), &req.cwd)
-            .with_context(|| format!("{provider}: cannot resolve executable {}", config.binary))?;
-        let content = cli::run(provider, config, &req, path, chunk).await?;
+        .await;
         let latency_ms = started.elapsed().as_millis() as u64;
         let _ = event_tx.send(WorkflowEvent::AgentFinished {
             session_id: session_id.into(),
             provider,
             latency_ms,
         });
+        let output = result?;
         Ok(AgentResponse {
             provider,
-            content,
-            thinking: None,
+            content: output.content,
+            thinking: output.thinking,
+            thread_id: output.thread_id,
             latency_ms,
         })
     }

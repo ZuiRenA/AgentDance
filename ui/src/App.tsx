@@ -30,11 +30,10 @@ import { api, desktop } from "./api";
 import {
   Health,
   Inspector,
-  names,
   Pipelines,
-  ProviderMark,
   Settings,
 } from "./components";
+import { names, ProviderMark } from "./ProviderMark";
 import type { Progress } from "./components";
 import { Markdown } from "./Markdown";
 import { providerKinds } from "./types";
@@ -54,6 +53,7 @@ type Stream = {
   provider: Provider;
   role: string | null;
   text: string;
+  thinking: string;
   started: string;
   startedMs: number;
 };
@@ -71,6 +71,31 @@ const time = (value: string, language: string) =>
   });
 const explain = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+
+function LiveActivity({ content }: { content: string }) {
+  const t = useTranslations();
+  const trace = useRef<HTMLPreElement>(null);
+  const follow = useRef(true);
+  useEffect(() => {
+    const panel = trace.current;
+    if (panel && follow.current) panel.scrollTop = panel.scrollHeight;
+  }, [content]);
+
+  return (
+    <details className="thinking live" open>
+      <summary>{t.liveActivity}</summary>
+      <pre
+        ref={trace}
+        onScroll={(event) => {
+          const { scrollTop, clientHeight, scrollHeight } = event.currentTarget;
+          follow.current = scrollHeight - clientHeight - scrollTop < 24;
+        }}
+      >
+        {content}
+      </pre>
+    </details>
+  );
+}
 
 function SessionRow({
   session,
@@ -469,7 +494,7 @@ function MessageCard({ message }: { message: Message }) {
       {message.thinking && (
         <details className="thinking">
           <summary>{t.thinking}</summary>
-          <Markdown content={message.thinking} />
+          <pre>{message.thinking}</pre>
         </details>
       )}
       {message.content && <Markdown content={message.content} />}
@@ -681,6 +706,7 @@ function Studio({
                   provider: event.provider,
                   role: event.role,
                   text: "",
+                  thinking: "",
                   started: new Date().toISOString(),
                   startedMs: Date.now(),
                 },
@@ -694,7 +720,9 @@ function Studio({
                 ? items.filter((item) => item.provider !== event.provider)
                 : items.map((item) =>
                     item.provider === event.provider
-                      ? { ...item, text: item.text + event.chunk }
+                      ? event.type === "agent_thinking"
+                        ? { ...item, thinking: item.thinking + event.chunk }
+                        : { ...item, text: item.text + event.chunk }
                       : item,
                   ),
           };
@@ -1614,9 +1642,12 @@ function Studio({
                             </span>
                           </span>
                         </header>
+                        {stream.thinking.trim() && (
+                          <LiveActivity content={stream.thinking} />
+                        )}
                         {stream.text ? (
                           <Markdown content={stream.text} />
-                        ) : (
+                        ) : !stream.thinking.trim() && (
                           <p className="thinking">
                             {t.waitingFirstToken}
                             <span className="typing-cursor" />

@@ -1,10 +1,10 @@
 import { useTranslations } from "./i18n";
 import { Fragment, useState } from "react";
 import { api } from "./api";
-import { Check, Copy, FileCode2, ExternalLink } from "lucide-react";
+import { names, ProviderMark } from "./ProviderMark";
+import { Check, Copy, FileCode2, ExternalLink, Terminal } from "lucide-react";
 
-export function CopyButton({ text }: { text: string }) {
-  const t = useTranslations();
+function useCopy(text: string) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
 
   async function copy() {
@@ -31,6 +31,13 @@ export function CopyButton({ text }: { text: string }) {
       setStatus("failed");
     }
   }
+
+  return { status, copy };
+}
+
+export function CopyButton({ text }: { text: string }) {
+  const t = useTranslations();
+  const { status, copy } = useCopy(text);
 
   return (
     <button className="copy" type="button" onClick={copy} aria-live="polite">
@@ -59,10 +66,44 @@ export function CodeBlock({ text, label }: { text: string; label?: string }) {
   );
 }
 
+const codexThread = /codex:\/\/threads\/([0-9a-fA-F-]+)/;
+
+function ThreadPill({
+  value,
+  id,
+  label,
+}: {
+  value: string;
+  id: string;
+  label?: string;
+}) {
+  const t = useTranslations();
+  const { status, copy } = useCopy(value);
+  const shortId = id.length > 8 ? id.slice(0, 8) + "…" : id;
+  return (
+    <button
+      className="md-thread-link"
+      type="button"
+      title={`${t.copyThread} · ${shortId}`}
+      onClick={copy}
+      aria-live="polite"
+    >
+      {status === "copied" ? <Check size={13} /> : <Terminal size={13} />}
+      <span>
+        {status === "failed"
+          ? t.copyFailed
+          : status === "copied"
+            ? t.copied
+            : (label ?? shortId)}
+      </span>
+    </button>
+  );
+}
+
 function inline(text: string) {
   return text
     .split(
-      /(`[^`]+`|\[[^\]]+\]\((?:file:\/\/|https?:\/\/|\/)[^\n]*?\)|\*\*[^*]+\*\*)/g,
+      /(`[^`]+`|\[[^\]]+\]\((?:codex:\/\/threads\/|file:\/\/|https?:\/\/|\/)[^\n]*?\)|\*\*[^*]+\*\*)/g,
     )
     .map((part, key) => {
       if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
@@ -71,6 +112,14 @@ function inline(text: string) {
       const link = part.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (link) {
         const [, label, url] = link;
+        const thread = url.match(codexThread);
+        if (thread?.[0] === url) {
+          return (
+            <ThreadPill key={key} value={url} id={thread[1]} label={label} />
+          );
+        }
+        if (url.startsWith("codex:"))
+          return <Fragment key={key}>{part}</Fragment>;
         if (url.startsWith("file://") || url.startsWith("/")) {
           const fragment = url.match(/#L(\d+)(?:-L?(\d+))?$/);
           const path = url.replace(/^file:\/\//, "").split("#")[0];
@@ -124,9 +173,88 @@ function inline(text: string) {
     });
 }
 
-const fence = /^\s*```\s*([^\s`]*)\s*$/;
+const fence = /^\s*```\s*([^`]*)$/;
 const heading = /^\s*(#{1,6})\s+(.+)/;
 const list = /^\s*([-+*]|\d+\.)\s+(.+)/;
+
+function parseDelegation(value: unknown) {
+  if (!value || typeof value !== "object") return;
+  const {
+    agent,
+    provider,
+    role,
+    task,
+    thread_id,
+    session_id,
+    conversation_id,
+  } = value as Record<string, unknown>;
+  const name = agent ?? provider;
+  if (typeof name !== "string" || typeof task !== "string") return;
+  const normalized = name.trim().toLowerCase();
+  const target =
+    normalized === "agy" || normalized === "antigravity"
+      ? "gemini"
+      : normalized;
+  if (target !== "gemini" && target !== "codex" && target !== "claude") return;
+  const id = thread_id ?? session_id ?? conversation_id;
+  const thread =
+    (typeof id === "string" && id.trim()) ||
+    (target === "codex" ? task.match(codexThread)?.[1] : undefined);
+  return {
+    target,
+    role: typeof role === "string" ? role : undefined,
+    task,
+    thread,
+  } as const;
+}
+
+function DelegationBlock({ text, label }: { text: string; label: string }) {
+  const t = useTranslations();
+  let entries: unknown[];
+  try {
+    const json: unknown = JSON.parse(text);
+    entries = Array.isArray(json) ? json : [json];
+  } catch {
+    return <CodeBlock text={text} label={label} />;
+  }
+  return (
+    <div className="delegation-list">
+      {entries.map((entry, index) => {
+        const delegation = parseDelegation(entry);
+        if (!delegation) {
+          return (
+            <p className="delegate-invalid" key={index}>
+              {t.invalidDelegation}
+            </p>
+          );
+        }
+        const { target, role, task, thread } = delegation;
+        return (
+          <section
+            className="delegate-card"
+            key={index}
+            aria-label={t.delegation}
+          >
+            <div className="delegate-header">
+              <ProviderMark provider={target} />
+              <strong>{names[target]}</strong>
+              <span className="delegate-role">{role ?? t.subagent}</span>
+              {thread && (
+                <ThreadPill
+                  value={
+                    target === "codex" ? `codex://threads/${thread}` : thread
+                  }
+                  id={thread}
+                />
+              )}
+            </div>
+            <p className="delegate-task">{inline(task)}</p>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
 
 export function Markdown({ content }: { content: string }) {
   const t = useTranslations();
@@ -144,12 +272,14 @@ export function Markdown({ content }: { content: string }) {
       while (index < lines.length && !/^\s*```\s*$/.test(lines[index]))
         code.push(lines[index++]);
       if (index < lines.length) index++;
+      const label = opening[1].trim();
+      const text = code.join("\n");
       blocks.push(
-        <CodeBlock
-          key={key}
-          text={code.join("\n")}
-          label={opening[1] || t.code}
-        />,
+        /^(?:json\s+)?delegate$/i.test(label) ? (
+          <DelegationBlock key={key} text={text} label={label} />
+        ) : (
+          <CodeBlock key={key} text={text} label={label || t.code} />
+        ),
       );
       continue;
     }

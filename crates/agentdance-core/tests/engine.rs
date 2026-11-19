@@ -891,3 +891,315 @@ async fn pipeline_titles_session_before_agent_execution() {
         matches!(events.try_recv().unwrap(), WorkflowEvent::SessionUpdated { title, .. } if title == "Plan a parser")
     );
 }
+
+#[test]
+fn delegation_parsing_accepts_aliases_arrays_and_thread_links() {
+    use agentdance_core::board::parse_delegations;
+
+    let tasks = parse_delegations(
+        r#"before
+```DeLeGaTe
+{"agent":" Codex ","task":"Continue [planning](codex://threads/01a1e30c-dcea-70c1-8e25-03d12fb84e43)"}
+```
+```JSON DELEGATE
+[
+  {"provider":"Antigravity","task":"Review","conversation_id":"agy-thread"},
+  {"agent":"unknown","task":"Skip"},
+  {"agent":"CLAUDE","task":"Verify","session_id":"claude-thread"},
+  {"agent":"agy","task":"Check"}
+]
+```
+```delegate
+{"agent":"Codex","task":"codex://threads/abc-def","thread_id":"explicit-id"}
+```
+"#,
+    );
+    assert_eq!(
+        tasks.iter().map(|task| task.agent).collect::<Vec<_>>(),
+        [Codex, Gemini, Claude, Gemini, Codex]
+    );
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| task.thread_id.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("01a1e30c-dcea-70c1-8e25-03d12fb84e43"),
+            Some("agy-thread"),
+            Some("claude-thread"),
+            None,
+            Some("explicit-id"),
+        ]
+    );
+    assert_eq!(tasks[0].role, "Subagent");
+    assert_eq!(
+        parse_delegations(r#"{"agent":"CODEX","task":"Review"}"#)[0].agent,
+        Codex
+    );
+    assert_eq!(
+        parse_delegations(r#"[{"agent":"CLAUDE","task":"Review"}]"#)[0].agent,
+        Claude
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lead_observes_partial_failure_and_resumes_codex_across_rounds_and_turns() {
+    use agentdance_core::models::Author;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    const LINKED: &str = "01a1e30c-dcea-70c1-8e25-03d12fb84e43";
+    const CAPTURED: &str = "01a1e30c-dcea-70c1-8e25-03d12fb84e44";
+    let temp = tempfile::tempdir().unwrap();
+    let codex = temp.path().join("codex");
+    let lead = temp.path().join("lead");
+    let codex_script = r#"#!/bin/sh
+set -eu
+[ "$1" = exec ] && [ "$2" = resume ] && [ "$3" = --model ] && [ "$4" = test-model ]
+[ "$5" = -c ] && [ "$6" = 'model_reasoning_effort="high"' ]
+shift 6
+if [ "$1" = -i ]; then
+    [ -f "$2" ]
+    shift 2
+fi
+[ "$1" = --skip-git-repo-check ] && [ "$2" = --json ] && [ "$#" = 4 ] || exit 12
+case "$4" in
+    'Role: Implementer'*'first pass'*) [ "$3" = '@LINKED@' ]; result="partial implementation";;
+    'Role: Verifier'*'second pass'*) [ "$3" = '@CAPTURED@' ]; result="verified implementation";;
+    'Role: Lead'*'Latest user message: @codex follow-up'*) [ "$3" = '@CAPTURED@' ]; result="continued from saved thread";;
+    *) exit 13;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"@CAPTURED@"}'
+printf '%s\n' '{"type":"item.updated","item":{"id":"r","type":"reasoning","summary":[{"text":"Checking"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"r","type":"reasoning","text":"Checking parser"}}'
+printf '%s\n' '{"type":"item.started","item":{"id":"c","type":"command_execution","command":"cargo test"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c","type":"command_execution","command":"cargo test","exit_code":1}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"file_change","changes":[{"kind":"update","path":"parser.rs"}]}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"mcp_tool_call","server":"test","tool":"check","status":"completed"}}'
+printf '{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"%s"}}\n' "$result"
+if [ "$result" = "partial implementation" ]; then
+    printf '%s\n' 'fixture diagnostic' >&2
+    exit 1
+fi
+"#;
+    let lead_script = r#"#!/bin/sh
+set -eu
+case "$1" in
+    *'Role: Lead'*)
+        case "$1" in *'Available enabled subagents: codex, claude'*) ;; *) exit 14;; esac
+        printf '\140\140\140JSON DELEGATE\n{"agent":"Codex","task":"first pass","role":"Implementer"}\n\140\140\140\n'
+        printf '\140\140\140delegate\n{malformed\n\140\140\140\n'
+        printf '\140\140\140review\nKeep this artifact\n\140\140\140\n'
+        ;;
+    *'Subagent results through round 2:'*)
+        case "$1" in *'partial implementation'*'verified implementation'*) ;; *) exit 15;; esac
+        printf 'Verified final summary'
+        ;;
+    *'Subagent results through round 1:'*)
+        case "$1" in
+            *'Thread ID: @CAPTURED@'*'partial implementation'*'Checking parser'*'cargo test (exit 1)'*'parser.rs'*'MCP test/check'*'fixture diagnostic'*) ;;
+            *) exit 16;;
+        esac
+        printf '\140\140\140delegate\n{"agent":"CODEX","task":"second pass","role":"Verifier"}\n\140\140\140\n'
+        ;;
+    *) exit 17;;
+esac
+"#;
+    for (path, script) in [(&codex, codex_script), (&lead, lead_script)] {
+        fs::write(
+            path,
+            script
+                .replace("@LINKED@", LINKED)
+                .replace("@CAPTURED@", CAPTURED),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let store = Store::new(temp.path().join("state"));
+    let mut config = fixture_config();
+    config.lead_provider = Some(Claude);
+    config.workspaces[0].path = temp.path().into();
+    config.workspaces[0].extra_dirs.push(temp.path().into());
+    let settings = config.providers.get_mut(&Codex).unwrap();
+    settings.binary = codex.display().to_string();
+    settings.args = ["exec", "--add-dir", "/tmp", "--add-dir=/tmp", "{prompt}"]
+        .map(str::to_owned)
+        .to_vec();
+    settings.model = Some("test-model".into());
+    settings.reasoning_effort = Some("high".into());
+    let settings = config.providers.get_mut(&Gemini).unwrap();
+    settings.binary = lead.display().to_string();
+    settings.args = vec!["{prompt}".into()];
+    let engine = AgentEngine::new(store.clone(), config.clone());
+    let session = engine
+        .create_session("Supervision", temp.path().into())
+        .unwrap();
+    let image = engine
+        .save_attachment(&session.id, "diagram.png", b"fixture", "image/png")
+        .unwrap();
+    let mut events = engine.subscribe();
+
+    let replies = engine
+        .post_message_with_attachments(
+            &session.id,
+            format!("@gemini Continue [planning](codex://threads/{LINKED})"),
+            vec![image],
+        )
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 6, "{replies:?}");
+    assert!(replies[1].content.starts_with("Invalid delegation block:"));
+    assert_eq!(replies[1].author, Author::System);
+    assert_eq!(replies[2].author, Author::System);
+    assert!(replies[2].content.contains("fixture diagnostic"));
+    assert_eq!(replies[2].delegated_by, Some(Gemini));
+    assert_eq!(replies[4].content, "verified implementation");
+    assert_eq!(replies[4].delegated_by, Some(Gemini));
+    assert_eq!(replies[5].content, "Verified final summary");
+    let persisted = engine.get_session(&session.id).unwrap();
+    assert_eq!(persisted.provider_threads[&Codex], CAPTURED);
+    assert_eq!(persisted.artifacts.len(), 1);
+    assert_eq!(persisted.artifacts[0].kind, "review");
+
+    let mut activity = String::new();
+    let mut main = String::new();
+    let mut finished = 0;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkflowEvent::AgentThinking {
+                provider: Codex,
+                chunk,
+                session_id,
+            } => {
+                assert_eq!(session_id, session.id);
+                activity.push_str(&chunk);
+            }
+            WorkflowEvent::AgentChunk {
+                provider: Codex,
+                chunk,
+                ..
+            } => main.push_str(&chunk),
+            WorkflowEvent::AgentFinished {
+                provider: Codex, ..
+            } => {
+                finished += 1;
+                assert!(activity.contains("Checking parser"));
+                assert!(activity.contains("> cargo test (exit 1)"));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(finished, 2);
+    assert_eq!(main, "partial implementationverified implementation");
+    assert_eq!(activity.matches("Checking parser").count(), 2);
+
+    let engine = AgentEngine::new(store, config);
+    let replies = engine
+        .post_message(&session.id, "@codex follow-up")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "continued from saved thread");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervision_stops_after_three_delegations() {
+    use agentdance_core::models::Author;
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    config.providers.get_mut(&Gemini).unwrap().args = vec![
+        "-c".into(),
+        r#"case "$1" in *'Subagent results through round 3:'*)
+printf '%s\n' "$1" | grep -q 'The delegation budget is exhausted' || exit 10
+printf 'Final verification\n';;
+esac
+printf '\140\140\140delegate\n{"agent":"Codex","task":"verify again"}\n\140\140\140\n'
+"#
+        .into(),
+        "lead".into(),
+        "{prompt}".into(),
+    ];
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine.create_session("Cap", temp.path().into()).unwrap();
+    let replies = engine.post_message(&session.id, "verify").await.unwrap();
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|r| r.author == Author::Agent(Codex))
+            .count(),
+        3
+    );
+    assert_eq!(replies.len(), 8);
+    assert!(replies[6].content.starts_with("Final verification"));
+    assert_eq!(replies[7].author, Author::System);
+    assert!(replies[7].content.contains("three-cycle limit"));
+    assert!(engine
+        .get_session(&session.id)
+        .unwrap()
+        .artifacts
+        .is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_persists_conversation_and_streams_thinking_separately() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("agy");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] || exit 1
+shift 2
+case "$*" in
+    '-p Role: Lead'*first*) ;;
+    '--conversation fixture-conversation -p Role: Lead'*second*) ;;
+    *) exit 2;;
+esac
+printf '%s\n' '{"event":"init","conversation_id":"fixture-conversation"}'
+printf '%s\n' '{"event":"step_update","step_update":{"thinking_delta":"Considering "}}'
+printf '%s\n' '{"event":"step_update","step_update":{"thinking_delta":"evidence","text_delta":"AGY reply"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fixture_config();
+    let agy = config.providers.get_mut(&Gemini).unwrap();
+    agy.binary = binary.display().to_string();
+    // Exercise the caller-supplied stream format as well as the default adapter path.
+    agy.args = vec![
+        "--output-format".into(),
+        "stream-json".into(),
+        "-p".into(),
+        "{prompt}".into(),
+    ];
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine.create_session("AGY", temp.path().into()).unwrap();
+    let mut events = engine.subscribe();
+    for prompt in ["@gemini first", "@gemini second"] {
+        let replies = engine.post_message(&session.id, prompt).await.unwrap();
+        assert_eq!(replies[0].content, "AGY reply");
+        assert_eq!(replies[0].thinking.as_deref(), Some("Considering evidence"));
+    }
+    assert_eq!(
+        engine.get_session(&session.id).unwrap().provider_threads[&Gemini],
+        "fixture-conversation"
+    );
+    let mut trace = String::new();
+    while let Ok(event) = events.try_recv() {
+        if let WorkflowEvent::AgentThinking {
+            provider: Gemini,
+            chunk,
+            ..
+        } = event
+        {
+            trace.push_str(&chunk);
+        }
+    }
+    assert_eq!(trace, "Considering evidenceConsidering evidence");
+}

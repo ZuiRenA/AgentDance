@@ -9,18 +9,17 @@ import {
 } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import {
-  Bot,
   Boxes,
   FileCode2,
   FileText,
   GitBranch,
   Play,
   Sparkles,
-  Terminal,
   Workflow,
   X,
 } from "lucide-react";
 import { CodeBlock, CopyButton, Markdown } from "./Markdown";
+import { names, ProviderMark } from "./ProviderMark";
 import { defaultProvider } from "./providerDefaults";
 import { providerKinds } from "./types";
 import type {
@@ -34,22 +33,6 @@ import type {
   StepResult,
   Bootstrap,
 } from "./types";
-
-export const names: Record<Provider, string> = {
-  gemini: "Gemini",
-  codex: "Codex",
-  claude: "Claude",
-};
-
-export function ProviderMark({ provider }: { provider: Provider }) {
-  const Icon =
-    provider === "gemini" ? Sparkles : provider === "codex" ? Terminal : Bot;
-  return (
-    <span className={"provider-mark " + provider}>
-      <Icon size={15} />
-    </span>
-  );
-}
 
 export function Health({ health }: { health: ProviderHealth }) {
   const t = useTranslations();
