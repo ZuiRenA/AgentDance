@@ -28,7 +28,7 @@ pub(super) struct StreamOutput {
 
 #[derive(Debug)]
 pub(crate) struct CliFailure {
-    cause: anyhow::Error,
+    pub(super) cause: anyhow::Error,
     pub content: String,
     pub thinking: Option<String>,
     pub thread_id: Option<String>,

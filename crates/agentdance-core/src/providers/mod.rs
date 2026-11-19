@@ -17,6 +17,78 @@ use tokio::{
     time::timeout,
 };
 
+const MAX_TRANSIENT_RETRIES: usize = 2;
+const CONTINUATION_PROMPT: &str = "The previous network stream disconnected due to a transient network error (EOF). Continue from where you left off and finish the response without repeating completed tool work.";
+
+pub fn is_transient_network_error(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    if [
+        "cancelled",
+        "timed out after",
+        "failed_precondition",
+        "invalid_argument",
+        "permission",
+        "unauthorized",
+        "forbidden",
+        "code 400",
+        "code 401",
+        "code 403",
+        "code 404",
+        "not found",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+    {
+        return false;
+    }
+    detail.ends_with(" eof")
+        || [
+            ": eof",
+            "unexpected eof",
+            "eof\n",
+            "connection reset",
+            "econnreset",
+            "broken pipe",
+            "tls handshake timeout",
+            "bad gateway",
+            "service unavailable",
+            "http 502",
+            "http 503",
+            "http 504",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+            "connection closed",
+            "stream closed",
+            "\"status\":\"unavailable\"",
+        ]
+        .iter()
+        .any(|marker| detail.contains(marker))
+}
+
+fn merge_partial(error: &mut anyhow::Error, prior: &cli::StreamOutput) {
+    if let Some(failure) = error.downcast_mut::<CliFailure>() {
+        failure.content.insert_str(0, &prior.content);
+        if let Some(thinking) = &prior.thinking {
+            failure
+                .thinking
+                .get_or_insert_default()
+                .insert_str(0, thinking);
+        }
+        if failure.thread_id.is_none() {
+            failure.thread_id = prior.thread_id.clone();
+        }
+    } else if !prior.content.is_empty() || prior.thinking.is_some() || prior.thread_id.is_some() {
+        *error = CliFailure {
+            cause: std::mem::replace(error, anyhow::anyhow!("retry failed")),
+            content: prior.content.clone(),
+            thinking: prior.thinking.clone(),
+            thread_id: prior.thread_id.clone(),
+        }
+        .into();
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentRequest {
     pub prompt: String,
@@ -106,7 +178,65 @@ impl ProviderRegistry {
                 .with_context(|| {
                     format!("{provider}: cannot resolve executable {}", config.binary)
                 })?;
-            cli::run(provider, &settings, &req, path, chunk, thinking, cancel).await
+            let mut attempt_req = req;
+            let mut prior = cli::StreamOutput::default();
+            let mut cancel = cancel;
+            for retries in 0..=MAX_TRANSIENT_RETRIES {
+                match cli::run(provider, &settings, &attempt_req, path.clone(), &chunk, &thinking, cancel.clone()).await {
+                    Ok(mut output) => {
+                        output.content.insert_str(0, &prior.content);
+                        if let Some(text) = &prior.thinking {
+                            output.thinking.get_or_insert_default().insert_str(0, text);
+                        }
+                        output.thread_id = output.thread_id.or(prior.thread_id);
+                        return Ok(output);
+                    }
+                    Err(mut error) => {
+                        if cancel.as_ref().is_some_and(|rx| *rx.borrow())
+                            || retries == MAX_TRANSIENT_RETRIES
+                            || !is_transient_network_error(&format!("{error:#}"))
+                        {
+                            merge_partial(&mut error, &prior);
+                            return Err(error);
+                        }
+                        if let Some(failure) = error.downcast_ref::<CliFailure>() {
+                            if let Some(tid) = &failure.thread_id {
+                                if !failure.content.is_empty() || failure.thinking.as_ref().is_some_and(|text| !text.is_empty()) {
+                                    attempt_req.thread_id = Some(tid.clone());
+                                    attempt_req.prompt = CONTINUATION_PROMPT.into();
+                                }
+                                prior.thread_id = Some(tid.clone());
+                            }
+                            prior.content.push_str(&failure.content);
+                            if let Some(text) = &failure.thinking {
+                                prior.thinking.get_or_insert_default().push_str(text);
+                            }
+                        }
+                        let notice = format!("\n↻ Transient network error, retrying ({}/{MAX_TRANSIENT_RETRIES})…\n", retries + 1);
+                        thinking(notice.clone());
+                        prior.thinking.get_or_insert_default().push_str(&notice);
+                        let cancelled = async {
+                            if let Some(rx) = cancel.as_mut() {
+                                loop {
+                                    if *rx.borrow_and_update() { return; }
+                                    if rx.changed().await.is_err() { break; }
+                                }
+                            }
+                            std::future::pending::<()>().await;
+                        };
+                        tokio::select! {
+                            biased;
+                            () = cancelled => {
+                                let mut error = anyhow::anyhow!("{provider} cancelled");
+                                merge_partial(&mut error, &prior);
+                                return Err(error);
+                            }
+                            () = tokio::time::sleep(Duration::from_millis(1500 * (retries as u64 + 1))) => {}
+                        }
+                    }
+                }
+            }
+            unreachable!("retry loop always returns")
         }
         .await;
         let latency_ms = started.elapsed().as_millis() as u64;

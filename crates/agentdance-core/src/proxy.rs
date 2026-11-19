@@ -28,8 +28,15 @@ pub fn parse_scutil_proxy(output: &str) -> Vec<(String, String)> {
     for (prefix, variable, scheme) in [
         ("HTTP", "HTTP_PROXY", "http"),
         ("HTTPS", "HTTPS_PROXY", "http"),
-        ("SOCKS", "ALL_PROXY", "socks5"),
+        ("SOCKS", "ALL_PROXY", "socks5h"),
     ] {
+        if prefix == "SOCKS"
+            && ["HTTPEnable", "HTTPSEnable"]
+                .iter()
+                .any(|key| fields.get(key) == Some(&"1"))
+        {
+            continue;
+        }
         if fields.get(format!("{prefix}Enable").as_str()) != Some(&"1") {
             continue;
         }

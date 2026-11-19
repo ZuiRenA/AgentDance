@@ -1680,7 +1680,18 @@ fn system_proxy_dictionary_parses_enabled_protocols_and_exceptions() {
     for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
         assert_eq!(env[key], "http://127.0.0.1:7890");
     }
-    assert_eq!(env["ALL_PROXY"], "socks5://127.0.0.1:7890");
+    assert!(!env.contains_key("ALL_PROXY"));
+    assert!(!env.contains_key("all_proxy"));
+    assert_eq!(env.len(), 6);
+    let socks: std::collections::HashMap<_, _> = agentdance_core::proxy::parse_scutil_proxy(
+        "SOCKSEnable : 1\nSOCKSProxy : 127.0.0.1\nSOCKSPort : 7890",
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(socks["ALL_PROXY"], "socks5h://127.0.0.1:7890");
+    assert_eq!(socks["all_proxy"], socks["ALL_PROXY"]);
+    assert!(!socks.contains_key("HTTP_PROXY"));
+    assert!(!socks.contains_key("HTTPS_PROXY"));
     assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,127.*");
     assert_eq!(env["NO_PROXY"], env["no_proxy"]);
     assert!(agentdance_core::proxy::parse_scutil_proxy(
@@ -1727,4 +1738,130 @@ fn agy_models_parse_labels_slugs_and_duplicates() {
     assert_eq!(models[0].id, "gemini-4-neon-high");
     assert_eq!(models[0].label.as_deref(), Some("Gemini 4 Neon (High)"));
     assert_eq!(models[1].label, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transient_network_retry_resumes_partial_thread() {
+    use agentdance_core::providers::{AgentRequest, ProviderRegistry};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("codex");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+if [ "$*" = 'exec --full-auto --help' ]; then exit 0; fi
+if [ ! -f attempts ]; then
+    echo first >> attempts
+    printf '%s\n' '{"type":"thread.started","thread_id":"retry-thread"}'
+    printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"Worked"}}'
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"partial "}}'
+    echo 'request failed: EOF' >&2
+    exit 1
+fi
+echo second >> attempts
+printf '%s\n' "$@" > arguments
+[ "$1" = exec ] && [ "$2" = resume ]
+case "$*" in *retry-thread*'Continue from where you left off'*) ;; *) exit 22;; esac
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"remainder"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fixture_config();
+    let provider = config.providers.get_mut(&Codex).unwrap();
+    provider.binary = binary.display().to_string();
+    provider.args = vec!["exec".into(), "--json".into(), "{prompt}".into()];
+    let registry = ProviderRegistry::new(config);
+    let (tx, mut rx) = tokio::sync::broadcast::channel(64);
+    let output = registry
+        .execute(
+            Codex,
+            AgentRequest {
+                prompt: "original task".into(),
+                cwd: temp.path().into(),
+                ..Default::default()
+            },
+            &tx,
+            "retry",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(temp.path().join("attempts")).unwrap(),
+        "first\nsecond\n"
+    );
+    assert!(output.content.starts_with("partial"));
+    assert!(output.content.ends_with("remainder"));
+    assert_eq!(output.thread_id.as_deref(), Some("retry-thread"));
+    let thinking = output.thinking.unwrap();
+    assert!(thinking.contains("Worked"));
+    assert!(thinking.contains("retrying (1/2)"));
+    let mut noticed = false;
+    while let Ok(event) = rx.try_recv() {
+        if let WorkflowEvent::AgentThinking { chunk, .. } = event {
+            noticed |= chunk.contains("retrying (1/2)");
+        }
+    }
+    assert!(noticed);
+}
+
+#[tokio::test]
+async fn non_transient_network_error_is_not_retried() {
+    use agentdance_core::providers::{AgentRequest, ProviderRegistry};
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture_config();
+    config.providers.get_mut(&Codex).unwrap().args = vec![
+        "-c".into(),
+        "echo attempt >> attempts; echo 'FAILED_PRECONDITION (code 400): EOF' >&2; exit 1".into(),
+    ];
+    let registry = ProviderRegistry::new(config);
+    let (tx, _) = tokio::sync::broadcast::channel(16);
+    let error = registry
+        .execute(
+            Codex,
+            AgentRequest {
+                prompt: "task".into(),
+                cwd: temp.path().into(),
+                ..Default::default()
+            },
+            &tx,
+            "no-retry",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("FAILED_PRECONDITION"));
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("attempts")).unwrap(),
+        "attempt\n"
+    );
+}
+
+#[test]
+fn transient_error_classifier_respects_permanent_errors() {
+    use agentdance_core::providers::is_transient_network_error;
+    for detail in [
+        "request: EOF",
+        "unexpected EOF",
+        "EOF\n",
+        "HTTP 502",
+        "connection reset",
+        "TLS handshake timeout",
+        "{\"status\":\"UNAVAILABLE\"}",
+    ] {
+        assert!(is_transient_network_error(detail), "{detail}");
+    }
+    for detail in [
+        "cancelled: EOF",
+        "timed out after 10 seconds: EOF",
+        "FAILED_PRECONDITION (code 400): EOF",
+        "permission denied: connection reset",
+        "not found: EOF",
+        "ordinary failure",
+    ] {
+        assert!(!is_transient_network_error(detail), "{detail}");
+    }
 }
