@@ -1793,8 +1793,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
         fs::read_to_string(temp.path().join("attempts")).unwrap(),
         "first\nsecond\n"
     );
-    assert!(output.content.starts_with("partial"));
-    assert!(output.content.ends_with("remainder"));
+    assert_eq!(output.content, "partial\n\nremainder");
     assert_eq!(output.thread_id.as_deref(), Some("retry-thread"));
     let thinking = output.thinking.unwrap();
     assert!(thinking.contains("Worked"));
@@ -1803,6 +1802,162 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
     while let Ok(event) = rx.try_recv() {
         if let WorkflowEvent::AgentThinking { chunk, .. } = event {
             noticed |= chunk.contains("retrying (1/2)");
+        }
+    }
+    assert!(noticed);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trailing_eof_after_complete_delegation_dispatches_once() {
+    use agentdance_core::models::Author;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("agy");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    *'Role: Synthesis'*)
+        echo synthesis >> lead-attempts
+        printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"Verified"}}'
+        ;;
+    *)
+        echo lead >> lead-attempts
+        printf '%s\n' '{"event":"init","conversation_id":"lead-thread"}'
+        printf '%s\n' '{"event":"step_update","step_update":{"thinking_delta":"Prepared task"}}'
+        printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"Delegating\n\u0060\u0060\u0060delegate\n{\"agent\":\"Codex\",\"task\":\"verify the change\"}\n\u0060\u0060\u0060"}}'
+        echo 'request failed: EOF' >&2
+        exit 1
+        ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let agy = config.providers.get_mut(&Gemini).unwrap();
+    agy.binary = binary.display().to_string();
+    agy.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().args[1] =
+        "case \"$1\" in *'verify the change'*) echo codex >> dispatches; echo 'Change verified';; *) exit 1;; esac".into();
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine
+        .create_session("Recovery", temp.path().into())
+        .unwrap();
+
+    let replies = engine
+        .post_message(&session.id, "Check the change")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    assert_eq!(replies[0].author, Author::Agent(Gemini));
+    let thinking = replies[0].thinking.as_deref().unwrap();
+    assert!(thinking.contains("Prepared task"));
+    assert!(thinking.contains("⚠ Stream disconnected (EOF) after emitting a complete delegation block; proceeding with dispatch."));
+    assert_eq!(replies[1].author, Author::Agent(Codex));
+    assert_eq!(replies[1].delegated_by, Some(Gemini));
+    assert_eq!(replies[1].content, "Change verified");
+    assert_eq!(replies[2].content, "Verified");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("lead-attempts")).unwrap(),
+        "lead\nsynthesis\n"
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("dispatches")).unwrap(),
+        "codex\n"
+    );
+    let saved = engine.get_session(&session.id).unwrap();
+    assert_eq!(saved.provider_threads[&Gemini], "lead-thread");
+    assert_eq!(saved.messages[1].author, Author::Agent(Gemini));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn repeated_eof_restarts_with_original_prompt_and_replaces_thread() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("agy");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+for prompt do :; done
+case "$*" in
+    *'--conversation old-id'*'Latest user message: @gemini retry task'*)
+        echo original >> attempts
+        printf '%s' "$prompt" > original-prompt
+        ;;
+    *'--conversation old-id'*'Continue from where you left off'*)
+        echo resumed >> attempts
+        ;;
+    *--conversation*) exit 2;;
+    *'Latest user message: @gemini seed thread'*)
+        printf '%s\n' '{"event":"init","conversation_id":"old-id"}'
+        printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"Seed response"}}'
+        exit 0
+        ;;
+    *'Latest user message: @gemini retry task'*)
+        echo fresh >> attempts
+        [ "$prompt" = "$(cat original-prompt)" ]
+        printf '%s\n' '{"event":"init","conversation_id":"new-id"}'
+        printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"Clean reply"}}'
+        exit 0
+        ;;
+    *) exit 3;;
+esac
+printf '%s\n' '{"event":"step_update","step_update":{"thinking_delta":"Tool work","text_delta":"Stale partial reply"}}'
+echo 'request failed: EOF' >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fixture_config();
+    let agy = config.providers.get_mut(&Gemini).unwrap();
+    agy.binary = binary.display().to_string();
+    agy.args = vec!["-p".into(), "{prompt}".into()];
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine
+        .create_session("Fresh retry", temp.path().into())
+        .unwrap();
+    engine
+        .post_message(&session.id, "@gemini seed thread")
+        .await
+        .unwrap();
+    let mut events = engine.subscribe();
+
+    let replies = engine
+        .post_message(&session.id, "@gemini retry task")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "Clean reply");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("attempts")).unwrap(),
+        "original\nresumed\nfresh\n"
+    );
+    assert_eq!(
+        engine.get_session(&session.id).unwrap().provider_threads[&Gemini],
+        "new-id"
+    );
+    let notice = "\n↻ Repeated EOF on existing thread; retrying on a fresh conversation…\n";
+    let thinking = replies[0].thinking.as_deref().unwrap();
+    assert_eq!(thinking.matches("Tool work").count(), 2);
+    assert!(thinking.contains(notice));
+    let mut noticed = false;
+    while let Ok(event) = events.try_recv() {
+        if let WorkflowEvent::AgentThinking {
+            provider: Gemini,
+            chunk,
+            ..
+        } = event
+        {
+            noticed |= chunk == notice;
         }
     }
     assert!(noticed);

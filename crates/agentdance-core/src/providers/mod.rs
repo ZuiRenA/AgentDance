@@ -66,9 +66,24 @@ pub fn is_transient_network_error(detail: &str) -> bool {
         .any(|marker| detail.contains(marker))
 }
 
+const DELEGATION_RECOVERY_NOTICE: &str = "\n⚠ Stream disconnected (EOF) after emitting a complete delegation block; proceeding with dispatch.";
+const FRESH_RETRY_NOTICE: &str =
+    "\n↻ Repeated EOF on existing thread; retrying on a fresh conversation…\n";
+
+fn prepend_content(content: &mut String, prior: &str) {
+    if !prior.is_empty()
+        && !content.is_empty()
+        && !prior.ends_with(char::is_whitespace)
+        && !content.starts_with(char::is_whitespace)
+    {
+        content.insert_str(0, "\n\n");
+    }
+    content.insert_str(0, prior);
+}
+
 fn merge_partial(error: &mut anyhow::Error, prior: &cli::StreamOutput) {
     if let Some(failure) = error.downcast_mut::<CliFailure>() {
-        failure.content.insert_str(0, &prior.content);
+        prepend_content(&mut failure.content, &prior.content);
         if let Some(thinking) = &prior.thinking {
             failure
                 .thinking
@@ -178,13 +193,14 @@ impl ProviderRegistry {
                 .with_context(|| {
                     format!("{provider}: cannot resolve executable {}", config.binary)
                 })?;
+            let original_prompt = req.prompt.clone();
             let mut attempt_req = req;
             let mut prior = cli::StreamOutput::default();
             let mut cancel = cancel;
             for retries in 0..=MAX_TRANSIENT_RETRIES {
                 match cli::run(provider, &settings, &attempt_req, path.clone(), &chunk, &thinking, cancel.clone()).await {
                     Ok(mut output) => {
-                        output.content.insert_str(0, &prior.content);
+                        prepend_content(&mut output.content, &prior.content);
                         if let Some(text) = &prior.thinking {
                             output.thinking.get_or_insert_default().insert_str(0, text);
                         }
@@ -193,26 +209,53 @@ impl ProviderRegistry {
                     }
                     Err(mut error) => {
                         if cancel.as_ref().is_some_and(|rx| *rx.borrow())
-                            || retries == MAX_TRANSIENT_RETRIES
                             || !is_transient_network_error(&format!("{error:#}"))
                         {
                             merge_partial(&mut error, &prior);
                             return Err(error);
                         }
-                        if let Some(failure) = error.downcast_ref::<CliFailure>() {
-                            if let Some(tid) = &failure.thread_id {
-                                if !failure.content.is_empty() || failure.thinking.as_ref().is_some_and(|text| !text.is_empty()) {
-                                    attempt_req.thread_id = Some(tid.clone());
-                                    attempt_req.prompt = CONTINUATION_PROMPT.into();
+                        let failure = error.downcast_mut::<CliFailure>();
+                        if let Some(failure) = failure.as_deref() {
+                            if crate::board::ends_with_complete_fence(&failure.content)
+                                && !crate::board::parse_delegations(&failure.content).is_empty()
+                            {
+                                // Earlier partial text can contain an unclosed fence that
+                                // would hide the complete delegation from the board parser.
+                                thinking(DELEGATION_RECOVERY_NOTICE.into());
+                                let mut output = prior;
+                                output.content.clone_from(&failure.content);
+                                output.thread_id = failure.thread_id.clone().or(attempt_req.thread_id);
+                                let trace = output.thinking.get_or_insert_default();
+                                if let Some(text) = &failure.thinking {
+                                    trace.push_str(text);
                                 }
-                                prior.thread_id = Some(tid.clone());
-                            }
-                            prior.content.push_str(&failure.content);
-                            if let Some(text) = &failure.thinking {
-                                prior.thinking.get_or_insert_default().push_str(text);
+                                trace.push_str(DELEGATION_RECOVERY_NOTICE);
+                                return Ok(output);
                             }
                         }
-                        let notice = format!("\n↻ Transient network error, retrying ({}/{MAX_TRANSIENT_RETRIES})…\n", retries + 1);
+                        if retries == MAX_TRANSIENT_RETRIES {
+                            merge_partial(&mut error, &prior);
+                            return Err(error);
+                        }
+                        let repeated_on_thread = retries > 0 && attempt_req.thread_id.is_some();
+                        let mut resumed_thread = None;
+                        if let Some(failure) = failure {
+                            prior.thread_id = failure.thread_id.clone().or_else(|| attempt_req.thread_id.clone());
+                            if let Some(text) = &failure.thinking {
+                                if retries == 0 && !text.is_empty() {
+                                    resumed_thread.clone_from(&prior.thread_id);
+                                }
+                                prior.thinking.get_or_insert_default().push_str(text);
+                            }
+                            prepend_content(&mut failure.content, &prior.content);
+                            prior.content = std::mem::take(&mut failure.content);
+                        }
+                        let fresh_retry = resumed_thread.is_none();
+                        let notice = if repeated_on_thread {
+                            FRESH_RETRY_NOTICE.into()
+                        } else {
+                            format!("\n↻ Transient network error, retrying ({}/{MAX_TRANSIENT_RETRIES})…\n", retries + 1)
+                        };
                         thinking(notice.clone());
                         prior.thinking.get_or_insert_default().push_str(&notice);
                         let cancelled = async {
@@ -232,6 +275,14 @@ impl ProviderRegistry {
                                 return Err(error);
                             }
                             () = tokio::time::sleep(Duration::from_millis(1500 * (retries as u64 + 1))) => {}
+                        }
+                        attempt_req.thread_id = resumed_thread;
+                        if fresh_retry {
+                            attempt_req.prompt.clone_from(&original_prompt);
+                            prior.content.clear();
+                            prior.thread_id = None;
+                        } else {
+                            attempt_req.prompt = CONTINUATION_PROMPT.into();
                         }
                     }
                 }

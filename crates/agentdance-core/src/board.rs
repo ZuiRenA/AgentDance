@@ -606,6 +606,16 @@ static FENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?ms)^[ \t]*```([^`\r\n]*)\r?\n(.*?)(^[ \t]*```[ \t]*\r?$|\z)").unwrap()
 });
 
+pub(crate) fn ends_with_complete_fence(content: &str) -> bool {
+    let content = content.trim_end();
+    content.ends_with("```")
+        && FENCE.captures_iter(content).last().is_some_and(|capture| {
+            capture
+                .get(3)
+                .is_some_and(|closing| !closing.is_empty() && closing.end() == content.len())
+        })
+}
+
 fn is_delegation_label(label: &str) -> bool {
     let mut words = label.split_whitespace();
     match (words.next(), words.next(), words.next()) {
