@@ -492,12 +492,16 @@ function MessageCard({ message }: { message: Message }) {
         )}
       </header>
       {message.thinking && (
-        <details className="thinking">
+        <details className="thinking" open={!message.content.trim()}>
           <summary>{t.thinking}</summary>
           <pre>{message.thinking}</pre>
         </details>
       )}
-      {message.content && <Markdown content={message.content} />}
+      {message.content.trim() ? (
+        <Markdown content={message.content} />
+      ) : (
+        <p className="muted empty-reply">{t.emptyReply}</p>
+      )}
       {!!message.attachments?.length && (
         <div className="attachment-list">
           {message.attachments.map((attachment) => (

@@ -404,6 +404,10 @@ impl AgentEngine {
                                     format!("{} failed: {detail}", task.agent),
                                 );
                                 reply.thinking = failure.and_then(|failure| failure.thinking.clone());
+                                if let Some(partial) = failure.map(|failure| failure.content.trim()).filter(|text| !text.is_empty()) {
+                                    reply.content.push_str("\n\nPartial response:\n");
+                                    reply.content.push_str(partial);
+                                }
                                 (
                                     reply,
                                     failure.and_then(|failure| failure.thread_id.clone()),

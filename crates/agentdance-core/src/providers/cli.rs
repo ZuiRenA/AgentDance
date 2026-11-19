@@ -21,6 +21,8 @@ pub(super) struct StreamOutput {
     pub thread_id: Option<String>,
     errors: String,
     failed: bool,
+    fallback: String,
+    result_diagnostic: String,
 }
 
 #[derive(Debug)]
@@ -135,6 +137,16 @@ pub async fn run(
             !output.failed,
             "{provider} reported an error: {}",
             output.errors.trim()
+        );
+        if output.content.trim().is_empty() && !output.fallback.trim().is_empty() {
+            output.content = output.fallback.clone();
+            chunk(output.content.clone());
+        }
+        ensure!(
+            !output.content.trim().is_empty(),
+            "{provider} completed its tool steps without producing a final text reply. {} {}",
+            diagnostics.trim(),
+            output.result_diagnostic
         );
         Ok(())
     })
@@ -330,6 +342,48 @@ fn codex_activity(kind: &str, item: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn first_text(value: &serde_json::Value, keys: &[&str]) -> String {
+    keys.iter()
+        .filter_map(|key| value[*key].as_str())
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn human_text(value: &serde_json::Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    let text = first_text(
+        value,
+        &["short_error", "message", "text", "response", "error"],
+    );
+    if text.is_empty() && nonempty(value) {
+        value.to_string()
+    } else {
+        text
+    }
+}
+
+fn nonempty(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(text) => !text.trim().is_empty(),
+        serde_json::Value::Object(items) => !items.is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        _ => true,
+    }
+}
+
+fn concise(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = text.chars().take(120).collect();
+    if text.chars().count() > 120 {
+        short.push('…');
+    }
+    short
+}
+
 async fn read_stdout(
     reader: impl AsyncRead + Unpin,
     mode: StreamMode,
@@ -343,9 +397,26 @@ async fn read_stdout(
     let mut lines = BufReader::new(reader).lines();
     let mut reasoning = HashMap::<String, String>::new();
     let mut emitted = HashMap::<String, String>::new();
+    let mut active_tools = HashSet::new();
+    let mut completed_tools = HashSet::new();
     let mut claude_message = "claude".to_owned();
     while let Some(line) = lines.next_line().await? {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            let line = line.trim();
+            if matches!(mode, StreamMode::Agy)
+                && (line.starts_with("AGY_ERROR:")
+                    || line.starts_with("error:")
+                    || line.starts_with("Error:"))
+            {
+                let detail = line
+                    .strip_prefix("AGY_ERROR:")
+                    .and_then(|json| serde_json::from_str::<serde_json::Value>(json.trim()).ok())
+                    .map(|value| human_text(&value))
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| line.to_owned());
+                let _ = writeln!(output.errors, "{detail}");
+                output.failed = true;
+            }
             continue;
         };
         let kind = value["type"].as_str().unwrap_or_default();
@@ -357,28 +428,133 @@ async fn read_stdout(
                     output.thread_id = value["conversation_id"].as_str().map(str::to_owned);
                 }
                 "step_update" => {
-                    activity = value["step_update"]["thinking_delta"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .into();
-                    delta = value["step_update"]["text_delta"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .into()
+                    let step = &value["step_update"];
+                    let id = step["step_index"].to_string();
+                    activity = step["thinking_delta"].as_str().unwrap_or_default().into();
+                    if activity.is_empty() {
+                        activity = append_delta(
+                            reasoning.entry(id.clone()).or_default(),
+                            step["thinking"].as_str().unwrap_or_default().into(),
+                        );
+                    }
+                    delta = step["text_delta"].as_str().unwrap_or_default().into();
+                    let previous = emitted.entry(id.clone()).or_default();
+                    if !delta.is_empty() {
+                        previous.push_str(&delta);
+                    } else if step["step_type"] == "agent_response" {
+                        delta = append_delta(previous, first_text(step, &["text", "response"]));
+                    }
+                    if step["step_type"] == "tool" {
+                        let info = &step["tool_info"];
+                        let name = step["tool_name"]
+                            .as_str()
+                            .or_else(|| info["name"].as_str())
+                            .unwrap_or("tool");
+                        let parameters = &info["parameters"];
+                        let summary = first_text(
+                            parameters,
+                            &[
+                                "summary", "question", "message", "response", "text", "answer",
+                                "content",
+                            ],
+                        );
+                        if matches!(name, "finish" | "ask_question" | "ask_permission")
+                            && !summary.trim().is_empty()
+                        {
+                            output.fallback.clone_from(&summary);
+                        }
+                        let parameter = if summary.is_empty() {
+                            first_text(
+                                parameters,
+                                &[
+                                    "CommandLine",
+                                    "command",
+                                    "Path",
+                                    "AbsolutePath",
+                                    "TargetFile",
+                                    "Query",
+                                    "DirectoryPath",
+                                    "SearchPath",
+                                    "path",
+                                    "query",
+                                ],
+                            )
+                        } else {
+                            summary
+                        };
+                        let state = step["state"].as_str().unwrap_or_default();
+                        let tool_output = human_text(&info["output"]);
+                        let lower = tool_output.to_lowercase();
+                        let tool_error = ["error", "failed", "permission denied"]
+                            .iter()
+                            .any(|word| lower.contains(word))
+                            || nonempty(&info["error"])
+                            || info["output"]["success"] == false;
+                        let show = if state == "ACTIVE" {
+                            active_tools.insert(id.clone())
+                        } else {
+                            state == "DONE"
+                                && completed_tools.insert(id.clone())
+                                && (tool_error || !active_tools.contains(&id))
+                        };
+                        if show {
+                            let _ = writeln!(
+                                activity,
+                                "> {name} {}{}",
+                                concise(&parameter),
+                                if state == "DONE" {
+                                    format!(
+                                        " ({})",
+                                        if tool_error {
+                                            concise(&tool_output)
+                                        } else {
+                                            "completed".into()
+                                        }
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            );
+                        }
+                    } else if step["step_type"] == "error_message" {
+                        let error = human_text(step);
+                        let error = if error.is_empty() {
+                            step.to_string()
+                        } else {
+                            error
+                        };
+                        let _ = writeln!(output.errors, "{error}");
+                        let _ = writeln!(activity, "Error: {error}");
+                        output.failed = true;
+                    }
                 }
                 "result" => {
-                    if output.content.is_empty() {
-                        delta = value["result"]["response"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .into();
+                    let result = &value["result"];
+                    let status = result["status"].as_str().unwrap_or_default().trim();
+                    let reason = result["finished_reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim();
+                    output.result_diagnostic = format!("status={status}, finished_reason={reason}");
+                    if output.content.trim().is_empty() {
+                        delta = first_text(result, &["response", "text", "message"]);
                     }
-                    if value["result"]["status"] == "ERROR"
-                        || value["result"].get("error").is_some()
-                        || value.get("error").is_some()
+                    if (!status.is_empty() && !status.eq_ignore_ascii_case("SUCCESS"))
+                        || nonempty(&result["error"])
+                        || nonempty(&value["error"])
+                        || matches!(
+                            reason.to_lowercase().as_str(),
+                            "error" | "cancelled" | "permission_denied"
+                        )
                     {
                         output.failed = true;
-                        let _ = writeln!(output.errors, "{line}");
+                        let _ = writeln!(
+                            output.errors,
+                            "{}: {} {}",
+                            output.result_diagnostic,
+                            human_text(&result["error"]),
+                            human_text(&value["error"])
+                        );
                     }
                 }
                 _ => {}

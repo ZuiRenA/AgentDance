@@ -1203,3 +1203,93 @@ printf '%s\n' '{"event":"step_update","step_update":{"thinking_delta":"evidence"
     }
     assert_eq!(trace, "Considering evidenceConsidering evidence");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_tool_activity_and_empty_reply_regressions() {
+    use agentdance_core::models::Author;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let cases = [
+        (
+            r#"{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","text_delta":"Answer"}}
+{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","text":"Answer"}}
+{"event":"result","result":{"status":"SUCCESS","error":null,"response":"Answer"}}"#,
+            "Answer",
+            false,
+        ),
+        (
+            r#"{"event":"result","result":{"status":"MAX_TURNS","response":""}}"#,
+            "MAX_TURNS",
+            true,
+        ),
+        (
+            r#"AGY_ERROR: {"short_error":"quota exhausted"}"#,
+            "quota exhausted",
+            true,
+        ),
+        (
+            r#"{"event":"result","result":{"status":"SUCCESS","response":""}}"#,
+            "without producing a final text reply",
+            true,
+        ),
+        (
+            r#"{"event":"step_update","step_update":{"step_index":4,"step_type":"tool","state":"DONE","tool_name":"finish","tool_info":{"parameters":{"summary":"Work completed"}}}}"#,
+            "Work completed",
+            false,
+        ),
+        (
+            r#"{"event":"result","result":{"status":"success","finished_reason":"permission_denied","error":null}}"#,
+            "permission_denied",
+            true,
+        ),
+        (r#"Error: connection lost"#, "connection lost", true),
+    ];
+    for (tail, expected, failed) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("agy");
+        let prefix = r#"{"event":"init","conversation_id":"tool-thread"}
+{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"echo 检查"}}}}
+{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","state":"DONE","tool_name":"run_command","tool_info":{"output":"ok"}}}}"#;
+        fs::write(&binary, format!("#!/bin/sh\ncat <<'AGY_FIXTURE'\n{prefix}\nAGY_FIXTURE\nsleep 1\ncat <<'AGY_FIXTURE'\n{tail}\nAGY_FIXTURE\n")).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = fixture_config();
+        let settings = config.providers.get_mut(&Gemini).unwrap();
+        settings.binary = binary.display().to_string();
+        settings.args = vec!["-p".into(), "{prompt}".into()];
+        let store = Store::new(temp.path().join("state"));
+        let engine = AgentEngine::new(store.clone(), config);
+        let session = engine.create_session("Tools", temp.path().into()).unwrap();
+        let mut events = engine.subscribe();
+        let run = engine.post_message(&session.id, "@gemini inspect");
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => panic!("finished before live activity: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_millis(800), async {
+                loop {
+                    if let WorkflowEvent::AgentThinking { chunk, .. } = events.recv().await.unwrap() {
+                        assert!(chunk.contains("> run_command echo 检查"));
+                        break;
+                    }
+                }
+            }) => result.unwrap(),
+        }
+        let replies = run.await.unwrap();
+        let reply = &replies[0];
+        assert!(reply.content.contains(expected), "{}", reply.content);
+        assert_eq!(reply.author == Author::System, failed);
+        assert_eq!(
+            reply
+                .thinking
+                .as_ref()
+                .unwrap()
+                .matches("run_command")
+                .count(),
+            1
+        );
+        let saved = store.load_session(&session.id).unwrap();
+        assert_eq!(saved.messages.last().unwrap().thinking, reply.thinking);
+        assert_eq!(saved.provider_threads[&Gemini], "tool-thread");
+        assert!(!reply.content.trim().is_empty());
+    }
+}
