@@ -257,6 +257,8 @@ pub fn discover_projects_at(home: &Path) -> Result<Vec<DiscoveredProject>> {
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelOption {
+    #[serde(default)]
+    pub label: Option<String>,
     pub id: String,
     pub efforts: Vec<String>,
 }
@@ -312,6 +314,7 @@ pub fn parse_codex_model_options(json: &str) -> Result<Vec<ModelOption>> {
             if !models.iter().any(|m| m.id == id) {
                 models.push(ModelOption {
                     id: id.into(),
+                    label: None,
                     efforts,
                 });
             }
@@ -327,9 +330,15 @@ pub fn parse_codex_models(json: &str) -> Result<Vec<String>> {
 }
 fn include_model(catalog: &mut ProviderModelCatalog, id: &str, first: bool) {
     let id = id.trim();
-    if !id.is_empty() && !catalog.models.iter().any(|m| m.id == id) {
+    if !id.is_empty()
+        && !catalog
+            .models
+            .iter()
+            .any(|m| m.id == id || m.label.as_deref() == Some(id))
+    {
         let option = ModelOption {
             id: id.into(),
+            label: None,
             efforts: catalog.default_efforts.clone(),
         };
         if first {
@@ -458,32 +467,64 @@ pub async fn refresh_provider_models(
         .filter(|p| p.enabled && Path::new(&p.binary).file_name().is_some_and(|n| n == "agy"))
     {
         let mut command = tokio::process::Command::new(&provider.binary);
-        command.arg("models").kill_on_drop(true);
+        command
+            .arg("models")
+            .kill_on_drop(true)
+            .env("PATH", crate::providers::execution_path())
+            .envs(crate::proxy::proxy_env_for_config(config));
         if let Ok(Ok(output)) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), command.output()).await
+            tokio::time::timeout(std::time::Duration::from_secs(6), command.output()).await
         {
             if output.status.success() {
-                let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
-                for line in String::from_utf8_lossy(&output.stdout).lines() {
-                    let clean = ansi.replace_all(line, "");
-                    let name = clean.trim().trim_start_matches(['*', '•', '-', '✓']).trim();
-                    // Accept model identifiers/display names; ignore headings and progress chatter.
-                    if (!name.contains(char::is_whitespace)
-                        && name.contains('-')
-                        && name
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c)))
-                        || name.starts_with("gemini-")
-                        || name.starts_with("Gemini ")
-                        || name.starts_with("claude-")
-                        || name.starts_with("Claude ")
-                        || name.starts_with("gpt-")
-                    {
-                        include_model(catalogs.get_mut(&Gemini).unwrap(), name, false);
+                let models = parse_agy_models_output(&String::from_utf8_lossy(&output.stdout));
+                if !models.is_empty() {
+                    let catalog = catalogs.get_mut(&Gemini).unwrap();
+                    catalog.models = models;
+                    if let Some(model) = provider.model.as_deref() {
+                        include_model(catalog, model, false);
                     }
                 }
             }
         }
     }
     catalogs
+}
+
+pub fn parse_agy_models_output(stdout: &str) -> Vec<ModelOption> {
+    let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+    let mut models: Vec<ModelOption> = Vec::new();
+    for line in stdout.lines() {
+        let clean = ansi.replace_all(line, "");
+        let line = clean.trim().trim_start_matches(['*', '•', '-', '✓']).trim();
+        let (id, label) = line.split_once('\t').map_or((line, None), |(id, label)| {
+            (
+                id.trim(),
+                Some(label.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            )
+        });
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c))
+        {
+            continue;
+        }
+        if !id.contains('-') || id.eq_ignore_ascii_case("error:") {
+            continue;
+        }
+        if let Some(existing) = models.iter_mut().find(|m| m.id == id) {
+            if label.is_some() {
+                existing.label = label;
+            }
+        } else {
+            models.push(ModelOption {
+                id: id.to_owned(),
+                label,
+                efforts: vec![],
+            });
+        }
+    }
+    models
 }

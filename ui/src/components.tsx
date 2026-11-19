@@ -572,6 +572,16 @@ export function Settings({
         >
           <section className="settings-section">
             <h3>{t.appearance}</h3>
+            <label>
+              {t.networkProxy}
+              <input
+                value={draft.proxy_url ?? ""}
+                placeholder={t.proxyPlaceholder}
+                onChange={(event) =>
+                  setDraft({ ...draft, proxy_url: event.target.value })
+                }
+              />
+            </label>
             <div className="appearance-fields">
               <div className="segmented" role="group" aria-label={t.theme}>
                 {(["system", "light", "dark"] as const).map((theme) => (

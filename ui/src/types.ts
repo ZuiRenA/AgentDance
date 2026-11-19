@@ -70,6 +70,7 @@ export interface ProjectWorkspace {
 }
 
 export interface AppConfig {
+  proxy_url?: string | null;
   lead_provider?: Provider | null;
   theme: ThemeMode;
   language: LanguageMode;
@@ -183,7 +184,7 @@ export type WorkflowEvent =
   | { type: "pipeline_completed"; run_id: string; summary: string }
   | { type: "pipeline_failed"; run_id: string; error: string };
 
-export type ModelOption = { id: string; efforts: string[] };
+export type ModelOption = { id: string; label?: string | null; efforts: string[] };
 export type ProviderModelCatalog = {
   models: ModelOption[];
   default_efforts: string[];

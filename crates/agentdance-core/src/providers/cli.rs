@@ -44,13 +44,15 @@ impl std::error::Error for CliFailure {}
 
 pub async fn run(
     provider: ProviderKind,
-    config: &ProviderConfig,
+    settings: &crate::config::AppConfig,
     req: &AgentRequest,
     binary: PathBuf,
     chunk: impl Fn(String),
     on_thinking: impl Fn(String),
     mut cancel: Option<watch::Receiver<bool>>,
 ) -> Result<StreamOutput> {
+    let config = &settings.providers[&provider];
+    let proxy_env = crate::proxy::proxy_env_for_config(settings);
     let mut prompt = match &req.system_role {
         Some(role) => format!("Role: {role}\n\n{}", req.prompt),
         None => req.prompt.clone(),
@@ -85,7 +87,9 @@ pub async fn run(
         stream_mode(config, &binary)
     };
     let mut command = Command::new(&binary);
-    command.env("PATH", execution_path());
+    command
+        .env("PATH", execution_path())
+        .envs(proxy_env.clone());
     command
         .current_dir(&req.cwd)
         .kill_on_drop(true)
@@ -98,7 +102,18 @@ pub async fn run(
         .stderr(Stdio::piped());
     command.args(match resume {
         Some(id) => codex_resume_args(config, req, &attachment_paths, id, &prompt),
-        None => invocation_args(config, req, &binary, &prompt, &cwd, &attachment_paths).await,
+        None => {
+            invocation_args(
+                config,
+                req,
+                &binary,
+                &prompt,
+                &cwd,
+                &attachment_paths,
+                &proxy_env,
+            )
+            .await
+        }
     });
     let mut output = StreamOutput::default();
     let mut stderr_output = String::new();
@@ -739,7 +754,7 @@ async fn read_stdout(
     Ok(())
 }
 
-pub(super) fn execution_path() -> std::ffi::OsString {
+pub(crate) fn execution_path() -> std::ffi::OsString {
     let mut paths: Vec<_> =
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
     let mut extra = vec![PathBuf::from("/opt/homebrew/bin")];
@@ -772,11 +787,17 @@ fn has_option(config: &ProviderConfig, options: &[&str]) -> bool {
         })
 }
 
-async fn codex_exec_approval(binary: &std::path::Path, cwd: &std::path::Path) -> Vec<String> {
+async fn codex_exec_approval(
+    binary: &std::path::Path,
+    cwd: &std::path::Path,
+    proxy_env: &[(String, String)],
+) -> Vec<String> {
     // Recent Codex releases removed --full-auto. Probe the parser without running a task.
     let help = tokio::time::timeout(
         Duration::from_secs(2),
         Command::new(binary)
+            .envs(proxy_env.iter().cloned())
+            .env("PATH", execution_path())
             .args(["exec", "--full-auto", "--help"])
             .current_dir(cwd)
             .kill_on_drop(true)
@@ -878,6 +899,7 @@ async fn invocation_args(
     prompt: &str,
     cwd: &std::path::Path,
     attachment_paths: &[PathBuf],
+    proxy_env: &[(String, String)],
 ) -> Vec<String> {
     let agy = binary.file_name().is_some_and(|name| name == "agy");
     let codex = binary.file_name().is_some_and(|name| name == "codex");
@@ -1033,7 +1055,7 @@ async fn invocation_args(
                 ],
             )
         {
-            options.extend(codex_exec_approval(binary, cwd).await);
+            options.extend(codex_exec_approval(binary, cwd, proxy_env).await);
         }
         if !has_option(config, &["--thread-source"]) {
             options.extend(["--thread-source".into(), "vscode".into()]);

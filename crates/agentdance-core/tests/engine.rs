@@ -731,9 +731,11 @@ async fn refresh_merges_live_agy_models_and_ignores_errors() {
     let binary = temp.path().join("agy");
     let mut config = AppConfig::default();
     config.providers.get_mut(&Gemini).unwrap().binary = binary.display().to_string();
-    fs::write(&binary, "#!/bin/sh\nprintf 'Available models:\\n\\033[32m• custom-live-model\\033[0m\\nGemini 4 Live (High)\\nLoading...\\ncustom-live-model\\n'\n").unwrap();
+    fs::write(&binary, "#!/bin/sh\nprintf 'Available models:\\n\\033[32m• custom-live-model\\033[0m\\ngemini-4-live-high\\tGemini 4 Live (High)\\nLoading...\\ncustom-live-model\\n'\n").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    config.providers.get_mut(&Gemini).unwrap().model = Some("Gemini 4 Live (High)".into());
     let catalogs = refresh_provider_models(&config).await;
+    assert_eq!(catalogs[&Gemini].models.len(), 2);
     assert_eq!(
         catalogs[&Gemini]
             .models
@@ -742,10 +744,9 @@ async fn refresh_merges_live_agy_models_and_ignores_errors() {
             .count(),
         1
     );
-    assert!(catalogs[&Gemini]
-        .models
-        .iter()
-        .any(|m| m.id == "Gemini 4 Live (High)"));
+    assert!(catalogs[&Gemini].models.iter().any(
+        |m| m.id == "gemini-4-live-high" && m.label.as_deref() == Some("Gemini 4 Live (High)")
+    ));
     assert!(!catalogs[&Gemini]
         .models
         .iter()
@@ -1652,4 +1653,78 @@ printf '%s\n' "$@"
     assert!(reply.content.starts_with(
         "exec\n-c\napproval_policy=\"never\"\n-c\nsandbox_mode=\"workspace-write\"\n--thread-source\nvscode\n"
     ));
+}
+
+#[test]
+fn system_proxy_dictionary_parses_enabled_protocols_and_exceptions() {
+    let env: std::collections::HashMap<_, _> = agentdance_core::proxy::parse_scutil_proxy(
+        r#"<dictionary> {
+  ExceptionsList : <array> {
+    0 : localhost
+    1 : 127.*
+    2 : <local>
+  }
+  HTTPEnable : 1
+  HTTPProxy : 127.0.0.1
+  HTTPPort : 7890
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7890
+  SOCKSEnable : 1
+  SOCKSProxy : 127.0.0.1
+  SOCKSPort : 7890
+}"#,
+    )
+    .into_iter()
+    .collect();
+    for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"] {
+        assert_eq!(env[key], "http://127.0.0.1:7890");
+    }
+    assert_eq!(env["ALL_PROXY"], "socks5://127.0.0.1:7890");
+    assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,127.*");
+    assert_eq!(env["NO_PROXY"], env["no_proxy"]);
+    assert!(agentdance_core::proxy::parse_scutil_proxy(
+        "HTTPEnable : 0\nHTTPProxy : localhost\nHTTPPort : 7890"
+    )
+    .is_empty());
+}
+
+#[tokio::test]
+async fn explicit_proxy_reaches_cli_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture_config();
+    config.proxy_url = Some(" http://127.0.0.1:7890 ".into());
+    let env = agentdance_core::proxy::proxy_env_for_config(&config);
+    assert_eq!(env.len(), 8);
+    for (key, value) in &env {
+        assert_eq!(
+            value,
+            if key.eq_ignore_ascii_case("no_proxy") {
+                "localhost,127.0.0.1"
+            } else {
+                "http://127.0.0.1:7890"
+            }
+        );
+    }
+    config.providers.get_mut(&Codex).unwrap().args = vec![
+        "-c".into(),
+        "printf '%s|%s|%s|%s' \"$HTTP_PROXY\" \"$https_proxy\" \"$ALL_PROXY\" \"$NO_PROXY\"".into(),
+    ];
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let response = engine
+        .dispatch_single(Codex, "test".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert!(response.content.contains(
+        "http://127.0.0.1:7890|http://127.0.0.1:7890|http://127.0.0.1:7890|localhost,127.0.0.1"
+    ));
+}
+
+#[test]
+fn agy_models_parse_labels_slugs_and_duplicates() {
+    let models = agentdance_core::discovery::parse_agy_models_output("Fetching available models...\n⠋ Loading\nError: ignored\n\u{1b}[32mgemini-4-neon-high\tGemini 4 Neon (High)\u{1b}[0m\ngemini-4-neon-high\ngpt-test\n");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].id, "gemini-4-neon-high");
+    assert_eq!(models[0].label.as_deref(), Some("Gemini 4 Neon (High)"));
+    assert_eq!(models[1].label, None);
 }

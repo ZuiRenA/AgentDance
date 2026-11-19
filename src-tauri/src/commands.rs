@@ -31,10 +31,17 @@ fn error_text(error: impl std::fmt::Display) -> String {
 #[tauri::command]
 pub(crate) async fn get_bootstrap_state(engine: Engine<'_>) -> CommandResult<BootstrapState> {
     let _ = engine.sync_external_projects(false);
+    let config = engine.config();
+    let provider_models = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        agentdance_core::discovery::refresh_provider_models(&config),
+    )
+    .await
+    .unwrap_or_else(|_| agentdance_core::discovery::discover_provider_models(&config));
     Ok(BootstrapState {
         sessions: engine.list_sessions().map_err(error_text)?,
         presets: built_in_presets(),
-        provider_models: agentdance_core::discovery::discover_provider_models(&engine.config()),
+        provider_models,
         config: engine.config(),
         providers: engine.registry().check_health().await,
         mcp_snippets: AppConfig::mcp_snippets("agentdance"),

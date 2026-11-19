@@ -1,6 +1,6 @@
 mod cli;
 
-pub(crate) use cli::CliFailure;
+pub(crate) use cli::{execution_path, CliFailure};
 
 use crate::{config::AppConfig, models::*, store::Store};
 use anyhow::{ensure, Context, Result};
@@ -106,7 +106,7 @@ impl ProviderRegistry {
                 .with_context(|| {
                     format!("{provider}: cannot resolve executable {}", config.binary)
                 })?;
-            cli::run(provider, config, &req, path, chunk, thinking, cancel).await
+            cli::run(provider, &settings, &req, path, chunk, thinking, cancel).await
         }
         .await;
         let latency_ms = started.elapsed().as_millis() as u64;

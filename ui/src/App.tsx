@@ -263,8 +263,13 @@ function AgentModelSwitcher({
     document.addEventListener("pointerdown", close);
     return () => document.removeEventListener("pointerdown", close);
   }, [open]);
+  const selectedOption = catalog.models.find(
+    (option) => option.id === model || option.label === model,
+  );
+  const selectedId = selectedOption?.id ?? model;
+  const selectedLabel = selectedOption?.label ?? model ?? t.defaultModel;
   const options = Array.from(
-    new Set([...(model ? [model] : []), ...catalog.models.map((m) => m.id)]),
+    new Set([...(selectedId ? [selectedId] : []), ...catalog.models.map((m) => m.id)]),
   );
   function select(value: string | null) {
     setOpen(false);
@@ -288,8 +293,8 @@ function AgentModelSwitcher({
         type="button"
         className="agent-model-trigger"
         disabled={disabled}
-        title={`${t.selectModel}: ${model ?? t.defaultModel}`}
-        aria-label={`${t.selectModel}: ${model ?? t.defaultModel}`}
+        title={`${t.selectModel}: ${selectedLabel}`}
+        aria-label={`${t.selectModel}: ${selectedLabel}`}
         aria-expanded={open}
         onClick={() => {
           const rect = trigger.current?.getBoundingClientRect();
@@ -304,7 +309,7 @@ function AgentModelSwitcher({
           setOpen(!open);
         }}
       >
-        <span>{model ?? t.defaultEffort}</span>
+        <span>{catalog.models.find((m) => m.id === model || m.label === model)?.label ?? model ?? t.defaultModel}</span>
         {effort && <small className="agent-effort-tag">· {effort}</small>}
         <ChevronDown size={11} />
       </button>
@@ -325,8 +330,8 @@ function AgentModelSwitcher({
             {[
               null,
               ...new Set([
-                ...(catalog.models.find((m) => m.id === model)?.efforts.length
-                  ? catalog.models.find((m) => m.id === model)!.efforts
+                ...(catalog.models.find((m) => (m.id === model || m.label === model))?.efforts.length
+                  ? catalog.models.find((m) => (m.id === model || m.label === model))!.efforts
                   : catalog.default_efforts),
                 ...(effort ? [effort] : []),
               ]),
@@ -370,11 +375,11 @@ function AgentModelSwitcher({
               <button
                 type="button"
                 key={value ?? "default"}
-                aria-pressed={value === model}
-                onClick={() => select(value)}
+                aria-pressed={value === selectedId}
+                onClick={() => select(catalog.models.find((m) => m.id === value || m.label === value)?.id ?? value)}
               >
-                <span>{value ?? t.defaultModel}</span>
-                {value === model && <Check size={13} />}
+                <span>{catalog.models.find((m) => m.id === value || m.label === value)?.label ?? value ?? t.defaultModel}</span>
+                {value === selectedId && <Check size={13} />}
               </button>
             ))}
           </div>

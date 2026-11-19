@@ -55,6 +55,8 @@ pub struct ProjectWorkspace {
 #[serde(default)]
 pub struct AppConfig {
     #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
     pub lead_provider: Option<ProviderKind>,
     pub providers: HashMap<ProviderKind, ProviderConfig>,
     pub default_workspace: PathBuf,
@@ -99,6 +101,7 @@ impl Default for AppConfig {
             })
             .collect();
         let mut config = Self {
+            proxy_url: None,
             providers,
             lead_provider: None,
             default_workspace: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
