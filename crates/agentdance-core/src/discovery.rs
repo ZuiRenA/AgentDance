@@ -418,16 +418,28 @@ pub fn discover_provider_models_at(
             }
         }
         if kind == Gemini && agy {
-            for model in [
-                "Gemini 4 Neon (High)",
-                "Gemini 4 Neon (Medium)",
-                "Gemini 4 Neon (Low)",
-            ] {
-                include_model(&mut catalog, model, false);
+            let cached = std::fs::read_to_string(home.join(".agentdance/agy_models_cache.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Vec<ModelOption>>(&s).ok())
+                .filter(|models| !models.is_empty());
+            if let Some(models) = cached {
+                catalog.models = models;
+            } else {
+                for model in [
+                    "Gemini 4 Neon (High)",
+                    "Gemini 4 Neon (Medium)",
+                    "Gemini 4 Neon (Low)",
+                ] {
+                    include_model(&mut catalog, model, false);
+                }
+                for model in base {
+                    include_model(&mut catalog, &model, false);
+                }
             }
-        }
-        for model in base {
-            include_model(&mut catalog, &model, false);
+        } else {
+            for model in base {
+                include_model(&mut catalog, &model, false);
+            }
         }
         let settings = match kind {
             Gemini => Some(".gemini/antigravity-cli/settings.json"),
@@ -441,7 +453,11 @@ pub fn discover_provider_models_at(
                 .and_then(|v| v["model"].as_str().map(str::to_owned))
             {
                 // Active local setting belongs at the front, retaining model metadata.
-                if let Some(index) = catalog.models.iter().position(|m| m.id == model) {
+                if let Some(index) = catalog
+                    .models
+                    .iter()
+                    .position(|m| m.id == model || m.label.as_deref() == Some(model.as_str()))
+                {
                     let option = catalog.models.remove(index);
                     catalog.models.insert(0, option);
                 } else {
@@ -473,11 +489,25 @@ pub async fn refresh_provider_models(
             .env("PATH", crate::providers::execution_path())
             .envs(crate::proxy::proxy_env_for_config(config));
         if let Ok(Ok(output)) =
-            tokio::time::timeout(std::time::Duration::from_secs(6), command.output()).await
+            tokio::time::timeout(std::time::Duration::from_secs(25), command.output()).await
         {
             if output.status.success() {
                 let models = parse_agy_models_output(&String::from_utf8_lossy(&output.stdout));
                 if !models.is_empty() {
+                    if let Some(cache_path) = std::env::var_os("AGENTDANCE_HOME")
+                        .map(PathBuf::from)
+                        .or_else(|| {
+                            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".agentdance"))
+                        })
+                        .map(|root| root.join("agy_models_cache.json"))
+                    {
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&models) {
+                            let _ = std::fs::write(&cache_path, bytes);
+                        }
+                    }
                     let catalog = catalogs.get_mut(&Gemini).unwrap();
                     catalog.models = models;
                     if let Some(model) = provider.model.as_deref() {

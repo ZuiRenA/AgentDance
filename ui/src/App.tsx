@@ -832,6 +832,16 @@ function Studio({
           )?.id ?? "",
         );
         setPresetId(state.presets[0]?.id ?? "");
+        void api
+          .refreshProviderModels()
+          .then((provider_models) => {
+            if (!disposed) {
+              setBootstrap((current) =>
+                current ? { ...current, provider_models } : current,
+              );
+            }
+          })
+          .catch(() => {});
       } catch (error) {
         if (!disposed) setError(explain(error));
       }
