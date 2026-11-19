@@ -1,0 +1,205 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{fmt, path::PathBuf, str::FromStr};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Gemini,
+    Codex,
+    Claude,
+}
+
+impl ProviderKind {
+    pub const ALL: [Self; 3] = [Self::Gemini, Self::Codex, Self::Claude];
+}
+impl fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Gemini => "gemini",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        })
+    }
+}
+impl FromStr for ProviderKind {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "gemini" => Ok(Self::Gemini),
+            "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude),
+            _ => anyhow::bail!("unknown provider {value:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Author {
+    User,
+    Agent(ProviderKind),
+    System,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub is_image: bool,
+}
+
+impl Attachment {
+    pub fn from_path(id: String, name: String, path: PathBuf, mime_type: &str) -> Self {
+        let inferred = match std::path::Path::new(&name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "svg" => "image/svg+xml",
+            "bmp" => "image/bmp",
+            "tif" | "tiff" => "image/tiff",
+            "ico" => "image/x-icon",
+            "avif" => "image/avif",
+            "heic" => "image/heic",
+            "heif" => "image/heif",
+            "pdf" => "application/pdf",
+            "json" => "application/json",
+            "zip" => "application/zip",
+            "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "csv" => "text/csv",
+            "md" => "text/markdown",
+            "txt" => "text/plain",
+            _ => "application/octet-stream",
+        };
+        Self {
+            id,
+            name,
+            path,
+            mime_type: if mime_type.is_empty() {
+                inferred
+            } else {
+                mime_type
+            }
+            .into(),
+            is_image: mime_type.starts_with("image/") || inferred.starts_with("image/"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub delegated_by: Option<ProviderKind>,
+    pub id: String,
+    pub author: Author,
+    pub content: String,
+    pub thinking: Option<String>,
+    pub mentions: Vec<ProviderKind>,
+    pub latency_ms: Option<u64>,
+    pub created_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Artifact {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub content: String,
+    pub created_by: Author,
+    pub created_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub workspace_path: PathBuf,
+    pub messages: Vec<Message>,
+    pub artifacts: Vec<Artifact>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderStatus {
+    Ready,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderHealth {
+    pub provider: ProviderKind,
+    pub binary: String,
+    pub resolved_path: Option<String>,
+    pub version: Option<String>,
+    pub status: ProviderStatus,
+    pub note: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkflowEvent {
+    MessageAdded {
+        session_id: String,
+        message: Message,
+    },
+    AgentStarted {
+        session_id: String,
+        provider: ProviderKind,
+        role: Option<String>,
+    },
+    AgentChunk {
+        session_id: String,
+        provider: ProviderKind,
+        chunk: String,
+    },
+    AgentFinished {
+        session_id: String,
+        provider: ProviderKind,
+        latency_ms: u64,
+    },
+    ArtifactAdded {
+        session_id: String,
+        artifact: Artifact,
+    },
+    PipelineStarted {
+        run_id: String,
+        preset_id: String,
+        goal: String,
+    },
+    StageStarted {
+        run_id: String,
+        stage_id: String,
+        stage_name: String,
+    },
+    StepCompleted {
+        run_id: String,
+        stage_id: String,
+        step_id: String,
+        provider: ProviderKind,
+        role: String,
+        output: String,
+        latency_ms: u64,
+    },
+    PipelineCompleted {
+        run_id: String,
+        summary: String,
+    },
+    PipelineFailed {
+        run_id: String,
+        error: String,
+    },
+}

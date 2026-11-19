@@ -1,0 +1,51 @@
+mod commands;
+
+use agentdance_core::AgentEngine;
+use std::sync::Arc;
+use tauri::{Emitter, Manager};
+use tokio::sync::broadcast::error::RecvError;
+
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let engine = Arc::new(AgentEngine::from_env().map_err(std::io::Error::other)?);
+            let mut events = engine.subscribe();
+            let handle = app.handle().clone();
+            app.manage(engine);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match events.recv().await {
+                        Ok(event) => {
+                            if let Err(error) = handle.emit("agentdance://event", event) {
+                                eprintln!("Failed to emit workflow event: {error}");
+                            }
+                        }
+                        Err(RecvError::Lagged(count)) => {
+                            eprintln!("Workflow event listener missed {count} events");
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_bootstrap_state,
+            commands::check_providers,
+            commands::refresh_provider_models,
+            commands::open_external_link,
+            commands::pick_workspace_directory,
+            commands::create_session,
+            commands::get_session,
+            commands::delete_session,
+            commands::update_session_workspace,
+            commands::post_board_message,
+            commands::save_attachment,
+            commands::pick_attachment_files,
+            commands::run_pipeline,
+            commands::update_config,
+            commands::sync_external_projects,
+        ])
+        .run(tauri::generate_context!())
+        .expect("running AgentDance desktop");
+}

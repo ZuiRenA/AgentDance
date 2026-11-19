@@ -1,0 +1,15 @@
+import type { Provider, ProviderConfig } from "./types";
+
+export function defaultProvider(provider: Provider): ProviderConfig {
+  return {
+    binary: provider,
+    args:
+      provider === "codex"
+        ? ["exec", "--skip-git-repo-check", "{prompt}"]
+        : ["-p", "{prompt}"],
+    model: null,
+    reasoning_effort: null,
+    enabled: true,
+    timeout_secs: 300,
+  };
+}

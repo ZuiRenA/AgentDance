@@ -1,0 +1,447 @@
+//! Read-only desktop project discovery and workspace mapping.
+use crate::config::{AppConfig, ProjectWorkspace};
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredProject {
+    pub name: String,
+    pub path: PathBuf,
+    pub agy_project_id: Option<String>,
+    pub codex_project_id: Option<String>,
+    pub extra_dirs: Vec<PathBuf>,
+}
+
+pub fn normalized_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.components().collect())
+}
+fn basename(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub fn parse_codex_projects(json: &str) -> Result<Vec<DiscoveredProject>> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    let mut projects = Vec::new();
+    if let Some(entries) = value.get("local-projects").and_then(|v| v.as_object()) {
+        for (id, entry) in entries {
+            let roots: Vec<PathBuf> = entry
+                .get("rootPaths")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+            if let Some(path) = roots.first() {
+                projects.push(DiscoveredProject {
+                    name: entry
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| basename(path)),
+                    path: path.clone(),
+                    codex_project_id: Some(id.clone()),
+                    agy_project_id: None,
+                    extra_dirs: roots[1..].to_vec(),
+                });
+            }
+        }
+    }
+    Ok(projects)
+}
+fn decode_uri(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file://")?;
+    // Only local absolute file URIs are workspace directories.
+    let raw = raw.strip_prefix("localhost").unwrap_or(raw);
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    if path.contains('\0') {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+pub fn parse_agy_projects(json: &str) -> Result<Vec<DiscoveredProject>> {
+    #[derive(Deserialize)]
+    struct Row {
+        project_id: String,
+        workspace_uris: String,
+    }
+    let rows: Vec<Row> = serde_json::from_str(json)?;
+    let mut projects = Vec::new();
+    for row in rows {
+        if row.project_id.is_empty() || row.project_id == "outside-of-project" {
+            continue;
+        }
+        let Ok(uris) = serde_json::from_str::<Vec<String>>(&row.workspace_uris) else {
+            continue;
+        };
+        let paths: Vec<_> = uris.iter().filter_map(|uri| decode_uri(uri)).collect();
+        if let Some(path) = paths.first() {
+            projects.push(DiscoveredProject {
+                name: basename(path),
+                path: path.clone(),
+                agy_project_id: Some(row.project_id),
+                codex_project_id: None,
+                extra_dirs: paths[1..].to_vec(),
+            });
+        }
+    }
+    Ok(projects)
+}
+fn merge_dirs(target: &mut Vec<PathBuf>, source: &[PathBuf], primary: &Path) {
+    let primary = normalized_path(primary);
+    for path in source {
+        let key = normalized_path(path);
+        if key != primary && !target.iter().any(|p| normalized_path(p) == key) {
+            target.push(path.clone());
+        }
+    }
+}
+pub fn merge_projects(
+    projects: impl IntoIterator<Item = DiscoveredProject>,
+) -> Vec<DiscoveredProject> {
+    let mut merged: Vec<DiscoveredProject> = Vec::new();
+    for mut project in projects {
+        let dirs = std::mem::take(&mut project.extra_dirs);
+        merge_dirs(&mut project.extra_dirs, &dirs, &project.path);
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|p| normalized_path(&p.path) == normalized_path(&project.path))
+        {
+            if project.codex_project_id.is_some() && project.name != basename(&project.path) {
+                existing.name = project.name.clone();
+            }
+            if project.agy_project_id.is_some() {
+                existing.agy_project_id = project.agy_project_id;
+            }
+            if project.codex_project_id.is_some() {
+                existing.codex_project_id = project.codex_project_id;
+            }
+            merge_dirs(
+                &mut existing.extra_dirs,
+                &project.extra_dirs,
+                &existing.path,
+            );
+        } else {
+            merged.push(project);
+        }
+    }
+    merged
+}
+pub fn merge_discovered_into_config(
+    config: &mut AppConfig,
+    discovered: &[DiscoveredProject],
+    import_new: bool,
+) -> bool {
+    let before = config.workspaces.clone();
+    for project in merge_projects(discovered.iter().cloned()) {
+        if let Some(workspace) = config
+            .workspaces
+            .iter_mut()
+            .find(|p| normalized_path(&p.path) == normalized_path(&project.path))
+        {
+            if project.agy_project_id.is_some() {
+                workspace.agy_project_id = project.agy_project_id;
+            }
+            if project.codex_project_id.is_some() {
+                workspace.codex_project_id = project.codex_project_id;
+            }
+            merge_dirs(
+                &mut workspace.extra_dirs,
+                &project.extra_dirs,
+                &workspace.path,
+            );
+        } else if import_new && project.path.exists() {
+            config.workspaces.push(ProjectWorkspace {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: project.name,
+                path: project.path,
+                agy_project_id: project.agy_project_id,
+                codex_project_id: project.codex_project_id,
+                extra_dirs: project.extra_dirs,
+            });
+        }
+    }
+    config.workspaces != before
+}
+pub fn discover_projects() -> Result<Vec<DiscoveredProject>> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Ok(Vec::new());
+    };
+    let mut projects = Vec::new();
+    let codex = home.join(".codex/.codex-global-state.json");
+    if codex.exists() {
+        projects.extend(parse_codex_projects(&std::fs::read_to_string(codex)?)?);
+    }
+    let agy = home.join(".gemini/antigravity/conversation_summaries.db");
+    if agy.exists() {
+        let output = Command::new("/usr/bin/sqlite3").args(["-readonly", "-json"]).arg(agy).arg("SELECT DISTINCT project_id, workspace_uris FROM conversation_summaries WHERE project_id != '' AND project_id != 'outside-of-project' AND workspace_uris != '';").output().context("reading AGY projects")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "AGY project query failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.stdout.is_empty() {
+            projects.extend(parse_agy_projects(std::str::from_utf8(&output.stdout)?)?);
+        }
+    }
+    Ok(merge_projects(projects))
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub efforts: Vec<String>,
+}
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderModelCatalog {
+    pub models: Vec<ModelOption>,
+    pub default_efforts: Vec<String>,
+}
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|s| (*s).to_owned()).collect()
+}
+pub fn parse_codex_model_options(json: &str) -> Result<Vec<ModelOption>> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    let mut models: Vec<ModelOption> = Vec::new();
+    for entry in value
+        .get("models")
+        .unwrap_or(&value)
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let id = entry
+            .get("slug")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                entry
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(id) = id {
+            let mut efforts = Vec::new();
+            for level in entry["supported_reasoning_levels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(effort) = level
+                    .as_str()
+                    .or_else(|| level["effort"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !efforts.iter().any(|s| s == effort) {
+                        efforts.push(effort.to_owned());
+                    }
+                }
+            }
+            if efforts.is_empty() {
+                efforts = strings(&["low", "medium", "high", "xhigh", "max"]);
+            }
+            if !models.iter().any(|m| m.id == id) {
+                models.push(ModelOption {
+                    id: id.into(),
+                    efforts,
+                });
+            }
+        }
+    }
+    Ok(models)
+}
+pub fn parse_codex_models(json: &str) -> Result<Vec<String>> {
+    Ok(parse_codex_model_options(json)?
+        .into_iter()
+        .map(|m| m.id)
+        .collect())
+}
+fn include_model(catalog: &mut ProviderModelCatalog, id: &str, first: bool) {
+    let id = id.trim();
+    if !id.is_empty() && !catalog.models.iter().any(|m| m.id == id) {
+        let option = ModelOption {
+            id: id.into(),
+            efforts: catalog.default_efforts.clone(),
+        };
+        if first {
+            catalog.models.insert(0, option);
+        } else {
+            catalog.models.push(option);
+        }
+    }
+}
+pub fn discover_provider_models(
+    config: &AppConfig,
+) -> std::collections::HashMap<crate::models::ProviderKind, ProviderModelCatalog> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    discover_provider_models_at(config, &home)
+}
+/// Explicit home directory keeps discovery fixtures isolated from the process environment.
+pub fn discover_provider_models_at(
+    config: &AppConfig,
+    home: &Path,
+) -> std::collections::HashMap<crate::models::ProviderKind, ProviderModelCatalog> {
+    use crate::models::ProviderKind::{Claude, Codex, Gemini};
+    let agy = config
+        .providers
+        .get(&Gemini)
+        .is_some_and(|p| Path::new(&p.binary).file_name().is_some_and(|n| n == "agy"));
+    let mut catalogs = std::collections::HashMap::new();
+    for (kind, defaults, base) in [
+        (
+            Codex,
+            strings(&["low", "medium", "high", "xhigh", "max", "ultra"]),
+            vec![],
+        ),
+        (
+            Gemini,
+            strings(&["low", "medium", "high", "xhigh", "max"]),
+            strings(&[
+                "gemini-3.1-pro",
+                "gemini-3.1-flash",
+                "gemini-3-pro",
+                "gemini-3-flash",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+            ]),
+        ),
+        (
+            Claude,
+            strings(&["low", "medium", "high", "max"]),
+            strings(&[
+                "opus",
+                "sonnet",
+                "haiku",
+                "claude-opus-4-6",
+                "claude-sonnet-4-6",
+                "claude-opus-4-5",
+                "claude-sonnet-4-5",
+                "claude-haiku-4-5",
+            ]),
+        ),
+    ] {
+        let mut catalog = ProviderModelCatalog {
+            models: vec![],
+            default_efforts: defaults,
+        };
+        if kind == Codex {
+            catalog.models = std::fs::read_to_string(home.join(".codex/models_cache.json"))
+                .ok()
+                .and_then(|s| parse_codex_model_options(&s).ok())
+                .unwrap_or_default();
+            if let Ok(text) = std::fs::read_to_string(home.join(".codex/config.toml")) {
+                if let Ok(value) = toml::from_str::<toml::Table>(&text) {
+                    if let Some(model) = value.get("model").and_then(|v| v.as_str()) {
+                        include_model(&mut catalog, model, true);
+                    }
+                }
+            }
+        }
+        if kind == Gemini && agy {
+            for model in [
+                "Gemini 4 Neon (High)",
+                "Gemini 4 Neon (Medium)",
+                "Gemini 4 Neon (Low)",
+            ] {
+                include_model(&mut catalog, model, false);
+            }
+        }
+        for model in base {
+            include_model(&mut catalog, &model, false);
+        }
+        let settings = match kind {
+            Gemini => Some(".gemini/antigravity-cli/settings.json"),
+            Claude => Some(".claude/settings.json"),
+            _ => None,
+        };
+        if let Some(path) = settings {
+            if let Some(model) = std::fs::read_to_string(home.join(path))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v["model"].as_str().map(str::to_owned))
+            {
+                // Active local setting belongs at the front, retaining model metadata.
+                if let Some(index) = catalog.models.iter().position(|m| m.id == model) {
+                    let option = catalog.models.remove(index);
+                    catalog.models.insert(0, option);
+                } else {
+                    include_model(&mut catalog, &model, true);
+                }
+            }
+        }
+        if let Some(model) = config.providers.get(&kind).and_then(|p| p.model.as_deref()) {
+            include_model(&mut catalog, model, true);
+        }
+        catalogs.insert(kind, catalog);
+    }
+    catalogs
+}
+pub async fn refresh_provider_models(
+    config: &AppConfig,
+) -> std::collections::HashMap<crate::models::ProviderKind, ProviderModelCatalog> {
+    use crate::models::ProviderKind::Gemini;
+    let mut catalogs = discover_provider_models(config);
+    if let Some(provider) = config
+        .providers
+        .get(&Gemini)
+        .filter(|p| p.enabled && Path::new(&p.binary).file_name().is_some_and(|n| n == "agy"))
+    {
+        let mut command = tokio::process::Command::new(&provider.binary);
+        command.arg("models").kill_on_drop(true);
+        if let Ok(Ok(output)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), command.output()).await
+        {
+            if output.status.success() {
+                let ansi = regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap();
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    let clean = ansi.replace_all(line, "");
+                    let name = clean.trim().trim_start_matches(['*', '•', '-', '✓']).trim();
+                    // Accept model identifiers/display names; ignore headings and progress chatter.
+                    if (!name.contains(char::is_whitespace)
+                        && name.contains('-')
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "-_.:/".contains(c)))
+                        || name.starts_with("gemini-")
+                        || name.starts_with("Gemini ")
+                        || name.starts_with("claude-")
+                        || name.starts_with("Claude ")
+                        || name.starts_with("gpt-")
+                    {
+                        include_model(catalogs.get_mut(&Gemini).unwrap(), name, false);
+                    }
+                }
+            }
+        }
+    }
+    catalogs
+}

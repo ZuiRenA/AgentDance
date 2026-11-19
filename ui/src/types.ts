@@ -1,0 +1,181 @@
+export const providerKinds = ["gemini", "codex", "claude"] as const;
+export type Provider = (typeof providerKinds)[number];
+export type Author = "user" | "system" | { agent: Provider };
+
+export interface Attachment {
+  id: string;
+  name: string;
+  path: string;
+  mime_type: string;
+  is_image: boolean;
+}
+
+export interface PendingAttachment extends Attachment {
+  preview_url?: string | null;
+}
+
+export interface Message {
+  attachments?: Attachment[];
+  role?: string | null;
+  delegated_by?: Provider | null;
+  id: string;
+  author: Author;
+  content: string;
+  thinking: string | null;
+  mentions: Provider[];
+  latency_ms: number | null;
+  created_at: string;
+}
+
+export interface Artifact {
+  id: string;
+  title: string;
+  kind: string;
+  content: string;
+  created_by: Author;
+  created_at: string;
+}
+
+export interface Session {
+  id: string;
+  title: string;
+  workspace_path: string;
+  messages: Message[];
+  artifacts: Artifact[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderConfig {
+  binary: string;
+  args: string[];
+  model: string | null;
+  reasoning_effort: string | null;
+  timeout_secs: number;
+  enabled: boolean;
+}
+
+export type ThemeMode = "system" | "dark" | "light";
+export type LanguageMode = "system" | "zh" | "en";
+
+export interface ProjectWorkspace {
+  id: string;
+  name: string;
+  path: string;
+  agy_project_id?: string | null;
+  codex_project_id?: string | null;
+  extra_dirs?: string[];
+}
+
+export interface AppConfig {
+  lead_provider?: Provider | null;
+  theme: ThemeMode;
+  language: LanguageMode;
+  workspaces: ProjectWorkspace[];
+  active_workspace_id: string | null;
+  providers: Partial<Record<Provider, ProviderConfig>>;
+  default_workspace: string;
+}
+
+export interface ProviderHealth {
+  provider: Provider;
+  binary: string;
+  resolved_path: string | null;
+  version: string | null;
+  status: "ready" | "unavailable";
+  note: string | null;
+}
+
+export interface CliPreset {
+  binary: string;
+  args: string[];
+}
+
+export interface Bootstrap {
+  sessions: Session[];
+  presets: Preset[];
+  config: AppConfig;
+  providers: ProviderHealth[];
+  provider_models: Record<Provider, ProviderModelCatalog>;
+  mcp_snippets: Record<"claude_code" | "codex_cli" | "gemini_cli", string>;
+  gemini_cli_presets: CliPreset[];
+}
+
+export interface Step {
+  id: string;
+  provider: Provider;
+  role: string;
+}
+
+export interface Stage {
+  id: string;
+  name: string;
+  steps: Step[];
+}
+
+export interface Preset {
+  id: string;
+  name: string;
+  description: string;
+  stages: Stage[];
+}
+
+export interface StepResult {
+  stage_id: string;
+  step_id: string;
+  provider: Provider;
+  role: string;
+  output: string;
+  latency_ms: number;
+}
+
+export interface PipelineRun {
+  id: string;
+  preset_id: string;
+  goal: string;
+  steps: StepResult[];
+  summary: string;
+}
+
+export type WorkflowEvent =
+  | { type: "message_added"; session_id: string; message: Message }
+  | { type: "artifact_added"; session_id: string; artifact: Artifact }
+  | {
+      type: "agent_started";
+      session_id: string;
+      provider: Provider;
+      role: string | null;
+    }
+  | {
+      type: "agent_chunk";
+      session_id: string;
+      provider: Provider;
+      chunk: string;
+    }
+  | {
+      type: "agent_finished";
+      session_id: string;
+      provider: Provider;
+      latency_ms: number;
+    }
+  | {
+      type: "pipeline_started";
+      run_id: string;
+      preset_id: string;
+      goal: string;
+    }
+  | {
+      type: "stage_started";
+      run_id: string;
+      stage_id: string;
+      stage_name: string;
+    }
+  | ({ type: "step_completed"; run_id: string } & StepResult)
+  | { type: "pipeline_completed"; run_id: string; summary: string }
+  | { type: "pipeline_failed"; run_id: string; error: string };
+
+export type ModelOption = { id: string; efforts: string[] };
+export type ProviderModelCatalog = {
+  models: ModelOption[];
+  default_efforts: string[];
+};

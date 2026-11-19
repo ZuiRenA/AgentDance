@@ -1,0 +1,20 @@
+[package]
+name = "agentdance-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agentdance"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+agentdance-core = { path = "../agentdance-core" }
+agentdance-mcp = { path = "../agentdance-mcp" }
+
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,20 @@
+# Rust & Tauri build artifacts
+/target/
+src-tauri/target/
+src-tauri/gen/
+**/*.rs.bk
+*.dmg
+*.app
+
+# Frontend dependencies & build outputs
+node_modules/
+/ui/dist/
+/ui/.vite/
+*.tsbuildinfo
+
+# Logs, env & OS metadata
+*.log
+.env
+.env.*
+.DS_Store
+.agentdance/

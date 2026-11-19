@@ -1,0 +1,275 @@
+use agentdance_core::{
+    config::{AppConfig, CliPreset, McpSnippets},
+    models::{Attachment, ProviderHealth, ProviderKind, Session},
+    pipeline::{PipelineDefinition, PipelineRun},
+    presets::built_in_presets,
+    AgentEngine,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::Serialize;
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use tauri::State;
+
+type Engine<'a> = State<'a, Arc<AgentEngine>>;
+type CommandResult<T> = Result<T, String>;
+
+#[derive(Serialize)]
+pub(crate) struct BootstrapState {
+    sessions: Vec<Session>,
+    presets: Vec<PipelineDefinition>,
+    config: AppConfig,
+    providers: Vec<ProviderHealth>,
+    provider_models: HashMap<ProviderKind, agentdance_core::discovery::ProviderModelCatalog>,
+    mcp_snippets: McpSnippets,
+    gemini_cli_presets: [CliPreset; 2],
+}
+
+fn error_text(error: impl std::fmt::Display) -> String {
+    format!("{error:#}")
+}
+
+#[tauri::command]
+pub(crate) async fn get_bootstrap_state(engine: Engine<'_>) -> CommandResult<BootstrapState> {
+    let _ = engine.sync_external_projects(false);
+    Ok(BootstrapState {
+        sessions: engine.list_sessions().map_err(error_text)?,
+        presets: built_in_presets(),
+        provider_models: agentdance_core::discovery::discover_provider_models(&engine.config()),
+        config: engine.config(),
+        providers: engine.registry().check_health().await,
+        mcp_snippets: AppConfig::mcp_snippets("agentdance"),
+        gemini_cli_presets: AppConfig::gemini_cli_presets(),
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn check_providers(engine: Engine<'_>) -> CommandResult<Vec<ProviderHealth>> {
+    Ok(engine.registry().check_health().await)
+}
+
+#[tauri::command]
+pub(crate) fn create_session(
+    engine: Engine<'_>,
+    title: String,
+    workspace_path: PathBuf,
+) -> CommandResult<Session> {
+    engine
+        .create_session(title, workspace_path)
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn get_session(engine: Engine<'_>, session_id: String) -> CommandResult<Session> {
+    engine.get_session(&session_id).map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn delete_session(engine: Engine<'_>, session_id: String) -> CommandResult<()> {
+    engine.delete_session(&session_id).map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn update_session_workspace(
+    engine: Engine<'_>,
+    session_id: String,
+    workspace_path: PathBuf,
+) -> CommandResult<Session> {
+    engine
+        .update_session_workspace(&session_id, workspace_path)
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn post_board_message(
+    engine: Engine<'_>,
+    session_id: String,
+    content: String,
+    attachments: Option<Vec<Attachment>>,
+) -> CommandResult<Session> {
+    engine
+        .post_message_with_attachments(&session_id, content, attachments.unwrap_or_default())
+        .await
+        .map_err(error_text)?;
+    engine.get_session(&session_id).map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn save_attachment(
+    engine: Engine<'_>,
+    session_id: String,
+    name: String,
+    data_base64: String,
+    mime_type: String,
+) -> CommandResult<Attachment> {
+    let engine = Arc::clone(engine.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = STANDARD.decode(data_base64).map_err(error_text)?;
+        engine
+            .save_attachment(&session_id, &name, &bytes, &mime_type)
+            .map_err(error_text)
+    })
+    .await
+    .map_err(error_text)?
+}
+
+#[derive(Serialize)]
+pub(crate) struct PickedAttachment {
+    #[serde(flatten)]
+    file: Attachment,
+    preview_url: Option<String>,
+}
+
+#[tauri::command]
+pub(crate) async fn pick_attachment_files(
+    title: Option<String>,
+) -> CommandResult<Vec<PickedAttachment>> {
+    let mut dialog = rfd::AsyncFileDialog::new();
+    if let Some(title) = title {
+        dialog = dialog.set_title(title);
+    }
+    let files = dialog.pick_files().await.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+        files
+            .into_iter()
+            .map(|handle| {
+                let path = handle.path().canonicalize().map_err(error_text)?;
+                let file = Attachment::from_path(
+                    uuid::Uuid::new_v4().to_string(),
+                    handle.file_name(),
+                    path,
+                    "",
+                );
+                let preview_url = if file.is_image {
+                    const PREVIEW_LIMIT: u64 = 2 * 1024 * 1024;
+                    std::fs::File::open(&file.path).ok().and_then(|source| {
+                        let mut bytes = Vec::new();
+                        source
+                            .take(PREVIEW_LIMIT + 1)
+                            .read_to_end(&mut bytes)
+                            .ok()?;
+                        (bytes.len() as u64 <= PREVIEW_LIMIT).then(|| {
+                            format!("data:{};base64,{}", file.mime_type, STANDARD.encode(bytes))
+                        })
+                    })
+                } else {
+                    None
+                };
+                Ok(PickedAttachment { file, preview_url })
+            })
+            .collect()
+    })
+    .await
+    .map_err(error_text)?
+}
+
+#[tauri::command]
+pub(crate) async fn run_pipeline(
+    engine: Engine<'_>,
+    preset_id: String,
+    goal: String,
+    session_id: String,
+    cwd: PathBuf,
+) -> CommandResult<PipelineRun> {
+    engine
+        .run_pipeline(&preset_id, &goal, cwd, Some(&session_id))
+        .await
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn update_config(engine: Engine<'_>, config: AppConfig) -> CommandResult<AppConfig> {
+    engine.update_config(config).map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn pick_workspace_directory(
+    initial_dir: Option<PathBuf>,
+    title: Option<String>,
+) -> CommandResult<Option<PathBuf>> {
+    let mut dialog = rfd::AsyncFileDialog::new();
+    if let Some(directory) = initial_dir.filter(|path| path.is_dir()) {
+        dialog = dialog.set_directory(directory);
+    }
+    if let Some(title) = title {
+        dialog = dialog.set_title(title);
+    }
+    Ok(dialog
+        .pick_folder()
+        .await
+        .map(|handle| handle.path().to_path_buf()))
+}
+
+#[tauri::command]
+pub(crate) fn sync_external_projects(
+    engine: Engine<'_>,
+    import_new: bool,
+) -> CommandResult<AppConfig> {
+    engine
+        .sync_external_projects(import_new)
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn open_external_link(target: String) -> CommandResult<()> {
+    let destination = if let Some(path) = target.strip_prefix("file://") {
+        let raw = path.split('#').next().unwrap_or_default();
+        let raw = raw.strip_prefix("localhost").unwrap_or(raw);
+        if !raw.starts_with('/') {
+            return Err("File link must contain a local absolute path".into());
+        }
+        let mut decoded = Vec::new();
+        let bytes = raw.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                let hex = bytes
+                    .get(index + 1..index + 3)
+                    .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                    .and_then(|hex| std::str::from_utf8(hex).ok())
+                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                    .ok_or("Invalid percent encoding in file link")?;
+                decoded.push(hex);
+                index += 3;
+            } else {
+                decoded.push(bytes[index]);
+                index += 1;
+            }
+        }
+        let path = String::from_utf8(decoded).map_err(|_| "File path is not valid UTF-8")?;
+        if path.contains('\0') {
+            return Err("Invalid file path".into());
+        }
+        if !std::path::Path::new(&path).exists() {
+            return Err(format!("File or directory not found: {path}"));
+        }
+        path
+    } else if target.starts_with("https://") || target.starts_with("http://") {
+        target
+    } else {
+        return Err("Unsupported link scheme".into());
+    };
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new("/usr/bin/open")
+            .arg(destination)
+            .output()
+    })
+    .await
+    .map_err(error_text)?
+    .map_err(error_text)?;
+    if !output.status.success() {
+        return Err(format!(
+            "Unable to open link: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn refresh_provider_models(
+    engine: Engine<'_>,
+) -> CommandResult<HashMap<ProviderKind, agentdance_core::discovery::ProviderModelCatalog>> {
+    let config = engine.config();
+    Ok(agentdance_core::discovery::refresh_provider_models(&config).await)
+}
