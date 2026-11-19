@@ -284,3 +284,8 @@ pub(crate) fn rename_session(
         .rename_session(&session_id, title)
         .map_err(error_text)
 }
+
+#[tauri::command]
+pub(crate) fn cancel_session_run(engine: Engine<'_>, session_id: String) -> CommandResult<bool> {
+    Ok(engine.cancel_session(&session_id))
+}

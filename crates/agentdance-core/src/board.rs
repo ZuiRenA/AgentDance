@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex, Weak},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 pub fn parse_mentions(text: &str) -> Vec<ProviderKind> {
@@ -72,9 +72,30 @@ pub struct AgentEngine {
     store: Store,
     registry: ProviderRegistry,
     events: broadcast::Sender<WorkflowEvent>,
+    active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
+struct ActiveTurn<'a> {
+    engine: &'a AgentEngine,
+    session_id: &'a str,
+}
+impl Drop for ActiveTurn<'_> {
+    fn drop(&mut self) {
+        self.engine
+            .active_cancels
+            .lock()
+            .expect("cancel lock poisoned")
+            .remove(self.session_id);
+    }
+}
 impl AgentEngine {
+    pub fn cancel_session(&self, session_id: &str) -> bool {
+        self.active_cancels
+            .lock()
+            .expect("cancel lock poisoned")
+            .get(session_id)
+            .is_some_and(|sender| sender.send(true).is_ok())
+    }
     pub fn from_env() -> Result<Self> {
         let store = Store::from_env()?;
         let config = store.load_config()?;
@@ -86,6 +107,7 @@ impl AgentEngine {
             registry: ProviderRegistry::new(config),
             events: broadcast::channel(256).0,
             board_turns: Mutex::default(),
+            active_cancels: Mutex::default(),
         }
     }
     pub fn registry(&self) -> &ProviderRegistry {
@@ -273,6 +295,15 @@ impl AgentEngine {
             }
         };
         let _turn = turn.lock().await;
+        let (cancel_tx, cancel) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .expect("cancel lock poisoned")
+            .insert(session_id.into(), cancel_tx);
+        let _active = ActiveTurn {
+            engine: self,
+            session_id,
+        };
         let mut user = message(Author::User, content.into());
         user.attachments = attachments.clone();
         let config = self.config();
@@ -360,6 +391,9 @@ impl AgentEngine {
             .map(|provider| (provider, tokio::sync::Mutex::new(threads.remove(&provider))))
             .collect();
         for round in 0..=MAX_ROUND {
+            if *cancel.borrow() {
+                break;
+            }
             let delegated_by = (round % 2 == 1).then_some(coordinator);
             let mut pending: FuturesUnordered<_> = tasks
                 .into_iter()
@@ -449,7 +483,7 @@ impl AgentEngine {
                 batch.push(reply.clone());
                 replies.push(reply);
             }
-            if !orchestrate {
+            if *cancel.borrow() || !orchestrate {
                 break;
             }
             if delegated_by.is_some() {
@@ -532,7 +566,15 @@ impl AgentEngine {
         req: AgentRequest,
         id: &str,
     ) -> Result<AgentResponse> {
-        self.registry.execute(provider, req, &self.events, id).await
+        let cancel = self
+            .active_cancels
+            .lock()
+            .expect("cancel lock poisoned")
+            .get(id)
+            .map(watch::Sender::subscribe);
+        self.registry
+            .execute(provider, req, &self.events, id, cancel)
+            .await
     }
 }
 

@@ -754,13 +754,13 @@ export function Settings({
                     />
                   </label>
                   <label>
-                    {t.timeout}
+                    {t.timeoutLabel}
                     <input
                       type="number"
-                      min="1"
+                      min={0}
                       max={Number.MAX_SAFE_INTEGER}
                       required
-                      value={fields.timeout_secs || ""}
+                      value={fields.timeout_secs}
                       onChange={(event) =>
                         patch(provider, {
                           timeout_secs: Number(event.target.value),

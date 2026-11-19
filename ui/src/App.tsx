@@ -3,6 +3,7 @@ import { useContext, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowUp,
+  Square,
   Check,
   ChevronDown,
   Monitor,
@@ -27,12 +28,7 @@ import {
 import { LanguageContext, resolveLanguage, useTranslations } from "./i18n";
 import { addProject, projectForPath, shortPath } from "./projects";
 import { api, desktop } from "./api";
-import {
-  Health,
-  Inspector,
-  Pipelines,
-  Settings,
-} from "./components";
+import { Health, Inspector, Pipelines, Settings } from "./components";
 import { names, ProviderMark } from "./ProviderMark";
 import type { Progress } from "./components";
 import { Markdown } from "./Markdown";
@@ -100,14 +96,14 @@ function LiveActivity({ content }: { content: string }) {
 function SessionRow({
   session,
   active,
-  disabled,
+  running,
   select,
   remove,
   rename,
 }: {
   session: Session;
   active: boolean;
-  disabled: boolean;
+  running: boolean;
   select: () => void;
   remove: () => void;
   rename: (title: string) => void;
@@ -141,7 +137,6 @@ function SessionRow({
     }
   }, [editing]);
   function startRename() {
-    if (disabled) return;
     setConfirming(false);
     setTitle(session.title);
     editOpen.current = true;
@@ -178,7 +173,15 @@ function SessionRow({
           aria-current={active ? "true" : undefined}
           onClick={select}
         >
-          <MessageSquare size={15} />
+          {running ? (
+            <i
+              className="session-running-dot"
+              title={t.runningInBackground}
+              aria-label={t.runningInBackground}
+            />
+          ) : (
+            <MessageSquare size={15} />
+          )}
           <span onDoubleClick={startRename}>{session.title}</span>
           {!confirming && <small>{session.messages.length}</small>}
         </button>
@@ -187,7 +190,7 @@ function SessionRow({
         <div className="session-confirm">
           <button
             className="confirm-delete"
-            disabled={disabled}
+            disabled={running}
             onClick={remove}
           >
             {t.confirmDeleteAction}
@@ -208,7 +211,6 @@ function SessionRow({
               className="icon-button session-rename"
               title={t.renameSession}
               aria-label={t.renameSession}
-              disabled={disabled}
               onClick={startRename}
             >
               <Pencil size={14} />
@@ -217,7 +219,7 @@ function SessionRow({
               className="icon-button delete"
               title={t.deleteSession}
               aria-label={t.deletePrefix + session.title}
-              disabled={disabled}
+              disabled={running}
               onClick={() => setConfirming(true)}
             >
               <Trash2 size={14} />
@@ -570,11 +572,19 @@ function Studio({
   const [inspector, setInspector] = useState(true);
   const [settings, setSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [pending, setPending] = useState(false);
+  const [runningSessions, setRunningSessions] = useState<
+    Record<string, Operation>
+  >({});
+  const runningRef = useRef<Record<string, Operation>>({});
   const [error, setError] = useState("");
   const [streams, setStreams] = useState<Record<string, Stream[]>>({});
   const [progress, setProgress] = useState<Record<string, Progress>>({});
-  const [draft, setDraft] = useState("");
+  const [draftsBySession, setDraftsBySession] = useState<
+    Record<string, string>
+  >({});
+  const draft = draftsBySession[activeId] ?? "";
+  const setDraft = (value: string) =>
+    setDraftsBySession((current) => ({ ...current, [activeId]: value }));
   const [attachmentsBySession, setAttachmentsBySession] = useState<
     Record<string, PendingAttachment[]>
   >({});
@@ -585,8 +595,7 @@ function Studio({
   const [dismissedMention, setDismissedMention] = useState(false);
   const [goal, setGoal] = useState("");
   const [presetId, setPresetId] = useState("");
-  const operation = useRef<Operation | null>(null);
-  const mutation = useRef(false);
+
   const timeline = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -626,6 +635,14 @@ function Studio({
     ? sessions.filter((session) => session.workspace_path === project.path)
     : sessions;
   const active = visibleSessions.find((session) => session.id === activeId);
+  const activeRunning = Boolean(activeId && runningSessions[activeId]);
+  const runningCount = Object.keys(runningSessions).length;
+  const runningByProject: Record<string, number> = {};
+  for (const session of sessions) {
+    if (runningSessions[session.id])
+      runningByProject[session.workspace_path] =
+        (runningByProject[session.workspace_path] ?? 0) + 1;
+  }
   const activeStreams = streams[activeId];
   const activeProgress = progress[activeId];
   const [now, setNow] = useState(Date.now);
@@ -646,10 +663,28 @@ function Studio({
     setSessions((current) => {
       const previous = current.find((item) => item.id === session.id);
       if (previous && previous.updated_at > session.updated_at) return current;
-      return [
-        session,
-        ...current.filter((item) => item.id !== session.id),
-      ].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+      const merged = previous
+        ? {
+            ...session,
+            messages: [
+              ...session.messages,
+              ...previous.messages.filter(
+                (message) =>
+                  !session.messages.some((item) => item.id === message.id),
+              ),
+            ],
+            artifacts: [
+              ...session.artifacts,
+              ...previous.artifacts.filter(
+                (artifact) =>
+                  !session.artifacts.some((item) => item.id === artifact.id),
+              ),
+            ],
+          }
+        : session;
+      return [merged, ...current.filter((item) => item.id !== session.id)].sort(
+        (a, b) => b.updated_at.localeCompare(a.updated_at),
+      );
     });
   }
 
@@ -697,8 +732,7 @@ function Studio({
           );
           return;
         }
-        const running = operation.current;
-        if (running?.sessionId !== sessionId) return;
+        if (!runningRef.current[sessionId]) return;
         setStreams((current) => {
           const items = current[sessionId] ?? [];
           if (event.type === "agent_started") {
@@ -734,16 +768,18 @@ function Studio({
         return;
       }
 
-      const running = operation.current;
+      const operations = Object.values(runningRef.current);
+      const running =
+        event.type === "pipeline_started"
+          ? operations.find(
+              (op) =>
+                !op.runId &&
+                op.presetId === event.preset_id &&
+                op.goal === event.goal,
+            )
+          : operations.find((op) => op.runId === event.run_id);
       if (!running?.presetId) return;
-      if (
-        event.type === "pipeline_started" &&
-        event.preset_id === running.presetId &&
-        event.goal === running.goal
-      ) {
-        running.runId = event.run_id;
-      }
-      if (event.run_id !== running.runId) return;
+      if (event.type === "pipeline_started") running.runId = event.run_id;
       setProgress((current) => {
         const previous = current[running.sessionId];
         if (!previous || previous.status !== "running") return current;
@@ -827,35 +863,50 @@ function Studio({
   }
 
   async function change(action: () => Promise<void>) {
-    if (mutation.current) return;
-    mutation.current = true;
-    setPending(true);
     setError("");
     try {
       await action();
     } catch (error) {
       setError(explain(error));
-    } finally {
-      operation.current = null;
-      mutation.current = false;
-      setPending(false);
     }
+  }
+
+  async function runSession(op: Operation, action: () => Promise<void>) {
+    if (runningRef.current[op.sessionId]) return;
+    runningRef.current = { ...runningRef.current, [op.sessionId]: op };
+    setRunningSessions(runningRef.current);
+    try {
+      await change(action);
+    } finally {
+      const next = { ...runningRef.current };
+      delete next[op.sessionId];
+      runningRef.current = next;
+      setRunningSessions(next);
+    }
+  }
+
+  function cancelActiveRun() {
+    if (activeId && runningRef.current[activeId])
+      void api
+        .cancelSessionRun(activeId)
+        .catch((error) => setError(explain(error)));
   }
 
   function selectSession(id: string) {
     if (id === activeId) return;
     follow.current = true;
     setActiveId(id);
-    setDraft("");
     setCaret(null);
+    setDismissedMention(true);
     setGoal("");
     setError("");
     if (progress[id]) setPresetId(progress[id].presetId);
-    if (id && !mutation.current)
+    // Running sessions already receive live events; a snapshot can lag behind them.
+    if (id && !runningRef.current[id])
       void api
         .getSession(id)
         .then((session) => {
-          if (!mutation.current) putSession(session);
+          if (!runningRef.current[id]) putSession(session);
         })
         .catch((error) => setError(explain(error)));
   }
@@ -872,15 +923,24 @@ function Studio({
       );
       putSession(session);
       selectSession(session.id);
-      setDraft(initialDraft);
+      setDraftsBySession((current) => ({
+        ...current,
+        [session.id]: initialDraft,
+      }));
       setView("board");
       if (initialDraft) requestAnimationFrame(() => composer.current?.focus());
     });
   }
 
   function deleteSession(session: Session) {
+    if (runningRef.current[session.id]) return;
     void change(async () => {
       await api.deleteSession(session.id);
+      setDraftsBySession((current) => {
+        const next = { ...current };
+        delete next[session.id];
+        return next;
+      });
       setAttachmentsBySession((current) => {
         const next = { ...current };
         delete next[session.id];
@@ -980,7 +1040,7 @@ function Studio({
     if (
       !active ||
       (!content && !pendingAttachments.length) ||
-      mutation.current ||
+      runningRef.current[active.id] ||
       attachmentJob.current
     )
       return;
@@ -989,8 +1049,7 @@ function Studio({
     setDraft("");
     setCaret(null);
     setAttachmentsBySession((current) => ({ ...current, [sessionId]: [] }));
-    void change(async () => {
-      operation.current = { sessionId };
+    void runSession({ sessionId }, async () => {
       try {
         putSession(
           await api.postBoardMessage(
@@ -1022,55 +1081,58 @@ function Studio({
   }
 
   function runPipeline() {
-    if (!active || !preset || !goal.trim() || mutation.current) return;
+    if (!active || !preset || !goal.trim() || runningRef.current[active.id])
+      return;
     const session = active;
     const presetId = preset.id;
     const runGoal = goal.trim();
-    void change(async () => {
-      operation.current = { sessionId: session.id, presetId, goal: runGoal };
-      setProgress((current) => ({
-        ...current,
-        [session.id]: {
-          presetId,
-          status: "running",
-          startedMs: Date.now(),
-          stageStartedMs: Date.now(),
-          output: {},
-        },
-      }));
-      try {
-        const run = await api.runPipeline(
-          presetId,
-          runGoal,
-          session.id,
-          session.workspace_path,
-        );
+    void runSession(
+      { sessionId: session.id, presetId, goal: runGoal },
+      async () => {
         setProgress((current) => ({
           ...current,
           [session.id]: {
             presetId,
-            runId: run.id,
-            status: "completed",
-            output: Object.fromEntries(
-              run.steps.map((step) => [step.step_id, step]),
-            ),
+            status: "running",
+            startedMs: Date.now(),
+            stageStartedMs: Date.now(),
+            output: {},
           },
         }));
-      } catch (error) {
-        setProgress((current) => ({
-          ...current,
-          [session.id]: {
-            ...current[session.id],
-            status: "failed",
-            error: explain(error),
-          },
-        }));
-        return;
-      } finally {
-        setStreams((current) => ({ ...current, [session.id]: [] }));
-      }
-      putSession(await api.getSession(session.id));
-    });
+        try {
+          const run = await api.runPipeline(
+            presetId,
+            runGoal,
+            session.id,
+            session.workspace_path,
+          );
+          setProgress((current) => ({
+            ...current,
+            [session.id]: {
+              presetId,
+              runId: run.id,
+              status: "completed",
+              output: Object.fromEntries(
+                run.steps.map((step) => [step.step_id, step]),
+              ),
+            },
+          }));
+        } catch (error) {
+          setProgress((current) => ({
+            ...current,
+            [session.id]: {
+              ...current[session.id],
+              status: "failed",
+              error: explain(error),
+            },
+          }));
+          return;
+        } finally {
+          setStreams((current) => ({ ...current, [session.id]: [] }));
+        }
+        putSession(await api.getSession(session.id));
+      },
+    );
   }
 
   async function persistConfig(config: AppConfig, selected = active) {
@@ -1258,7 +1320,7 @@ function Studio({
             className="icon-button"
             title={t.theme + " · " + t[theme]}
             aria-label={t.theme + " · " + t[theme]}
-            disabled={!config || pending || settings}
+            disabled={!config || settings}
             onClick={cycleTheme}
           >
             <ThemeIcon size={16} />
@@ -1267,7 +1329,7 @@ function Studio({
             className="language-pill"
             title={t.language}
             aria-label={t.language}
-            disabled={!config || pending || settings}
+            disabled={!config || settings}
             onClick={() => {
               if (config)
                 void change(() =>
@@ -1298,7 +1360,6 @@ function Studio({
               <button
                 className="project-trigger"
                 type="button"
-                disabled={pending}
                 aria-expanded={projectOpen}
                 onClick={() => setProjectOpen(!projectOpen)}
               >
@@ -1311,6 +1372,14 @@ function Studio({
                     </small>
                   )}
                 </span>
+                {runningCount > 0 && (
+                  <span
+                    className="project-running-badge"
+                    title={t.runningInBackground}
+                  >
+                    {runningCount}
+                  </span>
+                )}
                 <ChevronDown size={14} />
               </button>
               {projectOpen && (
@@ -1323,7 +1392,6 @@ function Studio({
                           aria-label={t.renameProject}
                           autoFocus
                           value={projectName}
-                          disabled={pending}
                           onClick={(event) => event.stopPropagation()}
                           onChange={(event) =>
                             setProjectName(event.target.value)
@@ -1355,7 +1423,6 @@ function Studio({
                       ) : (
                         <button
                           type="button"
-                          disabled={pending}
                           aria-current={
                             (project?.id ?? null) === (item?.id ?? null)
                               ? "true"
@@ -1381,6 +1448,15 @@ function Studio({
                           )}
                         </button>
                       )}
+                      {(item ? runningByProject[item.path] : runningCount) >
+                        0 && (
+                        <span
+                          className="project-running-badge"
+                          title={t.runningInBackground}
+                        >
+                          {item ? runningByProject[item.path] : runningCount}
+                        </span>
+                      )}
                       {item?.agy_project_id && (
                         <span className="project-link-pill" title={t.agyLinked}>
                           AGY
@@ -1400,7 +1476,6 @@ function Studio({
                           type="button"
                           title={t.renameProject}
                           aria-label={t.renameProject}
-                          disabled={pending}
                           onClick={(event) => {
                             event.stopPropagation();
                             setRenamingProject(item.id);
@@ -1415,7 +1490,6 @@ function Studio({
                   <div className="project-popover-footer">
                     <button
                       type="button"
-                      disabled={pending}
                       onClick={() => {
                         setProjectOpen(false);
                         browseProject();
@@ -1425,7 +1499,7 @@ function Studio({
                     </button>
                     <button
                       type="button"
-                      disabled={pending || syncingProjects}
+                      disabled={syncingProjects}
                       onClick={() =>
                         void change(async () => {
                           setSyncingProjects(true);
@@ -1453,7 +1527,7 @@ function Studio({
           )}
           <button
             className="new-session"
-            disabled={!bootstrap || pending}
+            disabled={!bootstrap}
             onClick={() => createSession()}
           >
             <Plus size={17} /> {t.newSession}
@@ -1469,7 +1543,7 @@ function Studio({
                   key={session.id}
                   session={session}
                   active={activeId === session.id}
-                  disabled={pending}
+                  running={Boolean(runningSessions[session.id])}
                   select={() => selectSession(session.id)}
                   remove={() => deleteSession(session)}
                   rename={(title) =>
@@ -1519,6 +1593,7 @@ function Studio({
                   </span>
                   <Health health={provider} />
                   <AgentModelSwitcher
+                    disabled={false}
                     model={
                       bootstrap.config.providers[provider.provider]?.model ??
                       null
@@ -1560,7 +1635,6 @@ function Studio({
                           });
                       })
                     }
-                    disabled={pending}
                     onSelect={(model) =>
                       change(async () => {
                         const config = bootstrap.config;
@@ -1591,7 +1665,7 @@ function Studio({
             </button>
             <button
               className="settings-button"
-              disabled={!bootstrap || refreshing || pending}
+              disabled={!bootstrap || refreshing}
               onClick={() => setSettings(true)}
             >
               <Settings2 size={16} /> {t.settings}
@@ -1651,11 +1725,13 @@ function Studio({
                         )}
                         {stream.text ? (
                           <Markdown content={stream.text} />
-                        ) : !stream.thinking.trim() && (
-                          <p className="thinking">
-                            {t.waitingFirstToken}
-                            <span className="typing-cursor" />
-                          </p>
+                        ) : (
+                          !stream.thinking.trim() && (
+                            <p className="thinking">
+                              {t.waitingFirstToken}
+                              <span className="typing-cursor" />
+                            </p>
+                          )
                         )}
                       </article>
                     ))}
@@ -1684,7 +1760,6 @@ function Studio({
                             <button
                               type="button"
                               key={prompt}
-                              disabled={pending}
                               onClick={() => {
                                 if (!active) {
                                   createSession(prompt);
@@ -1702,7 +1777,6 @@ function Studio({
                     {!active && bootstrap && (
                       <button
                         className="secondary"
-                        disabled={pending}
                         onClick={() => createSession()}
                       >
                         <Plus size={16} /> {t.newSession}
@@ -1923,7 +1997,6 @@ function Studio({
                       <button
                         type="button"
                         className="workspace-chip"
-                        disabled={pending}
                         title={active.workspace_path}
                         aria-label={
                           t.sessionWorkspace + " · " + active.workspace_path
@@ -1939,11 +2012,22 @@ function Studio({
                         </span>
                       </button>
                     )}
+                    {activeRunning && (
+                      <button
+                        type="button"
+                        className="stop-button"
+                        title={t.stop}
+                        aria-label={t.stop}
+                        onClick={cancelActiveRun}
+                      >
+                        <Square size={14} fill="currentColor" /> {t.stop}
+                      </button>
+                    )}
                     <button
                       className="primary send"
                       disabled={
                         !active ||
-                        pending ||
+                        activeRunning ||
                         attachmentBusy ||
                         (!draft.trim() && !pendingAttachments.length)
                       }
@@ -1981,7 +2065,7 @@ function Studio({
                     ? activeProgress
                     : undefined
                 }
-                disabled={!active || pending}
+                disabled={!active || activeRunning}
                 run={runPipeline}
               />
             </>

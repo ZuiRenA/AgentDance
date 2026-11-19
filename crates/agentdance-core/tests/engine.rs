@@ -1293,3 +1293,199 @@ async fn agy_tool_activity_and_empty_reply_regressions() {
         assert!(!reply.content.trim().is_empty());
     }
 }
+
+#[cfg(unix)]
+fn timeout_fixture(script: &str, timeout_secs: u64) -> (tempfile::TempDir, AgentEngine) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = fixture_config();
+    let provider = config.providers.get_mut(&Codex).unwrap();
+    provider.args = vec!["-c".into(), script.into()];
+    provider.timeout_secs = timeout_secs;
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    (temp, engine)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn active_stream_beats_inactivity_timeout() {
+    // No newlines: raw bytes, rather than completed lines, must reset the timer.
+    let (temp, engine) = timeout_fixture(
+        "i=0; while [ $i -lt 6 ]; do printf x; sleep 0.3; i=$((i+1)); done",
+        1,
+    );
+    let result = engine
+        .dispatch_single(Codex, "test".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert_eq!(result.content, "xxxxxx");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stderr_activity_also_resets_inactivity_timeout() {
+    let (temp, engine) = timeout_fixture(
+        "i=0; while [ $i -lt 6 ]; do printf diagnostic >&2; sleep 0.3; i=$((i+1)); done; printf done",
+        1,
+    );
+    let result = engine
+        .dispatch_single(Codex, "test".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert_eq!(result.content, "done");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn silent_hang_hits_inactivity_timeout() {
+    let (temp, engine) = timeout_fixture("exec sleep 10", 1);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        engine.dispatch_single(Codex, "test".into(), temp.path().into(), None),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(result
+        .to_string()
+        .contains("timed out after 1 seconds of inactivity"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn zero_timeout_allows_silence() {
+    let (temp, engine) = timeout_fixture("sleep 1.2; printf done", 0);
+    let result = engine
+        .dispatch_single(Codex, "test".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert_eq!(result.content, "done");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_session_preserves_partial_stream_and_stops_supervision() {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("agy");
+    fs::write(&binary, r##"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"cancel-thread"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"thinking_delta":"investigating","text_delta":"partial reply"}}'
+exec sleep 30
+"##).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut config = fixture_config();
+    let provider = config.providers.get_mut(&Gemini).unwrap();
+    provider.binary = binary.display().to_string();
+    provider.args = vec!["-p".into(), "{prompt}".into()];
+    provider.timeout_secs = 0;
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine.create_session("cancel", temp.path().into()).unwrap();
+    assert!(!engine.cancel_session(&session.id));
+    let mut events = engine.subscribe();
+    let run = engine.post_message(&session.id, "@gemini investigate");
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("exited before cancellation: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(events.recv().await.unwrap(), WorkflowEvent::AgentChunk { .. }) { break; }
+            }
+        }) => result.unwrap(),
+    }
+    assert!(engine.cancel_session(&session.id));
+    let replies = tokio::time::timeout(Duration::from_secs(2), run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].content.contains("cancelled"));
+    assert!(replies[0].content.contains("partial reply"));
+    assert_eq!(replies[0].thinking.as_deref(), Some("investigating"));
+    let saved = engine.get_session(&session.id).unwrap();
+    assert_eq!(
+        saved.provider_threads.get(&Gemini).map(String::as_str),
+        Some("cancel-thread")
+    );
+    assert!(!engine.cancel_session(&session.id));
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, WorkflowEvent::AgentStarted { .. }));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn closed_output_pipes_do_not_disable_inactivity_timeout() {
+    let (temp, engine) = timeout_fixture("exec 1>&- 2>&-; exec sleep 10", 1);
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        engine.dispatch_single(Codex, "test".into(), temp.path().into(), None),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.to_string().contains("of inactivity"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_sessions_run_in_parallel_without_blocking() {
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let release = temp.path().join("release-b");
+    let mut config = fixture_config();
+    let provider = config.providers.get_mut(&Codex).unwrap();
+    provider.args = vec![
+        "-c".into(),
+        // Both processes emit live output, then wait for independent completion.
+        r#"printf 'started'; case "$1" in
+*session-a*) exec sleep 30;;
+*) while [ ! -f "$2" ]; do sleep 0.05; done; printf ' completed-b';;
+esac"#
+            .into(),
+        "provider".into(),
+        "{prompt}".into(),
+        release.display().to_string(),
+    ];
+    provider.timeout_secs = 0;
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let a = engine.create_session("A", temp.path().into()).unwrap();
+    let b = engine.create_session("B", temp.path().into()).unwrap();
+    let mut events = engine.subscribe();
+    let run_a = engine.post_message(&a.id, "@codex session-a");
+    let run_b = engine.post_message(&b.id, "@codex session-b");
+    tokio::pin!(run_a, run_b);
+    let mut started_a = false;
+    let mut started_b = false;
+    tokio::select! {
+        result = &mut run_a => panic!("A finished before both sessions streamed: {result:?}"),
+        result = &mut run_b => panic!("B finished before release: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            while !started_a || !started_b {
+                if let WorkflowEvent::AgentChunk { session_id, .. } = events.recv().await.unwrap() {
+                    started_a |= session_id == a.id;
+                    started_b |= session_id == b.id;
+                }
+            }
+        }) => result.unwrap(),
+    }
+    assert!(engine.cancel_session(&a.id));
+    let replies_a = tokio::time::timeout(Duration::from_secs(2), &mut run_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(replies_a[0].content.contains("cancelled"));
+    // B must still be running after A has fully stopped.
+    tokio::select! {
+        result = &mut run_b => panic!("Cancelling A interrupted B: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    std::fs::write(release, b"release").unwrap();
+    let replies_b = tokio::time::timeout(Duration::from_secs(3), run_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replies_b[0].content, "started completed-b");
+    assert!(!engine.cancel_session(&a.id));
+    assert!(!engine.cancel_session(&b.id));
+}

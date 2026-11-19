@@ -11,7 +11,11 @@ use std::{
     sync::RwLock,
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::broadcast, time::timeout};
+use tokio::{
+    process::Command,
+    sync::{broadcast, watch},
+    time::timeout,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentRequest {
@@ -62,6 +66,7 @@ impl ProviderRegistry {
         mut req: AgentRequest,
         event_tx: &broadcast::Sender<WorkflowEvent>,
         session_id: &str,
+        cancel: Option<watch::Receiver<bool>>,
     ) -> Result<AgentResponse> {
         let started = Instant::now();
         let chunk = |chunk| {
@@ -101,7 +106,7 @@ impl ProviderRegistry {
                 .with_context(|| {
                     format!("{provider}: cannot resolve executable {}", config.binary)
                 })?;
-            cli::run(provider, config, &req, path, chunk, thinking).await
+            cli::run(provider, config, &req, path, chunk, thinking, cancel).await
         }
         .await;
         let latency_ms = started.elapsed().as_millis() as u64;

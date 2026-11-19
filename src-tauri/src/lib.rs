@@ -41,6 +41,7 @@ pub fn run() {
             commands::rename_session,
             commands::update_session_workspace,
             commands::post_board_message,
+            commands::cancel_session_run,
             commands::save_attachment,
             commands::pick_attachment_files,
             commands::run_pipeline,

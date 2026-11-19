@@ -11,7 +11,8 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    time::timeout,
+    sync::watch,
+    time::{sleep_until, Instant},
 };
 
 #[derive(Debug, Default)]
@@ -48,6 +49,7 @@ pub async fn run(
     binary: PathBuf,
     chunk: impl Fn(String),
     on_thinking: impl Fn(String),
+    mut cancel: Option<watch::Receiver<bool>>,
 ) -> Result<StreamOutput> {
     let mut prompt = match &req.system_role {
         Some(role) => format!("Role: {role}\n\n{}", req.prompt),
@@ -100,13 +102,20 @@ pub async fn run(
     });
     let mut output = StreamOutput::default();
     let mut stderr_output = String::new();
-    let result = timeout(Duration::from_secs(config.timeout_secs), async {
+    let (activity, mut activity_rx) = watch::channel(Instant::now());
+    let execution = async {
         let mut child = command
             .spawn()
             .with_context(|| format!("starting {provider} executable {}", binary.display()))?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().context("missing stdout pipe")?;
-        let stderr = child.stderr.take().context("missing stderr pipe")?;
+        let stdout = ActivityReader(
+            child.stdout.take().context("missing stdout pipe")?,
+            activity.clone(),
+        );
+        let stderr = ActivityReader(
+            child.stderr.take().context("missing stderr pipe")?,
+            activity.clone(),
+        );
         let write = async {
             if let Some(mut stdin) = stdin {
                 if let Err(error) = stdin.write_all(prompt.as_bytes()).await {
@@ -149,10 +158,42 @@ pub async fn run(
             output.result_diagnostic
         );
         Ok(())
-    })
-    .await
-    .with_context(|| format!("{provider} timed out after {} seconds", config.timeout_secs))
-    .and_then(|result| result);
+    };
+    let watchdog = async {
+        if config.timeout_secs == 0 {
+            std::future::pending::<()>().await;
+        }
+        loop {
+            let deadline =
+                *activity_rx.borrow_and_update() + Duration::from_secs(config.timeout_secs);
+            tokio::select! {
+                biased;
+                changed = activity_rx.changed() => {
+                    if changed.is_err() { std::future::pending::<()>().await; }
+                }
+                () = sleep_until(deadline) => break,
+            }
+        }
+    };
+    let cancelled = async {
+        if let Some(receiver) = cancel.as_mut() {
+            loop {
+                if *receiver.borrow_and_update() {
+                    return;
+                }
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::select! {
+        biased;
+        () = cancelled => Err(anyhow::anyhow!("{provider} cancelled")),
+        result = execution => result,
+        () = watchdog => Err(anyhow::anyhow!("{provider} timed out after {} seconds of inactivity", config.timeout_secs)),
+    };
     output.content.truncate(output.content.trim_end().len());
     output.thinking = output.thinking.and_then(|mut text| {
         text.truncate(text.trim_end().len());
@@ -167,6 +208,24 @@ pub async fn run(
             thread_id: output.thread_id,
         }
         .into()),
+    }
+}
+
+// Observe raw reads so even incomplete JSON lines and diagnostic bytes reset the timer.
+struct ActivityReader<R>(R, watch::Sender<Instant>);
+
+impl<R: AsyncRead + Unpin> AsyncRead for ActivityReader<R> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut self.0).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.1.send_replace(Instant::now());
+        }
+        result
     }
 }
 

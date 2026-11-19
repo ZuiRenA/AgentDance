@@ -36,6 +36,8 @@ export const api = {
     invoke<void>("delete_session", { sessionId }),
   updateWorkspace: (sessionId: string, workspacePath: string) =>
     invoke<Session>("update_session_workspace", { sessionId, workspacePath }),
+  cancelSessionRun: (sessionId: string): Promise<boolean> =>
+    invoke("cancel_session_run", { sessionId }),
   postBoardMessage: (
     sessionId: string,
     content: string,

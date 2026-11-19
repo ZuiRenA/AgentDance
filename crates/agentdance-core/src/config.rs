@@ -10,6 +10,7 @@ pub struct ProviderConfig {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Inactivity timeout in seconds; zero disables the watchdog.
     pub timeout_secs: u64,
     pub enabled: bool,
 }
@@ -84,7 +85,7 @@ impl Default for AppConfig {
                         args: args.into_iter().map(String::from).collect(),
                         model: None,
                         reasoning_effort: None,
-                        timeout_secs: 300,
+                        timeout_secs: 600,
                         enabled: true,
                     },
                 )
