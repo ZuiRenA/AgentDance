@@ -650,7 +650,19 @@ export function Settings({
 }) {
   const t = useTranslations();
   const dialog = useRef<HTMLDialogElement>(null);
-  const [draft, setDraft] = useState(config);
+  const [draft, setDraft] = useState<AppConfig>(() => ({
+    ...config,
+    auto_compact: config.auto_compact ?? {
+      enabled: true,
+      message_threshold: 20,
+      char_threshold: 30000,
+    },
+  }));
+  const autoCompact = draft.auto_compact ?? {
+    enabled: true,
+    message_threshold: 20,
+    char_threshold: 30000,
+  };
   const [args, setArgs] = useState(() =>
     Object.fromEntries(
       providerKinds.map((provider) => [
@@ -842,6 +854,75 @@ export function Settings({
                   </button>
                 ))}
               </div>
+            </div>
+          </section>
+          <section className="settings-section">
+            <div className="section-heading">
+              <h3>{t.contextManagement}</h3>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={autoCompact.enabled}
+                  onChange={(event) =>
+                    setDraft({
+                      ...draft,
+                      auto_compact: {
+                        ...autoCompact,
+                        enabled: event.target.checked,
+                      },
+                    })
+                  }
+                />{" "}
+                {t.autoCompact}
+              </label>
+            </div>
+            <p className="muted settings-hint">{t.autoCompactHint}</p>
+            <div className="provider-fields">
+              <label>
+                {t.autoCompactMessages}
+                <input
+                  type="number"
+                  min={6}
+                  max={500}
+                  disabled={!autoCompact.enabled}
+                  value={autoCompact.message_threshold}
+                  onChange={(event) =>
+                    setDraft({
+                      ...draft,
+                      auto_compact: {
+                        ...autoCompact,
+                        message_threshold: Math.max(
+                          6,
+                          Number(event.target.value) || 20,
+                        ),
+                      },
+                    })
+                  }
+                />
+              </label>
+              <label>
+                {t.autoCompactChars}
+                <input
+                  type="number"
+                  min={4000}
+                  max={1000000}
+                  step={2000}
+                  disabled={!autoCompact.enabled}
+                  value={autoCompact.char_threshold}
+                  onChange={(event) =>
+                    setDraft({
+                      ...draft,
+                      auto_compact: {
+                        ...autoCompact,
+                        char_threshold: Math.max(
+                          4000,
+                          Number(event.target.value) || 30000,
+                        ),
+                      },
+                    })
+                  }
+                />
+              </label>
             </div>
           </section>
           <section className="settings-section">

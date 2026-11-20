@@ -88,6 +88,12 @@ export interface ProjectWorkspace {
   extra_dirs?: string[];
 }
 
+export interface AutoCompactConfig {
+  enabled: boolean;
+  message_threshold: number;
+  char_threshold: number;
+}
+
 export interface AppConfig {
   proxy_url?: string | null;
   lead_provider?: Provider | null;
@@ -97,6 +103,7 @@ export interface AppConfig {
   active_workspace_id: string | null;
   providers: Partial<Record<Provider, ProviderConfig>>;
   default_workspace: string;
+  auto_compact?: AutoCompactConfig;
 }
 
 export interface ProviderHealth {

@@ -2150,3 +2150,189 @@ async fn compact_session_runs_native_compact_and_updates_shared_summary() {
     assert!(delta_call.contains("Third follow-up"));
     assert!(!delta_call.contains("First architectural decision"));
 }
+
+#[tokio::test]
+async fn auto_compact_triggers_after_threshold_and_preempts_on_new_message() {
+    use agentdance_core::board::should_auto_compact;
+    use agentdance_core::config::AutoCompactConfig;
+    use std::sync::Arc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("agy");
+    let slow_flag = temp.path().join("slow_compact");
+    let compact_started = temp.path().join("compact_started");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"/compact\"*)\n\
+                 if [ -f '{}' ]; then touch '{}'; sleep 10; fi\n\
+                 printf '{{\"event\":\"init\",\"conversation_id\":\"conv-auto-1\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"OK\"}}}}\\n';;\n\
+               *\"Summarize the following\"*)\n\
+                 printf '{{\"event\":\"init\",\"conversation_id\":\"conv-sum\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Auto summary checkpoint\"}}}}\\n';;\n\
+               *)\n\
+                 printf '{{\"event\":\"init\",\"conversation_id\":\"conv-auto-1\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Ack from agy\"}}}}\\n';;\n\
+             esac\n",
+            slow_flag.display(),
+            compact_started.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    config.providers.get_mut(&Gemini).unwrap().binary = script.display().to_string();
+    config.providers.get_mut(&Gemini).unwrap().args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+    config.auto_compact = AutoCompactConfig {
+        enabled: true,
+        message_threshold: 6,
+        char_threshold: 100_000,
+    };
+
+    let engine = Arc::new(AgentEngine::new(Store::new(temp.path().into()), config));
+    let session = engine
+        .create_session("auto-compact-test", temp.path().into())
+        .unwrap();
+
+    // Below threshold (2 turns = 4 non-system messages < 6)
+    engine.post_message(&session.id, "Turn 1").await.unwrap();
+    engine.post_message(&session.id, "Turn 2").await.unwrap();
+    assert!(engine
+        .auto_compact_if_needed(&session.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Reach threshold (3 turns = 6 non-system messages >= 6)
+    engine.post_message(&session.id, "Turn 3").await.unwrap();
+    let before = engine.get_session(&session.id).unwrap();
+    assert!(should_auto_compact(&before, &engine.config().auto_compact));
+
+    let compacted = engine
+        .auto_compact_if_needed(&session.id)
+        .await
+        .unwrap()
+        .expect("auto compaction should run once threshold is met");
+    assert_eq!(
+        compacted.summary.as_deref(),
+        Some("Auto summary checkpoint")
+    );
+    assert_eq!(compacted.compacted_message_count, 2);
+    assert!(compacted
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .starts_with("Auto-compacted context:"));
+
+    // Immediately after compacting, only 4 non-system messages remain (system notice ignored) -> no re-trigger
+    assert!(engine
+        .auto_compact_if_needed(&session.id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Add 1 more turn (2 messages -> 6 uncompacted non-system messages) and test preemption
+    engine.post_message(&session.id, "Turn 4").await.unwrap();
+    std::fs::write(&slow_flag, "1").unwrap();
+    let bg_engine = Arc::clone(&engine);
+    let bg_session = session.id.clone();
+    let bg = tokio::spawn(async move { bg_engine.auto_compact_if_needed(&bg_session).await });
+
+    // Wait for slow background /compact to start
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !compact_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background compaction did not start in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // New user message must preempt the slow background compaction quickly
+    let started = std::time::Instant::now();
+    let replies = engine
+        .post_message(&session.id, "Urgent turn 5")
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "user message was blocked by background compaction"
+    );
+    assert!(replies.iter().any(|m| m.content.contains("Ack from agy")));
+    assert!(bg.await.unwrap().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn context_overflow_auto_compacts_and_retries_successfully() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("agy");
+    let state = temp.path().join("compacted_once");
+    let log = temp.path().join("overflow.log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *\"/compact\"*)\n\
+                 touch '{}'\n\
+                 printf '{{\"event\":\"init\",\"conversation_id\":\"conv-ovf-1\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Compacted\"}}}}\\n';;\n\
+               *\"Trigger overflow\"*)\n\
+                 if [ ! -f '{}' ]; then\n\
+                   echo 'error: prompt is too long: maximum context length exceeded' >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 printf '{{\"event\":\"init\",\"conversation_id\":\"conv-ovf-1\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Recovered cleanly after compact\"}}}}\\n';;\n\
+               *)\n\
+                 printf '{{\"event\":\"init\",\"conversation_id\":\"conv-ovf-1\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Seed ok\"}}}}\\n';;\n\
+             esac\n",
+            log.display(),
+            state.display(),
+            state.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    config.providers.get_mut(&Gemini).unwrap().binary = script.display().to_string();
+    config.providers.get_mut(&Gemini).unwrap().args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine
+        .create_session("overflow-test", temp.path().into())
+        .unwrap();
+
+    // Seed thread conv-ovf-1
+    engine.post_message(&session.id, "Seed turn").await.unwrap();
+
+    // Trigger context overflow; engine should auto-run /compact and retry seamlessly
+    let replies = engine
+        .post_message(&session.id, "Trigger overflow")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "Recovered cleanly after compact");
+    assert!(matches!(
+        replies[0].author,
+        agentdance_core::models::Author::Agent(Gemini)
+    ));
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("/compact"));
+}

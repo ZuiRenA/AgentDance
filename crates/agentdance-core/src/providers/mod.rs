@@ -66,6 +66,34 @@ pub fn is_transient_network_error(detail: &str) -> bool {
         .any(|marker| detail.contains(marker))
 }
 
+pub fn is_context_overflow_error(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    if ["cancelled", "timed out after"]
+        .iter()
+        .any(|marker| detail.contains(marker))
+    {
+        return false;
+    }
+    [
+        "context length exceeded",
+        "maximum context length",
+        "context_length_exceeded",
+        "context window",
+        "prompt is too long",
+        "input is too long",
+        "request too large",
+        "exceeds the maximum number of tokens",
+        "max_tokens_exceeded",
+        "token limit",
+        "too many tokens",
+        "exceeds model context",
+        "exceeded the model's context",
+        "prompt exceeds",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+}
+
 const DELEGATION_RECOVERY_NOTICE: &str = "\n⚠ Stream disconnected (EOF) after emitting a complete delegation block; proceeding with dispatch.";
 const FRESH_RETRY_NOTICE: &str =
     "\n↻ Repeated EOF on existing thread; retrying on a fresh conversation…\n";

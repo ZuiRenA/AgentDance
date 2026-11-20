@@ -92,7 +92,9 @@ pub(crate) async fn post_board_message(
         .post_message_with_attachments(&session_id, content, attachments.unwrap_or_default())
         .await
         .map_err(error_text)?;
-    engine.get_session(&session_id).map_err(error_text)
+    let session = engine.get_session(&session_id).map_err(error_text)?;
+    engine.inner().maybe_spawn_auto_compact(session_id);
+    Ok(session)
 }
 
 #[tauri::command]

@@ -51,6 +51,23 @@ pub struct ProjectWorkspace {
     pub extra_dirs: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutoCompactConfig {
+    pub enabled: bool,
+    pub message_threshold: usize,
+    pub char_threshold: usize,
+}
+impl Default for AutoCompactConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            message_threshold: 20,
+            char_threshold: 30_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -68,6 +85,8 @@ pub struct AppConfig {
     pub workspaces: Vec<ProjectWorkspace>,
     #[serde(default)]
     pub active_workspace_id: Option<String>,
+    #[serde(default)]
+    pub auto_compact: AutoCompactConfig,
 }
 impl Default for AppConfig {
     fn default() -> Self {
@@ -109,6 +128,7 @@ impl Default for AppConfig {
             language: LanguageMode::default(),
             workspaces: Vec::new(),
             active_workspace_id: None,
+            auto_compact: AutoCompactConfig::default(),
         };
         config.ensure_default_workspace();
         config
@@ -199,6 +219,7 @@ mod tests {
             serde_json::from_value(json!({"default_workspace": "/tmp/legacy-project"})).unwrap();
         assert_eq!(config.theme, ThemeMode::System);
         assert_eq!(config.language, LanguageMode::System);
+        assert_eq!(config.auto_compact, AutoCompactConfig::default());
         config.ensure_default_workspace();
         config.ensure_default_workspace();
         let [workspace] = config.workspaces.as_slice() else {

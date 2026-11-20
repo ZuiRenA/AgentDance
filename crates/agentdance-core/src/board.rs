@@ -73,6 +73,7 @@ pub struct AgentEngine {
     registry: ProviderRegistry,
     events: broadcast::Sender<WorkflowEvent>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    bg_compact_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 struct ActiveTurn<'a> {
@@ -88,13 +89,36 @@ impl Drop for ActiveTurn<'_> {
             .remove(self.session_id);
     }
 }
+struct ActiveBgCompact<'a> {
+    engine: &'a AgentEngine,
+    session_id: &'a str,
+}
+impl Drop for ActiveBgCompact<'_> {
+    fn drop(&mut self) {
+        self.engine
+            .bg_compact_cancels
+            .lock()
+            .expect("bg compact lock poisoned")
+            .remove(self.session_id);
+    }
+}
 impl AgentEngine {
+    fn preempt_auto_compact(&self, session_id: &str) -> bool {
+        self.bg_compact_cancels
+            .lock()
+            .expect("bg compact lock poisoned")
+            .get(session_id)
+            .is_some_and(|sender| sender.send(true).is_ok())
+    }
     pub fn cancel_session(&self, session_id: &str) -> bool {
-        self.active_cancels
+        let fg = self
+            .active_cancels
             .lock()
             .expect("cancel lock poisoned")
             .get(session_id)
-            .is_some_and(|sender| sender.send(true).is_ok())
+            .is_some_and(|sender| sender.send(true).is_ok());
+        let bg = self.preempt_auto_compact(session_id);
+        fg || bg
     }
     pub fn from_env() -> Result<Self> {
         let store = Store::from_env()?;
@@ -108,6 +132,7 @@ impl AgentEngine {
             events: broadcast::channel(256).0,
             board_turns: Mutex::default(),
             active_cancels: Mutex::default(),
+            bg_compact_cancels: Mutex::default(),
         }
     }
     pub fn registry(&self) -> &ProviderRegistry {
@@ -294,10 +319,14 @@ impl AgentEngine {
     }
 
     pub async fn compact_session(&self, session_id: &str) -> Result<Session> {
+        let preempted = self.preempt_auto_compact(session_id);
         let turn = self.board_turn(session_id);
-        let _turn = turn
-            .try_lock()
-            .map_err(|_| anyhow::anyhow!("Session is busy"))?;
+        let _turn = if preempted {
+            turn.lock().await
+        } else {
+            turn.try_lock()
+                .map_err(|_| anyhow::anyhow!("Session is busy"))?
+        };
         let (cancel_tx, cancel) = watch::channel(false);
         self.active_cancels
             .lock()
@@ -307,6 +336,135 @@ impl AgentEngine {
             engine: self,
             session_id,
         };
+        self.compact_session_inner(session_id, cancel, false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Nothing to compact in this session yet"))
+    }
+
+    pub async fn auto_compact_if_needed(&self, session_id: &str) -> Result<Option<Session>> {
+        let config = self.config();
+        let session = self.get_session(session_id)?;
+        if !should_auto_compact(&session, &config.auto_compact) {
+            return Ok(None);
+        }
+        let turn = self.board_turn(session_id);
+        let Ok(_turn) = turn.try_lock() else {
+            return Ok(None);
+        };
+        let (cancel_tx, cancel) = watch::channel(false);
+        self.bg_compact_cancels
+            .lock()
+            .expect("bg compact lock poisoned")
+            .insert(session_id.into(), cancel_tx);
+        let _active = ActiveBgCompact {
+            engine: self,
+            session_id,
+        };
+        let session = self.get_session(session_id)?;
+        if !should_auto_compact(&session, &self.config().auto_compact) {
+            return Ok(None);
+        }
+        self.compact_session_inner(session_id, cancel, true).await
+    }
+
+    pub fn maybe_spawn_auto_compact(self: &Arc<Self>, session_id: String) {
+        let config = self.config();
+        if !config.auto_compact.enabled {
+            return;
+        }
+        let Ok(session) = self.get_session(&session_id) else {
+            return;
+        };
+        if !should_auto_compact(&session, &config.auto_compact) {
+            return;
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = engine.auto_compact_if_needed(&session_id).await;
+        });
+    }
+
+    async fn summarize_shared_board(
+        &self,
+        session: &Session,
+        config: &AppConfig,
+        end_index: usize,
+        keep_tail: usize,
+        cancel: watch::Receiver<bool>,
+    ) -> Option<Result<(String, usize, Artifact, ProviderKind, u64)>> {
+        let uncompacted_start = session.compacted_message_count.min(end_index);
+        let uncompacted = &session.messages[uncompacted_start..end_index];
+        let keep_tail = if uncompacted.len() > keep_tail {
+            keep_tail
+        } else {
+            0
+        };
+        let to_compact = &uncompacted[..uncompacted.len().saturating_sub(keep_tail)];
+        if *cancel.borrow() || to_compact.is_empty() {
+            return None;
+        }
+        let lead = config.effective_lead()?;
+        let mut sum_prompt = String::from(
+            "Summarize the following shared multi-agent session history into a concise, \
+             structured Markdown briefing for future turns. Preserve: (1) User goals & constraints, \
+             (2) Key architectural/technical decisions, (3) Files modified or inspected, \
+             (4) Current status & remaining open tasks. Be concise and factual.",
+        );
+        if let Some(prev) = session
+            .summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sum_prompt.push_str("\n\nExisting session summary:\n");
+            sum_prompt.push_str(prev);
+        }
+        let prompt = board_prompt(&sum_prompt, None, to_compact, "");
+        let result = self
+            .registry
+            .execute(
+                lead,
+                AgentRequest {
+                    prompt,
+                    system_role: Some("Compactor".into()),
+                    cwd: session.workspace_path.clone(),
+                    thread_id: None,
+                    ..Default::default()
+                },
+                &broadcast::channel(1).0,
+                &session.id,
+                Some(cancel),
+            )
+            .await;
+        match result {
+            Ok(response) if !response.content.trim().is_empty() => {
+                let summary_text = response.content.trim().to_owned();
+                let compacted_up_to = uncompacted_start + to_compact.len();
+                let summary_artifact = artifact(
+                    Author::Agent(lead),
+                    "Session summary".into(),
+                    "report",
+                    summary_text.clone(),
+                );
+                Some(Ok((
+                    summary_text,
+                    compacted_up_to,
+                    summary_artifact,
+                    lead,
+                    response.latency_ms,
+                )))
+            }
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    async fn compact_session_inner(
+        &self,
+        session_id: &str,
+        cancel: watch::Receiver<bool>,
+        automatic: bool,
+    ) -> Result<Option<Session>> {
         let session = self.get_session(session_id)?;
         let config = self.config();
         let mut summaries = Vec::new();
@@ -321,22 +479,19 @@ impl AgentEngine {
             else {
                 continue;
             };
-            let settings = &config.providers[&provider];
-            match provider {
-                ProviderKind::Codex => {
+            if provider == ProviderKind::Codex {
+                if !automatic {
                     summaries.push("Codex manages native thread compaction automatically.".into());
-                    continue;
                 }
-                ProviderKind::Gemini
-                    if std::path::Path::new(&settings.binary)
-                        .file_name()
-                        .is_none_or(|name| name != "agy") =>
-                {
-                    continue
-                }
-                _ => {}
+                continue;
+            }
+            if !supports_native_compact(provider, &config) {
+                continue;
             }
             if *cancel.borrow() {
+                if automatic {
+                    return Ok(None);
+                }
                 break;
             }
             let result = self
@@ -362,74 +517,44 @@ impl AgentEngine {
                         response.latency_ms as f64 / 1000.0
                     ));
                 }
-                Err(error) => summaries.push(format!("Could not compact {provider}: {error:#}")),
+                Err(error) if !automatic => {
+                    summaries.push(format!("Could not compact {provider}: {error:#}"))
+                }
+                Err(_) => {}
             }
+        }
+
+        if automatic && *cancel.borrow() {
+            return Ok(None);
         }
 
         // Layer B: Shared-board rolling summary via Lead provider (preserves cross-model history)
         let mut updated_summary: Option<(String, usize, Artifact)> = None;
-        let uncompacted_start = session.compacted_message_count.min(session.messages.len());
-        let uncompacted = &session.messages[uncompacted_start..];
-        let keep_tail = if uncompacted.len() > 4 { 4 } else { 0 };
-        let to_compact = &uncompacted[..uncompacted.len().saturating_sub(keep_tail)];
-        if !*cancel.borrow() && !to_compact.is_empty() {
-            if let Some(lead) = config.effective_lead() {
-                let mut sum_prompt = String::from(
-                    "Summarize the following shared multi-agent session history into a concise, \
-                     structured Markdown briefing for future turns. Preserve: (1) User goals & constraints, \
-                     (2) Key architectural/technical decisions, (3) Files modified or inspected, \
-                     (4) Current status & remaining open tasks. Be concise and factual.",
-                );
-                if let Some(prev) = session
-                    .summary
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    sum_prompt.push_str("\n\nExisting session summary:\n");
-                    sum_prompt.push_str(prev);
+        if let Some(summary_result) = self
+            .summarize_shared_board(&session, &config, session.messages.len(), 4, cancel.clone())
+            .await
+        {
+            match summary_result {
+                Ok((summary_text, compacted_up_to, summary_artifact, lead, latency_ms)) => {
+                    successes += 1;
+                    summaries.push(format!(
+                        "Updated shared board summary via {lead} ({:.1} s, compacted {} messages)",
+                        latency_ms as f64 / 1000.0,
+                        compacted_up_to
+                    ));
+                    updated_summary = Some((summary_text, compacted_up_to, summary_artifact));
                 }
-                let prompt = board_prompt(&sum_prompt, None, to_compact, "");
-                let result = self
-                    .registry
-                    .execute(
-                        lead,
-                        AgentRequest {
-                            prompt,
-                            system_role: Some("Compactor".into()),
-                            cwd: session.workspace_path.clone(),
-                            thread_id: None,
-                            ..Default::default()
-                        },
-                        &broadcast::channel(1).0,
-                        session_id,
-                        Some(cancel.clone()),
-                    )
-                    .await;
-                match result {
-                    Ok(response) if !response.content.trim().is_empty() => {
-                        successes += 1;
-                        let summary_text = response.content.trim().to_owned();
-                        let compacted_up_to = uncompacted_start + to_compact.len();
-                        let summary_artifact = artifact(
-                            Author::Agent(lead),
-                            "Session summary".into(),
-                            "report",
-                            summary_text.clone(),
-                        );
-                        summaries.push(format!(
-                            "Updated shared board summary via {lead} ({:.1} s, compacted {} messages)",
-                            response.latency_ms as f64 / 1000.0,
-                            compacted_up_to
-                        ));
-                        updated_summary = Some((summary_text, compacted_up_to, summary_artifact));
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        summaries.push(format!("Could not summarize board via {lead}: {error:#}"))
+                Err(error) if !automatic => {
+                    if let Some(lead) = config.effective_lead() {
+                        summaries.push(format!("Could not summarize board via {lead}: {error:#}"));
                     }
                 }
+                Err(_) => {}
             }
+        }
+
+        if automatic && (*cancel.borrow() || successes == 0) {
+            return Ok(None);
         }
 
         if successes == 0 && !summaries.iter().any(|s| s.contains("Codex manages")) {
@@ -456,11 +581,46 @@ impl AgentEngine {
             artifacts.push(summary_artifact);
         }
 
-        self.append(
-            session_id,
-            vec![message(Author::System, summaries.join("\n"))],
-            artifacts,
-        )
+        let note = if automatic {
+            format!("Auto-compacted context:\n{}", summaries.join("\n"))
+        } else {
+            summaries.join("\n")
+        };
+        self.append(session_id, vec![message(Author::System, note)], artifacts)
+            .map(Some)
+    }
+
+    async fn compact_shared_summary_for_recovery(
+        &self,
+        session_id: &str,
+        cancel: watch::Receiver<bool>,
+    ) {
+        let Ok(session) = self.get_session(session_id) else {
+            return;
+        };
+        let config = self.config();
+        let end_index = session.messages.len().saturating_sub(1);
+        let Some(Ok((summary_text, compacted_up_to, summary_artifact, _, _))) = self
+            .summarize_shared_board(&session, &config, end_index, 2, cancel)
+            .await
+        else {
+            return;
+        };
+        if let Ok(_guard) = self.store.lock_sessions() {
+            if let Ok(mut current) = self.get_session(session_id) {
+                current.summary = Some(summary_text);
+                current.compacted_message_count =
+                    current.compacted_message_count.max(compacted_up_to);
+                current.artifacts.push(summary_artifact.clone());
+                current.updated_at = Utc::now();
+                if self.store.save_session(&current).is_ok() {
+                    self.emit(WorkflowEvent::ArtifactAdded {
+                        session_id: current.id,
+                        artifact: summary_artifact,
+                    });
+                }
+            }
+        }
     }
 
     pub async fn post_message_with_attachments(
@@ -469,6 +629,7 @@ impl AgentEngine {
         content: impl Into<String>,
         attachments: Vec<Attachment>,
     ) -> Result<Vec<Message>> {
+        self.preempt_auto_compact(session_id);
         let turn = self.board_turn(session_id);
         let _turn = turn.lock().await;
         let (cancel_tx, cancel) = watch::channel(false);
@@ -574,6 +735,8 @@ impl AgentEngine {
                     }
                     let thread = &provider_threads[&task.agent];
                     let session = &session;
+                    let config = &config;
+                    let cancel = &cancel;
                     let attachments = attachments.clone();
                     let full_prompt = &full_prompt;
                     let latest_prompt = &latest_prompt;
@@ -595,25 +758,126 @@ impl AgentEngine {
                                 Some(full_prompt.clone()),
                             )
                         } else if let Some(fresh) = synthesis_fresh.filter(|_| round > 0 && round % 2 == 0) {
-                            if thread_id.is_some() { (task.task, Some(fresh.clone())) } else { (fresh.clone(), None) }
+                            if thread_id.is_some() { (task.task.clone(), Some(fresh.clone())) } else { (fresh.clone(), None) }
                         } else {
-                            (task.task, None)
+                            (task.task.clone(), None)
                         };
-                        let result = self
+                        let mut result = self
                             .execute(
                                 task.agent,
                                 AgentRequest {
-                                    prompt,
+                                    prompt: prompt.clone(),
                                     fresh_prompt,
                                     system_role: Some(task.role.clone()),
                                     cwd: session.workspace_path.clone(),
-                                    attachments,
+                                    attachments: attachments.clone(),
                                     thread_id: thread_id.clone(),
                                     ..Default::default()
                                 },
                                 &session.id,
                             )
                             .await;
+                        if let Err(ref error) = result {
+                            if config.auto_compact.enabled
+                                && !*cancel.borrow()
+                                && crate::providers::is_context_overflow_error(&format!("{error:#}"))
+                            {
+                                self.emit(WorkflowEvent::AgentThinking {
+                                    session_id: session.id.clone(),
+                                    provider: task.agent,
+                                    chunk: "\n↻ Context limit reached; compacting context and retrying…\n".into(),
+                                });
+                                let mut recovered_on_same_thread = false;
+                                if let Some(existing_thread) = thread_id.as_deref() {
+                                    if supports_native_compact(task.agent, config) {
+                                        let compact_res = self
+                                            .registry
+                                            .execute(
+                                                task.agent,
+                                                AgentRequest {
+                                                    prompt: "/compact".into(),
+                                                    thread_id: Some(existing_thread.to_owned()),
+                                                    cwd: session.workspace_path.clone(),
+                                                    ..Default::default()
+                                                },
+                                                &broadcast::channel(1).0,
+                                                &session.id,
+                                                Some(cancel.clone()),
+                                            )
+                                            .await;
+                                        if compact_res.is_ok() && !*cancel.borrow() {
+                                            let retry_same = self
+                                                .execute(
+                                                    task.agent,
+                                                    AgentRequest {
+                                                        prompt: prompt.clone(),
+                                                        fresh_prompt: None,
+                                                        system_role: Some(task.role.clone()),
+                                                        cwd: session.workspace_path.clone(),
+                                                        attachments: attachments.clone(),
+                                                        thread_id: Some(existing_thread.to_owned()),
+                                                        ..Default::default()
+                                                    },
+                                                    &session.id,
+                                                )
+                                                .await;
+                                            if retry_same.is_ok()
+                                                || !retry_same.as_ref().is_err_and(|err| {
+                                                    crate::providers::is_context_overflow_error(&format!("{err:#}"))
+                                                })
+                                            {
+                                                result = retry_same;
+                                                recovered_on_same_thread = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !recovered_on_same_thread && !*cancel.borrow() {
+                                    self.compact_shared_summary_for_recovery(&session.id, cancel.clone())
+                                        .await;
+                                    let latest_session = self
+                                        .get_session(&session.id)
+                                        .unwrap_or_else(|_| session.clone());
+                                    let hist_end = latest_session.messages.len().saturating_sub(1);
+                                    let tail_start = hist_end
+                                        .saturating_sub(4)
+                                        .max(latest_session.compacted_message_count.min(hist_end));
+                                    let compact_tail = &latest_session.messages[tail_start..hist_end];
+                                    let recovery_prompt = if round == 0 {
+                                        board_prompt_with_cap(
+                                            latest_prompt,
+                                            latest_session.summary.as_deref(),
+                                            compact_tail,
+                                            reminder,
+                                            3_000,
+                                        )
+                                    } else {
+                                        board_prompt_with_cap(
+                                            &task.task,
+                                            latest_session.summary.as_deref(),
+                                            compact_tail,
+                                            "",
+                                            3_000,
+                                        )
+                                    };
+                                    result = self
+                                        .execute(
+                                            task.agent,
+                                            AgentRequest {
+                                                prompt: recovery_prompt,
+                                                fresh_prompt: None,
+                                                system_role: Some(task.role.clone()),
+                                                cwd: session.workspace_path.clone(),
+                                                attachments,
+                                                thread_id: None,
+                                                ..Default::default()
+                                            },
+                                            &session.id,
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
                         let (mut reply, captured_thread, error, partial) = match result {
                             Ok(response) => {
                                 let mut reply =
@@ -779,11 +1043,55 @@ impl AgentEngine {
     }
 }
 
+pub fn should_auto_compact(session: &Session, config: &crate::config::AutoCompactConfig) -> bool {
+    if !config.enabled {
+        return false;
+    }
+    let uncompacted_start = session.compacted_message_count.min(session.messages.len());
+    let uncompacted: Vec<&Message> = session.messages[uncompacted_start..]
+        .iter()
+        .filter(|message| !matches!(message.author, Author::System))
+        .collect();
+    if uncompacted.len() < 2 {
+        return false;
+    }
+    let by_messages = config.message_threshold > 0 && uncompacted.len() >= config.message_threshold;
+    let by_chars = config.char_threshold > 0
+        && uncompacted
+            .iter()
+            .map(|message| message.content.chars().count())
+            .sum::<usize>()
+            >= config.char_threshold;
+    by_messages || by_chars
+}
+
+fn supports_native_compact(provider: ProviderKind, config: &AppConfig) -> bool {
+    match provider {
+        ProviderKind::Claude => true,
+        ProviderKind::Gemini => config.providers.get(&provider).is_some_and(|settings| {
+            std::path::Path::new(&settings.binary)
+                .file_name()
+                .is_some_and(|name| name == "agy")
+        }),
+        ProviderKind::Codex => false,
+    }
+}
+
 fn board_prompt(
     latest: &str,
     summary: Option<&str>,
     history: &[Message],
     reminder: &str,
+) -> String {
+    board_prompt_with_cap(latest, summary, history, reminder, 12_000)
+}
+
+fn board_prompt_with_cap(
+    latest: &str,
+    summary: Option<&str>,
+    history: &[Message],
+    reminder: &str,
+    per_message_cap: usize,
 ) -> String {
     use std::fmt::Write;
     let mut prompt = latest.to_owned();
@@ -800,7 +1108,7 @@ fn board_prompt(
             Author::System => "system".into(),
             Author::Agent(provider) => provider.to_string(),
         };
-        let end = item.content.floor_char_boundary(12_000);
+        let end = item.content.floor_char_boundary(per_message_cap);
         let suffix = if end < item.content.len() { "…" } else { "" };
         let _ = write!(prompt, "\n{author}: {}{suffix}\n", &item.content[..end]);
     }

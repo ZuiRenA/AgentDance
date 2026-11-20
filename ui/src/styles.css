@@ -2315,3 +2315,8 @@ pre {
   color: #991b1b;
   background: rgba(239, 68, 68, 0.12);
 }
+.settings-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
