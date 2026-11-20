@@ -1156,11 +1156,28 @@ pub(crate) fn artifact(author: Author, title: String, kind: &str, content: Strin
 static FENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?ms)^[ \t]*```([^`\r\n]*)\r?\n(.*?)(^[ \t]*```[ \t]*\r?$|\z)").unwrap()
 });
+static DELEGATE_FENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ms)^[ \t]*```([ \t]*(?:(?i:json)[ \t]+)?(?i:delegate)[ \t]*)\r?\n(.*?)(^[ \t]*```[^\s`]{0,12}[ \t]*\r?$|\z)",
+    )
+    .unwrap()
+});
 
 pub(crate) fn ends_with_complete_fence(content: &str) -> bool {
     let content = content.trim_end();
-    content.ends_with("```")
+    if content.ends_with("```")
         && FENCE.captures_iter(content).last().is_some_and(|capture| {
+            capture
+                .get(3)
+                .is_some_and(|closing| !closing.is_empty() && closing.end() == content.len())
+        })
+    {
+        return true;
+    }
+    DELEGATE_FENCE
+        .captures_iter(content)
+        .last()
+        .is_some_and(|capture| {
             capture
                 .get(3)
                 .is_some_and(|closing| !closing.is_empty() && closing.end() == content.len())
@@ -1296,10 +1313,7 @@ fn parse_delegation_json(json: &str) -> Vec<Result<DelegationTask>> {
 }
 
 fn delegation_entries(content: &str) -> Vec<Result<DelegationTask>> {
-    let mut blocks = FENCE
-        .captures_iter(content)
-        .filter(|capture| is_delegation_label(&capture[1]))
-        .peekable();
+    let mut blocks = DELEGATE_FENCE.captures_iter(content).peekable();
     if blocks.peek().is_none() {
         if content.trim_start().starts_with(['{', '[']) {
             return parse_delegation_json(content)
@@ -1312,7 +1326,12 @@ fn delegation_entries(content: &str) -> Vec<Result<DelegationTask>> {
     blocks
         .flat_map(|capture| {
             if capture[3].is_empty() {
-                vec![Err(anyhow::anyhow!("missing closing fence"))]
+                let parsed = parse_delegation_json(capture[2].trim());
+                if !parsed.is_empty() && parsed.iter().all(Result::is_ok) {
+                    parsed
+                } else {
+                    vec![Err(anyhow::anyhow!("missing closing fence"))]
+                }
             } else {
                 parse_delegation_json(&capture[2])
             }

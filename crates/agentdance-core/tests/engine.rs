@@ -952,6 +952,26 @@ fn delegation_parsing_accepts_aliases_arrays_and_thread_links() {
         parse_delegations(r#"[{"agent":"CLAUDE","task":"Review"}]"#)[0].agent,
         Claude
     );
+
+    // Tolerate dirty closing fences (e.g. ```mr) and omitted closing fences when JSON is complete,
+    // while still rejecting genuinely truncated JSON.
+    let dirty_fence = parse_delegations(
+        "Intro\n```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"Batch 2\"}\n```mr",
+    );
+    assert_eq!(dirty_fence.len(), 1);
+    assert_eq!(dirty_fence[0].agent, Codex);
+    assert_eq!(dirty_fence[0].task, "Batch 2");
+
+    let omitted_fence = parse_delegations(
+        "Intro\n```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"Batch 2\"}",
+    );
+    assert_eq!(omitted_fence.len(), 1);
+    assert_eq!(omitted_fence[0].agent, Codex);
+
+    let truncated = parse_delegations(
+        "Intro\n```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"cut off",
+    );
+    assert!(truncated.is_empty());
 }
 
 #[cfg(unix)]

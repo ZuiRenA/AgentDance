@@ -328,14 +328,19 @@ export function Markdown({
 
     const opening = line.match(fence);
     if (opening) {
+      const label = opening[1].trim();
+      const isDelegation =
+        allowDelegation && /^(?:json\s+)?delegate$/i.test(label);
+      const closingFence = isDelegation
+        ? /^\s*```[^\s`]{0,12}\s*$/
+        : /^\s*```\s*$/;
       const code = [];
-      while (index < lines.length && !/^\s*```\s*$/.test(lines[index]))
+      while (index < lines.length && !closingFence.test(lines[index]))
         code.push(lines[index++]);
       if (index < lines.length) index++;
-      const label = opening[1].trim();
       const text = code.join("\n");
       blocks.push(
-        allowDelegation && /^(?:json\s+)?delegate$/i.test(label) ? (
+        isDelegation ? (
           <DelegationBlock key={key} text={text} label={label} />
         ) : (
           <CodeBlock key={key} text={text} label={label || t.code} />
