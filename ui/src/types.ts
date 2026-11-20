@@ -104,6 +104,7 @@ export interface AppConfig {
   providers: Partial<Record<Provider, ProviderConfig>>;
   default_workspace: string;
   auto_compact?: AutoCompactConfig;
+  prevent_sleep_while_running?: boolean;
 }
 
 export interface ProviderHealth {

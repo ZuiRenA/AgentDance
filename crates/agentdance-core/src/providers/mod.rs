@@ -60,6 +60,14 @@ pub fn is_transient_network_error(detail: &str) -> bool {
             "504 gateway timeout",
             "connection closed",
             "stream closed",
+            "network is down",
+            "network is unreachable",
+            "no route to host",
+            "connection aborted",
+            "software caused connection abort",
+            "nodename nor servname provided",
+            "temporary failure in name resolution",
+            "dns error",
             "\"status\":\"unavailable\"",
         ]
         .iter()

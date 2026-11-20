@@ -657,12 +657,14 @@ export function Settings({
       message_threshold: 20,
       char_threshold: 30000,
     },
+    prevent_sleep_while_running: config.prevent_sleep_while_running ?? true,
   }));
   const autoCompact = draft.auto_compact ?? {
     enabled: true,
     message_threshold: 20,
     char_threshold: 30000,
   };
+  const preventSleep = draft.prevent_sleep_while_running ?? true;
   const [args, setArgs] = useState(() =>
     Object.fromEntries(
       providerKinds.map((provider) => [
@@ -924,6 +926,20 @@ export function Settings({
                 />
               </label>
             </div>
+            <label className="switch provider-auto-approve">
+              <input
+                type="checkbox"
+                checked={preventSleep}
+                onChange={(event) =>
+                  setDraft({
+                    ...draft,
+                    prevent_sleep_while_running: event.target.checked,
+                  })
+                }
+              />{" "}
+              {t.preventSleep}
+            </label>
+            <p className="muted settings-hint">{t.preventSleepHint}</p>
           </section>
           <section className="settings-section">
             <div className="section-heading">

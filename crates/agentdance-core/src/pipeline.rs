@@ -103,6 +103,7 @@ impl AgentEngine {
                 }
             }
         }
+        let _awake = self.keep_awake();
         let id = Uuid::new_v4().to_string();
         self.emit(WorkflowEvent::PipelineStarted {
             run_id: id.clone(),

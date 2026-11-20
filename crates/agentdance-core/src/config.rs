@@ -87,6 +87,8 @@ pub struct AppConfig {
     pub active_workspace_id: Option<String>,
     #[serde(default)]
     pub auto_compact: AutoCompactConfig,
+    #[serde(default = "default_true")]
+    pub prevent_sleep_while_running: bool,
 }
 impl Default for AppConfig {
     fn default() -> Self {
@@ -129,6 +131,7 @@ impl Default for AppConfig {
             workspaces: Vec::new(),
             active_workspace_id: None,
             auto_compact: AutoCompactConfig::default(),
+            prevent_sleep_while_running: true,
         };
         config.ensure_default_workspace();
         config
@@ -220,6 +223,7 @@ mod tests {
         assert_eq!(config.theme, ThemeMode::System);
         assert_eq!(config.language, LanguageMode::System);
         assert_eq!(config.auto_compact, AutoCompactConfig::default());
+        assert!(config.prevent_sleep_while_running);
         config.ensure_default_workspace();
         config.ensure_default_workspace();
         let [workspace] = config.workspaces.as_slice() else {

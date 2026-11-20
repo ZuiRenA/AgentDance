@@ -1,6 +1,7 @@
 use crate::{
     config::AppConfig,
     models::*,
+    power::{SleepGuard, SleepInhibitor},
     providers::{AgentRequest, AgentResponse, CliFailure, ProviderRegistry},
     store::Store,
 };
@@ -75,6 +76,7 @@ pub struct AgentEngine {
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     bg_compact_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    sleep_inhibitor: SleepInhibitor,
 }
 struct ActiveTurn<'a> {
     engine: &'a AgentEngine,
@@ -126,6 +128,7 @@ impl AgentEngine {
         Ok(Self::new(store, config))
     }
     pub fn new(store: Store, config: AppConfig) -> Self {
+        let prevent_sleep = config.prevent_sleep_while_running;
         Self {
             store,
             registry: ProviderRegistry::new(config),
@@ -133,7 +136,11 @@ impl AgentEngine {
             board_turns: Mutex::default(),
             active_cancels: Mutex::default(),
             bg_compact_cancels: Mutex::default(),
+            sleep_inhibitor: SleepInhibitor::new(prevent_sleep),
         }
+    }
+    pub(crate) fn keep_awake(&self) -> SleepGuard<'_> {
+        self.sleep_inhibitor.acquire()
     }
     pub fn registry(&self) -> &ProviderRegistry {
         &self.registry
@@ -142,7 +149,10 @@ impl AgentEngine {
         self.registry.config()
     }
     pub fn update_config(&self, config: AppConfig) -> Result<AppConfig> {
-        self.registry.update_config(&self.store, config)
+        let updated = self.registry.update_config(&self.store, config)?;
+        self.sleep_inhibitor
+            .set_enabled(updated.prevent_sleep_while_running);
+        Ok(updated)
     }
     pub fn sync_external_projects(&self, import_new: bool) -> Result<AppConfig> {
         let discovered = crate::discovery::discover_projects()?;
@@ -336,6 +346,7 @@ impl AgentEngine {
             engine: self,
             session_id,
         };
+        let _awake = self.keep_awake();
         self.compact_session_inner(session_id, cancel, false)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Nothing to compact in this session yet"))
@@ -360,6 +371,7 @@ impl AgentEngine {
             engine: self,
             session_id,
         };
+        let _awake = self.keep_awake();
         let session = self.get_session(session_id)?;
         if !should_auto_compact(&session, &self.config().auto_compact) {
             return Ok(None);
@@ -641,6 +653,7 @@ impl AgentEngine {
             engine: self,
             session_id,
         };
+        let _awake = self.keep_awake();
         let mut user = message(Author::User, content.into());
         user.attachments = attachments.clone();
         let config = self.config();

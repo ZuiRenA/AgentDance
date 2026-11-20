@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod git;
 pub mod models;
 pub mod pipeline;
+pub mod power;
 pub mod presets;
 pub mod providers;
 pub mod proxy;

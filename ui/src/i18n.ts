@@ -123,6 +123,9 @@ const en = {
     "Silently summarizes long sessions after a turn ends and auto-recovers on context-limit errors.",
   autoCompactMessages: "Message threshold",
   autoCompactChars: "Character threshold",
+  preventSleep: "Keep Mac awake while running",
+  preventSleepHint:
+    "Prevents macOS idle sleep while agents are running so tasks continue when the screen turns off or locks (lid must stay open). Releases automatically when all tasks finish.",
   artifacts: "Artifacts",
   mcp: "MCP",
   noArtifacts: "No artifacts yet",
@@ -294,6 +297,9 @@ const zh: typeof en = {
     "在对话回合结束后达到阈值时静默生成共享摘要并压缩线程；遇到上下文超限错误时也会自动压缩并重试。",
   autoCompactMessages: "未压缩消息阈值（条）",
   autoCompactChars: "未压缩字符阈值（字）",
+  preventSleep: "任务运行时保持 Mac 不休眠（支持熄屏/锁屏）",
+  preventSleepHint:
+    "有智能体任务运行时自动阻止 macOS 进入系统休眠，屏幕可正常熄屏或锁屏继续运行（需保持不合盖）；全部任务完成后自动恢复正常休眠。",
   artifacts: "产物",
   mcp: "MCP",
   noArtifacts: "暂无产物",
