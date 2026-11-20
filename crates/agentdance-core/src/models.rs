@@ -132,6 +132,10 @@ pub struct Session {
     pub artifacts: Vec<Artifact>,
     #[serde(default)]
     pub provider_threads: HashMap<ProviderKind, String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub compacted_message_count: usize,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

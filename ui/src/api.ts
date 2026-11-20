@@ -10,6 +10,7 @@ import type {
   PipelineRun,
   ProviderHealth,
   Session,
+  WorkspaceChanges,
   WorkflowEvent,
 } from "./types";
 
@@ -38,6 +39,12 @@ export const api = {
     invoke<Session>("update_session_workspace", { sessionId, workspacePath }),
   cancelSessionRun: (sessionId: string): Promise<boolean> =>
     invoke("cancel_session_run", { sessionId }),
+  compactSession: (sessionId: string): Promise<Session> =>
+    invoke<Session>("compact_session", { sessionId }),
+  getWorkspaceChanges: (workspacePath: string): Promise<WorkspaceChanges> =>
+    invoke<WorkspaceChanges>("get_workspace_changes", { workspacePath }),
+  getFileDiff: (workspacePath: string, relativePath: string): Promise<string> =>
+    invoke<string>("get_file_diff", { workspacePath, relativePath }),
   postBoardMessage: (
     sessionId: string,
     content: string,

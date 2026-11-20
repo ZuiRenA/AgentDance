@@ -108,6 +108,8 @@ fn merge_partial(error: &mut anyhow::Error, prior: &cli::StreamOutput) {
 pub struct AgentRequest {
     pub prompt: String,
     #[serde(default)]
+    pub fresh_prompt: Option<String>,
+    #[serde(default)]
     pub thread_id: Option<String>,
     pub system_role: Option<String>,
     pub cwd: PathBuf,
@@ -193,7 +195,7 @@ impl ProviderRegistry {
                 .with_context(|| {
                     format!("{provider}: cannot resolve executable {}", config.binary)
                 })?;
-            let original_prompt = req.prompt.clone();
+            let original_prompt = req.fresh_prompt.clone().unwrap_or_else(|| req.prompt.clone());
             let mut attempt_req = req;
             let mut prior = cli::StreamOutput::default();
             let mut cancel = cancel;
@@ -208,7 +210,7 @@ impl ProviderRegistry {
                         return Ok(output);
                     }
                     Err(mut error) => {
-                        if cancel.as_ref().is_some_and(|rx| *rx.borrow())
+                        if attempt_req.prompt == "/compact" || cancel.as_ref().is_some_and(|rx| *rx.borrow())
                             || !is_transient_network_error(&format!("{error:#}"))
                         {
                             merge_partial(&mut error, &prior);

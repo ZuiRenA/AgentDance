@@ -382,7 +382,7 @@ async fn streaming_fixture(
             r#"[ "$1" = "exec" ] && [ "$2" = "--full-auto" ] && [ "$3" = "--thread-source" ] && [ "$4" = "vscode" ] && [ "$5" = "--json" ] && [ "$6" = "hello" ]"#
         }
         "claude" => {
-            r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "--verbose" ] && [ "$4" = "--include-partial-messages" ] && [ "$5" = "--dangerously-skip-permissions" ] && [ "$6" = "-p" ] && [ "$7" = "hello" ]"#
+            r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "--verbose" ] && [ "$4" = "--include-partial-messages" ] && [ "$5" = "--autocompact" ] && [ "$6" = "auto" ] && [ "$7" = "--dangerously-skip-permissions" ] && [ "$8" = "-p" ] && [ "$9" = "hello" ]"#
         }
         _ => "true",
     };
@@ -1903,7 +1903,7 @@ case "$*" in
         ;;
     *'Latest user message: @gemini retry task'*)
         echo fresh >> attempts
-        [ "$prompt" = "$(cat original-prompt)" ]
+        case "$prompt" in *'Seed response'*) ;; *) exit 4;; esac
         printf '%s\n' '{"event":"init","conversation_id":"new-id"}'
         printf '%s\n' '{"event":"step_update","step_update":{"text_delta":"Clean reply"}}'
         exit 0
@@ -2019,4 +2019,134 @@ fn transient_error_classifier_respects_permanent_errors() {
     ] {
         assert!(!is_transient_network_error(detail), "{detail}");
     }
+}
+
+#[test]
+fn git_changes_and_diff_detect_modified_staged_and_untracked_files() {
+    use agentdance_core::git::{get_file_diff, inspect_workspace_changes};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    run(&["init"]);
+    run(&["config", "user.email", "test@agentdance.local"]);
+    run(&["config", "user.name", "AgentDance Test"]);
+    std::fs::write(root.join("tracked.txt"), "line1\nline2\n").unwrap();
+    run(&["add", "tracked.txt"]);
+    run(&["commit", "-m", "init"]);
+
+    std::fs::write(root.join("tracked.txt"), "line1\nline2-updated\nline3\n").unwrap();
+    std::fs::write(root.join("new_file.rs"), "fn main() {}\n").unwrap();
+
+    let changes = inspect_workspace_changes(root).unwrap();
+    assert!(changes.is_git_repo);
+    assert!(changes.branch.is_some());
+    assert_eq!(changes.files.len(), 2);
+
+    let tracked = changes
+        .files
+        .iter()
+        .find(|f| f.path == "tracked.txt")
+        .unwrap();
+    assert_eq!(tracked.status, "M");
+    assert_eq!(tracked.additions, 2);
+    assert_eq!(tracked.deletions, 1);
+
+    let untracked = changes
+        .files
+        .iter()
+        .find(|f| f.path == "new_file.rs")
+        .unwrap();
+    assert_eq!(untracked.status, "?");
+    assert_eq!(untracked.additions, 1);
+
+    let diff_tracked = get_file_diff(root, "tracked.txt").unwrap();
+    assert!(diff_tracked.contains("-line2"));
+    assert!(diff_tracked.contains("+line2-updated"));
+
+    let diff_new = get_file_diff(root, "new_file.rs").unwrap();
+    assert!(diff_new.contains("+fn main() {}"));
+
+    assert!(get_file_diff(root, "../escape.txt").is_err());
+}
+
+#[tokio::test]
+async fn compact_session_runs_native_compact_and_updates_shared_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let script = temp.path().join("agy");
+    let log = temp.path().join("invocations.log");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+             case \"$*\" in\n\
+               *\"/compact\"*) printf '{{\"event\":\"init\",\"conversation_id\":\"conv-agy-1\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Compacted OK\"}}}}\\n';;\n\
+               *\"Summarize the following\"*) printf '{{\"event\":\"init\",\"conversation_id\":\"conv-sum\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"- Goal: ship Phase 20; Decision: two-layer compact\"}}}}\\n';;\n\
+               *) printf '{{\"event\":\"init\",\"conversation_id\":\"conv-agy-1\"}}\\n{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Reply from agy\"}}}}\\n';;\n\
+             esac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    config.providers.get_mut(&Gemini).unwrap().binary = script.display().to_string();
+    config.providers.get_mut(&Gemini).unwrap().args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine
+        .create_session("compact-test", temp.path().into())
+        .unwrap();
+
+    engine
+        .post_message(&session.id, "First architectural decision")
+        .await
+        .unwrap();
+    engine
+        .post_message(&session.id, "Second implementation step")
+        .await
+        .unwrap();
+
+    let compacted = engine.compact_session(&session.id).await.unwrap();
+    assert!(compacted
+        .summary
+        .as_deref()
+        .unwrap_or_default()
+        .contains("two-layer compact"));
+    assert!(compacted.compacted_message_count > 0);
+    assert!(compacted
+        .artifacts
+        .iter()
+        .any(|a| a.title == "Session summary"));
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("--conversation conv-agy-1"));
+    assert!(calls.contains("/compact"));
+
+    // Subsequent message on resumed thread should send delta, not the full board history dump
+    engine
+        .post_message(&session.id, "Third follow-up")
+        .await
+        .unwrap();
+    let calls_after = std::fs::read_to_string(&log).unwrap();
+    let delta_call = &calls_after[calls.len()..];
+    assert!(delta_call.contains("Third follow-up"));
+    assert!(!delta_call.contains("First architectural decision"));
 }

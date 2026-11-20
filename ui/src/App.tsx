@@ -12,6 +12,7 @@ import {
   FolderOpen,
   File as FileIcon,
   Image as ImageIcon,
+  Minimize2,
   Paperclip,
   Users,
   X,
@@ -1150,6 +1151,15 @@ function Studio({
     );
   }
 
+  function compactActiveSession() {
+    if (!active || activeRunning) return;
+    const session = active;
+    void runSession({ sessionId: session.id }, async () => {
+      const updated = await api.compactSession(session.id);
+      putSession(updated);
+    });
+  }
+
   async function persistConfig(config: AppConfig, selected = active) {
     const updated = await api.updateConfig(config);
     setBootstrap((current) =>
@@ -2011,6 +2021,24 @@ function Studio({
                     {active && (
                       <button
                         type="button"
+                        className="attach-button"
+                        disabled={
+                          activeRunning ||
+                          (!active.messages.length &&
+                            !Object.keys(active.provider_threads ?? {}).length)
+                        }
+                        title={
+                          activeRunning ? t.compacting : t.compactContext
+                        }
+                        aria-label={t.compactContext}
+                        onClick={compactActiveSession}
+                      >
+                        <Minimize2 size={15} />
+                      </button>
+                    )}
+                    {active && (
+                      <button
+                        type="button"
                         className="workspace-chip"
                         title={active.workspace_path}
                         aria-label={
@@ -2090,6 +2118,12 @@ function Studio({
           <Inspector
             key={activeId}
             artifacts={active?.artifacts ?? []}
+            workspacePath={
+              active?.workspace_path ??
+              project?.path ??
+              config?.default_workspace
+            }
+            refreshKey={`${active?.updated_at ?? ""}:${active?.messages.length ?? 0}`}
             bootstrap={bootstrap}
             close={() => setInspector(false)}
           />

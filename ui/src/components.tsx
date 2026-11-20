@@ -10,10 +10,13 @@ import {
 import { useEffect, useRef, useState } from "react";
 import {
   Boxes,
+  ExternalLink,
   FileCode2,
+  FileDiff,
   FileText,
   GitBranch,
   Play,
+  RefreshCw,
   Sparkles,
   Workflow,
   X,
@@ -25,6 +28,7 @@ import { providerKinds } from "./types";
 import type {
   AppConfig,
   Artifact,
+  ChangedFile,
   CliPreset,
   Preset,
   Provider,
@@ -32,6 +36,7 @@ import type {
   ProviderHealth,
   StepResult,
   Bootstrap,
+  WorkspaceChanges,
 } from "./types";
 
 export function Health({ health }: { health: ProviderHealth }) {
@@ -239,20 +244,119 @@ const mcpClients = [
   ["gemini_cli", "Gemini CLI", "JSON"],
 ] as const;
 
+function DiffViewer({ diff }: { diff: string }) {
+  const t = useTranslations();
+  if (!diff.trim()) {
+    return <p className="muted diff-empty">{t.noDiff}</p>;
+  }
+  return (
+    <pre className="diff-viewer">
+      <code>
+        {diff.split("\n").map((line, idx) => {
+          const cls =
+            line.startsWith("+++") || line.startsWith("---")
+              ? "diff-meta"
+              : line.startsWith("@@")
+                ? "diff-hunk"
+                : line.startsWith("+")
+                  ? "diff-add"
+                  : line.startsWith("-")
+                    ? "diff-del"
+                    : "diff-ctx";
+          return (
+            <span key={idx} className={"diff-line " + cls}>
+              {line || " "}
+            </span>
+          );
+        })}
+      </code>
+    </pre>
+  );
+}
+
 export function Inspector({
   artifacts,
+  workspacePath,
+  refreshKey,
   bootstrap,
   close,
 }: {
   artifacts: Artifact[];
+  workspacePath?: string;
+  refreshKey?: string;
   bootstrap: Bootstrap | null;
   close: () => void;
 }) {
   const t = useTranslations();
-  const [tab, setTab] = useState<"artifacts" | "mcp">("artifacts");
+  const [tab, setTab] = useState<"changes" | "artifacts" | "mcp">("changes");
   const [selected, setSelected] = useState("");
+  const [changes, setChanges] = useState<WorkspaceChanges | null>(null);
+  const [loadingChanges, setLoadingChanges] = useState(false);
+  const [selectedFile, setSelectedFile] = useState<ChangedFile | null>(null);
+  const [diffText, setDiffText] = useState("");
+  const [loadingDiff, setLoadingDiff] = useState(false);
+
+  const visibleArtifacts = artifacts.filter(
+    (item) => item.title.trim().toLowerCase() !== "delegate",
+  );
   const artifact =
-    artifacts.find((item) => item.id === selected) ?? artifacts.at(-1);
+    visibleArtifacts.find((item) => item.id === selected) ??
+    visibleArtifacts.at(-1);
+
+  async function loadChanges() {
+    if (!workspacePath) {
+      setChanges(null);
+      setSelectedFile(null);
+      setDiffText("");
+      return;
+    }
+    setLoadingChanges(true);
+    try {
+      const result = await api.getWorkspaceChanges(workspacePath);
+      setChanges(result);
+      setSelectedFile((current) => {
+        if (current) {
+          const updated = result.files.find((f) => f.path === current.path);
+          if (updated) return updated;
+        }
+        return result.files[0] ?? null;
+      });
+    } catch {
+      setChanges(null);
+      setSelectedFile(null);
+    } finally {
+      setLoadingChanges(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadChanges();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspacePath, refreshKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!workspacePath || !selectedFile) {
+      setDiffText("");
+      return;
+    }
+    setLoadingDiff(true);
+    void api
+      .getFileDiff(workspacePath, selectedFile.path)
+      .then((text) => {
+        if (!cancelled) setDiffText(text);
+      })
+      .catch(() => {
+        if (!cancelled) setDiffText("");
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDiff(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [workspacePath, selectedFile, refreshKey]);
+
   return (
     <aside className="inspector" aria-label={t.inspector}>
       <div className="inspector-header">
@@ -265,23 +369,154 @@ export function Inspector({
           <X size={16} />
         </button>
       </div>
-      <div className="inspector-tabs">
+      <div className="inspector-tabs inspector-tabs-3">
+        <button
+          aria-pressed={tab === "changes"}
+          onClick={() => setTab("changes")}
+        >
+          {t.changes} <span>{changes?.files.length ?? 0}</span>
+        </button>
         <button
           aria-pressed={tab === "artifacts"}
           onClick={() => setTab("artifacts")}
         >
-          {t.artifacts} <span>{artifacts.length}</span>
+          {t.artifacts} <span>{visibleArtifacts.length}</span>
         </button>
         <button aria-pressed={tab === "mcp"} onClick={() => setTab("mcp")}>
           {t.mcp}
         </button>
       </div>
       <div className="inspector-body">
-        {tab === "artifacts" ? (
+        {tab === "changes" ? (
+          changes && changes.is_git_repo ? (
+            <>
+              <div className="changes-bar">
+                {changes.branch && (
+                  <span className="branch-pill">
+                    <GitBranch size={12} /> {changes.branch}
+                  </span>
+                )}
+                {(changes.total_additions > 0 ||
+                  changes.total_deletions > 0) && (
+                  <span className="diff-totals">
+                    <em className="stat-add">+{changes.total_additions}</em>
+                    <em className="stat-del">-{changes.total_deletions}</em>
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="icon-button"
+                  title={t.refresh}
+                  aria-label={t.refresh}
+                  disabled={loadingChanges}
+                  onClick={() => void loadChanges()}
+                >
+                  <RefreshCw
+                    size={13}
+                    className={loadingChanges ? "spinning" : ""}
+                  />
+                </button>
+              </div>
+              {changes.files.length > 0 ? (
+                <>
+                  <div className="change-list">
+                    {changes.files.map((file) => {
+                      const parts = file.path.split("/");
+                      const name = parts.pop() ?? file.path;
+                      const dir = parts.join("/");
+                      const active = selectedFile?.path === file.path;
+                      return (
+                        <div
+                          key={file.path}
+                          className={"change-row" + (active ? " active" : "")}
+                        >
+                          <button
+                            type="button"
+                            className="change-select"
+                            aria-pressed={active}
+                            title={file.path}
+                            onClick={() => setSelectedFile(file)}
+                          >
+                            <span
+                              className={
+                                "change-status status-" +
+                                (file.status === "?"
+                                  ? "untracked"
+                                  : file.status.toLowerCase())
+                              }
+                            >
+                              {file.status}
+                            </span>
+                            <span className="change-name">
+                              <strong>{name}</strong>
+                              {dir && <small>{dir}</small>}
+                            </span>
+                            <span className="change-stats">
+                              {file.additions > 0 && (
+                                <em className="stat-add">+{file.additions}</em>
+                              )}
+                              {file.deletions > 0 && (
+                                <em className="stat-del">-{file.deletions}</em>
+                              )}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-button change-open"
+                            title={t.openFile}
+                            aria-label={t.openFile + " · " + file.path}
+                            onClick={() =>
+                              void api.openExternalLink(
+                                "file://" + encodeURI(file.abs_path),
+                              )
+                            }
+                          >
+                            <ExternalLink size={12} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {selectedFile && (
+                    <section className="artifact-preview diff-card">
+                      <div className="section-heading">
+                        <h3 title={selectedFile.path}>
+                          {selectedFile.path.split("/").pop()}
+                        </h3>
+                        <CopyButton text={diffText} />
+                      </div>
+                      {loadingDiff ? (
+                        <p className="muted diff-empty">{t.loadingDiff}</p>
+                      ) : (
+                        <DiffViewer diff={diffText} />
+                      )}
+                    </section>
+                  )}
+                </>
+              ) : (
+                <div className="inspector-empty">
+                  <span className="inspector-empty-icon">
+                    <FileDiff size={20} strokeWidth={1.7} />
+                  </span>
+                  <strong>{t.noChanges}</strong>
+                  <p>{t.changesHint}</p>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="inspector-empty">
+              <span className="inspector-empty-icon">
+                <FileDiff size={20} strokeWidth={1.7} />
+              </span>
+              <strong>{t.notGitRepo}</strong>
+              <p>{t.changesHint}</p>
+            </div>
+          )
+        ) : tab === "artifacts" ? (
           artifact ? (
             <>
               <div className="artifact-list">
-                {artifacts.map((item) => {
+                {visibleArtifacts.map((item) => {
                   const Icon = item.kind === "code" ? FileCode2 : FileText;
                   return (
                     <button

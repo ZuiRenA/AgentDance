@@ -294,3 +294,39 @@ pub(crate) fn rename_session(
 pub(crate) fn cancel_session_run(engine: Engine<'_>, session_id: String) -> CommandResult<bool> {
     Ok(engine.cancel_session(&session_id))
 }
+
+#[tauri::command]
+pub(crate) async fn compact_session(
+    engine: Engine<'_>,
+    session_id: String,
+) -> CommandResult<Session> {
+    engine
+        .compact_session(&session_id)
+        .await
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn get_workspace_changes(
+    workspace_path: PathBuf,
+) -> CommandResult<agentdance_core::git::WorkspaceChanges> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agentdance_core::git::inspect_workspace_changes(&workspace_path)
+    })
+    .await
+    .map_err(error_text)?
+    .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn get_file_diff(
+    workspace_path: PathBuf,
+    relative_path: String,
+) -> CommandResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agentdance_core::git::get_file_diff(&workspace_path, &relative_path)
+    })
+    .await
+    .map_err(error_text)?
+    .map_err(error_text)
+}

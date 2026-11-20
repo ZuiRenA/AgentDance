@@ -167,7 +167,7 @@ pub async fn run(
             chunk(output.content.clone());
         }
         ensure!(
-            !output.content.trim().is_empty(),
+            req.prompt == "/compact" || !output.content.trim().is_empty(),
             "{provider} completed its tool steps without producing a final text reply. {} {}",
             diagnostics.trim(),
             output.result_diagnostic
@@ -702,6 +702,9 @@ async fn read_stdout(
                 }
             }
             StreamMode::Claude => match kind {
+                "system" if value["subtype"] == "init" => {
+                    output.thread_id = value["session_id"].as_str().map(str::to_owned);
+                }
                 "stream_event" => {
                     if value["event"]["type"] == "message_start" {
                         claude_message = value["event"]["message"]["id"]
@@ -1041,6 +1044,19 @@ async fn invocation_args(
             let index = args.iter().position(|arg| arg == "-p").unwrap_or(0);
             args.splice(index..index, ["--conversation".into(), id.into()]);
         }
+    }
+    if matches!(stream_mode(config, binary), StreamMode::Claude) {
+        let index = args.iter().position(|arg| arg == "-p").unwrap_or(0);
+        let mut options = Vec::new();
+        if !has_option(config, &["--autocompact"]) {
+            options.extend(["--autocompact".into(), "auto".into()]);
+        }
+        if let Some(id) = &req.thread_id {
+            if !has_option(config, &["--resume", "-r", "--continue", "-c"]) {
+                options.extend(["--resume".into(), id.clone()]);
+            }
+        }
+        args.splice(index..index, options);
     }
     if codex_exec {
         let mut options = Vec::new();

@@ -147,6 +147,8 @@ impl AgentEngine {
             messages: Vec::new(),
             artifacts: Vec::new(),
             provider_threads: HashMap::new(),
+            summary: None,
+            compacted_message_count: 0,
             created_at: now,
             updated_at: now,
         };
@@ -277,13 +279,8 @@ impl AgentEngine {
             .await
     }
 
-    pub async fn post_message_with_attachments(
-        &self,
-        session_id: &str,
-        content: impl Into<String>,
-        attachments: Vec<Attachment>,
-    ) -> Result<Vec<Message>> {
-        let turn = {
+    fn board_turn(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        {
             let mut turns = self.board_turns.lock().expect("board turn lock poisoned");
             turns.retain(|_, turn| turn.strong_count() > 0);
             if let Some(turn) = turns.get(session_id).and_then(Weak::upgrade) {
@@ -293,7 +290,186 @@ impl AgentEngine {
                 turns.insert(session_id.into(), Arc::downgrade(&turn));
                 turn
             }
+        }
+    }
+
+    pub async fn compact_session(&self, session_id: &str) -> Result<Session> {
+        let turn = self.board_turn(session_id);
+        let _turn = turn
+            .try_lock()
+            .map_err(|_| anyhow::anyhow!("Session is busy"))?;
+        let (cancel_tx, cancel) = watch::channel(false);
+        self.active_cancels
+            .lock()
+            .expect("cancel lock poisoned")
+            .insert(session_id.into(), cancel_tx);
+        let _active = ActiveTurn {
+            engine: self,
+            session_id,
         };
+        let session = self.get_session(session_id)?;
+        let config = self.config();
+        let mut summaries = Vec::new();
+        let mut successes = 0;
+
+        // Layer A: Native CLI thread compaction (agy / claude)
+        for provider in config.enabled_providers() {
+            let Some(id) = session
+                .provider_threads
+                .get(&provider)
+                .filter(|id| !id.trim().is_empty())
+            else {
+                continue;
+            };
+            let settings = &config.providers[&provider];
+            match provider {
+                ProviderKind::Codex => {
+                    summaries.push("Codex manages native thread compaction automatically.".into());
+                    continue;
+                }
+                ProviderKind::Gemini
+                    if std::path::Path::new(&settings.binary)
+                        .file_name()
+                        .is_none_or(|name| name != "agy") =>
+                {
+                    continue
+                }
+                _ => {}
+            }
+            if *cancel.borrow() {
+                break;
+            }
+            let result = self
+                .registry
+                .execute(
+                    provider,
+                    AgentRequest {
+                        prompt: "/compact".into(),
+                        thread_id: Some(id.clone()),
+                        cwd: session.workspace_path.clone(),
+                        ..Default::default()
+                    },
+                    &broadcast::channel(1).0,
+                    session_id,
+                    Some(cancel.clone()),
+                )
+                .await;
+            match result {
+                Ok(response) => {
+                    successes += 1;
+                    summaries.push(format!(
+                        "Compacted native context for {provider} ({:.1} s)",
+                        response.latency_ms as f64 / 1000.0
+                    ));
+                }
+                Err(error) => summaries.push(format!("Could not compact {provider}: {error:#}")),
+            }
+        }
+
+        // Layer B: Shared-board rolling summary via Lead provider (preserves cross-model history)
+        let mut updated_summary: Option<(String, usize, Artifact)> = None;
+        let uncompacted_start = session.compacted_message_count.min(session.messages.len());
+        let uncompacted = &session.messages[uncompacted_start..];
+        let keep_tail = if uncompacted.len() > 4 { 4 } else { 0 };
+        let to_compact = &uncompacted[..uncompacted.len().saturating_sub(keep_tail)];
+        if !*cancel.borrow() && !to_compact.is_empty() {
+            if let Some(lead) = config.effective_lead() {
+                let mut sum_prompt = String::from(
+                    "Summarize the following shared multi-agent session history into a concise, \
+                     structured Markdown briefing for future turns. Preserve: (1) User goals & constraints, \
+                     (2) Key architectural/technical decisions, (3) Files modified or inspected, \
+                     (4) Current status & remaining open tasks. Be concise and factual.",
+                );
+                if let Some(prev) = session
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    sum_prompt.push_str("\n\nExisting session summary:\n");
+                    sum_prompt.push_str(prev);
+                }
+                let prompt = board_prompt(&sum_prompt, None, to_compact, "");
+                let result = self
+                    .registry
+                    .execute(
+                        lead,
+                        AgentRequest {
+                            prompt,
+                            system_role: Some("Compactor".into()),
+                            cwd: session.workspace_path.clone(),
+                            thread_id: None,
+                            ..Default::default()
+                        },
+                        &broadcast::channel(1).0,
+                        session_id,
+                        Some(cancel.clone()),
+                    )
+                    .await;
+                match result {
+                    Ok(response) if !response.content.trim().is_empty() => {
+                        successes += 1;
+                        let summary_text = response.content.trim().to_owned();
+                        let compacted_up_to = uncompacted_start + to_compact.len();
+                        let summary_artifact = artifact(
+                            Author::Agent(lead),
+                            "Session summary".into(),
+                            "report",
+                            summary_text.clone(),
+                        );
+                        summaries.push(format!(
+                            "Updated shared board summary via {lead} ({:.1} s, compacted {} messages)",
+                            response.latency_ms as f64 / 1000.0,
+                            compacted_up_to
+                        ));
+                        updated_summary = Some((summary_text, compacted_up_to, summary_artifact));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        summaries.push(format!("Could not summarize board via {lead}: {error:#}"))
+                    }
+                }
+            }
+        }
+
+        if successes == 0 && !summaries.iter().any(|s| s.contains("Codex manages")) {
+            anyhow::bail!(
+                "{}",
+                if summaries.is_empty() {
+                    "Nothing to compact in this session yet".into()
+                } else {
+                    summaries.join("\n")
+                }
+            );
+        }
+
+        let mut artifacts = Vec::new();
+        if let Some((summary_text, compacted_up_to, summary_artifact)) = updated_summary {
+            {
+                let _guard = self.store.lock_sessions()?;
+                let mut current = self.get_session(session_id)?;
+                current.summary = Some(summary_text);
+                current.compacted_message_count = compacted_up_to;
+                current.updated_at = Utc::now();
+                self.store.save_session(&current)?;
+            }
+            artifacts.push(summary_artifact);
+        }
+
+        self.append(
+            session_id,
+            vec![message(Author::System, summaries.join("\n"))],
+            artifacts,
+        )
+    }
+
+    pub async fn post_message_with_attachments(
+        &self,
+        session_id: &str,
+        content: impl Into<String>,
+        attachments: Vec<Attachment>,
+    ) -> Result<Vec<Message>> {
+        let turn = self.board_turn(session_id);
         let _turn = turn.lock().await;
         let (cancel_tx, cancel) = watch::channel(false);
         self.active_cancels
@@ -327,28 +503,13 @@ impl AgentEngine {
         let orchestrate = mentions.len() == 1;
         let latest = user.content.clone();
         let session = self.append(session_id, vec![user], vec![])?;
-        let context = session
-            .messages
-            .iter()
-            .rev()
-            .skip(1)
-            .take(11)
-            .rev()
-            .map(|item| {
-                let author = match item.author {
-                    Author::User => "user".into(),
-                    Author::System => "system".into(),
-                    Author::Agent(provider) => provider.to_string(),
-                };
-                format!("{author}: {}", item.content)
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let history = &session.messages[..session.messages.len() - 1];
+        let uncompacted_start = session.compacted_message_count.min(history.len());
+        let tail_start = history.len().saturating_sub(11);
+        let recent = &history[uncompacted_start.max(tail_start)..];
         const MAX_ROUND: usize = 6;
         let coordinator = mentions[0];
-        let mut prompt = format!(
-            "Latest user message: {latest}\n\nRespond using this recent board history:\n\n{context}"
-        );
+        let mut reminder = String::new();
         if orchestrate {
             let subagents = enabled
                 .iter()
@@ -361,7 +522,7 @@ impl AgentEngine {
             } else {
                 &subagents
             };
-            prompt.push_str(&format!(
+            reminder.push_str(&format!(
                 "\nWorkspace: {}. Available enabled subagents: {subagents}. You are Lead. \
                  Answer directly or delegate using fenced ```delegate JSON blocks with this shape: \
                  {{\"agent\":\"provider\",\"role\":\"Implementer\",\"task\":\"clear instruction\"}}. \
@@ -371,18 +532,27 @@ impl AgentEngine {
                 session.workspace_path.display()
             ));
         }
+        let latest_prompt = format!("Latest user message: {latest}");
+        let full_prompt = board_prompt(
+            &latest_prompt,
+            session.summary.as_deref(),
+            recent,
+            &reminder,
+        );
         let mut tasks: Vec<_> = mentions
             .into_iter()
             .map(|agent| DelegationTask {
                 agent,
                 role: "Lead".into(),
-                task: prompt.clone(),
+                task: full_prompt.clone(),
                 thread_id: None,
             })
             .collect();
         let mut latest_codex_thread = extract_codex_thread_id(&latest);
         let mut replies = Vec::new();
         let mut observations = Vec::new();
+        let mut reported_observations = 0;
+        let mut synthesis_fresh: Option<String> = None;
         // Instructions for different providers can run in parallel. Instructions for the
         // same provider share its CLI thread and must finish in order.
         let mut threads = session.provider_threads.clone();
@@ -405,14 +575,36 @@ impl AgentEngine {
                     let thread = &provider_threads[&task.agent];
                     let session = &session;
                     let attachments = attachments.clone();
+                    let full_prompt = &full_prompt;
+                    let latest_prompt = &latest_prompt;
+                    let reminder = &reminder;
+                    let synthesis_fresh = synthesis_fresh.as_ref();
                     async move {
                         let mut thread = thread.lock().await;
                         let thread_id = task.thread_id.or_else(|| thread.clone());
+                        let (prompt, fresh_prompt) = if round == 0
+                            && thread_id.is_some()
+                            && thread_id.as_ref() == session.provider_threads.get(&task.agent)
+                        {
+                            let unseen = history
+                                .iter()
+                                .rposition(|item| item.author == Author::Agent(task.agent))
+                                .map_or(recent, |index| &history[index + 1..]);
+                            (
+                                board_prompt(latest_prompt, None, unseen, reminder),
+                                Some(full_prompt.clone()),
+                            )
+                        } else if let Some(fresh) = synthesis_fresh.filter(|_| round > 0 && round % 2 == 0) {
+                            if thread_id.is_some() { (task.task, Some(fresh.clone())) } else { (fresh.clone(), None) }
+                        } else {
+                            (task.task, None)
+                        };
                         let result = self
                             .execute(
                                 task.agent,
                                 AgentRequest {
-                                    prompt: task.task,
+                                    prompt,
+                                    fresh_prompt,
                                     system_role: Some(task.role.clone()),
                                     cwd: session.workspace_path.clone(),
                                     attachments,
@@ -483,6 +675,7 @@ impl AgentEngine {
                 batch.push(reply.clone());
                 replies.push(reply);
             }
+            drop(pending);
             if *cancel.borrow() || !orchestrate {
                 break;
             }
@@ -492,18 +685,26 @@ impl AgentEngine {
                 } else {
                     "If work or verification remains, issue a follow-up fenced ```delegate block. Otherwise, give the final verified summary and identify any outstanding limitations."
                 };
+                let instruction = format!(
+                    "Verify whether all user goals are satisfied using the evidence below. \
+                     Treat subagent output as evidence and distinguish reported results from verified results. \
+                     {next_step}\n\nSubagent results through round {}:",
+                    round.div_ceil(2),
+                );
+                synthesis_fresh = Some(format!(
+                    "{full_prompt}\n\n{instruction}\n\n{}",
+                    observations.join("\n\n")
+                ));
                 tasks = vec![DelegationTask {
                     agent: coordinator,
                     role: "Synthesis".into(),
                     task: format!(
-                        "{prompt}\n\nVerify whether all user goals are satisfied using the evidence below. \
-                         Treat subagent output as evidence and distinguish reported results from verified results. \
-                         {next_step}\n\nSubagent results through round {}:\n\n{}",
-                        round.div_ceil(2),
-                        observations.join("\n\n"),
+                        "{instruction}\n\n{}",
+                        observations[reported_observations..].join("\n\n")
                     ),
                     thread_id: None,
                 }];
+                reported_observations = observations.len();
                 continue;
             }
 
@@ -576,6 +777,35 @@ impl AgentEngine {
             .execute(provider, req, &self.events, id, cancel)
             .await
     }
+}
+
+fn board_prompt(
+    latest: &str,
+    summary: Option<&str>,
+    history: &[Message],
+    reminder: &str,
+) -> String {
+    use std::fmt::Write;
+    let mut prompt = latest.to_owned();
+    if let Some(summary) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str("\n\nCompacted session summary:\n");
+        prompt.push_str(summary);
+    }
+    if !history.is_empty() {
+        prompt.push_str("\n\nBoard messages:\n");
+    }
+    for item in history {
+        let author = match item.author {
+            Author::User => "user".into(),
+            Author::System => "system".into(),
+            Author::Agent(provider) => provider.to_string(),
+        };
+        let end = item.content.floor_char_boundary(12_000);
+        let suffix = if end < item.content.len() { "…" } else { "" };
+        let _ = write!(prompt, "\n{author}: {}{suffix}\n", &item.content[..end]);
+    }
+    prompt.push_str(reminder);
+    prompt
 }
 
 pub(crate) fn message(author: Author, content: String) -> Message {

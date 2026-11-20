@@ -43,8 +43,27 @@ export interface Session {
   messages: Message[];
   artifacts: Artifact[];
   provider_threads?: Partial<Record<Provider, string>>;
+  summary?: string | null;
+  compacted_message_count?: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface ChangedFile {
+  path: string;
+  abs_path: string;
+  status: string;
+  staged: boolean;
+  additions: number;
+  deletions: number;
+}
+
+export interface WorkspaceChanges {
+  is_git_repo: boolean;
+  branch: string | null;
+  files: ChangedFile[];
+  total_additions: number;
+  total_deletions: number;
 }
 
 export interface ProviderConfig {

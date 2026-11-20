@@ -170,6 +170,64 @@ function inline(text: string) {
 const fence = /^\s*```\s*([^`]*)$/;
 const heading = /^\s*(#{1,6})\s+(.+)/;
 const list = /^\s*([-+*]|\d+\.)\s+(.+)/;
+const tableSeparator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+function splitTableRow(row: string): string[] {
+  let trimmed = row.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|"))
+    trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let current = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < trimmed.length && trimmed[i + 1] === "|") {
+      current += "|";
+      i++;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableStart(lines: string[], index: number): boolean {
+  if (index + 1 >= lines.length) return false;
+  const header = lines[index];
+  const sep = lines[index + 1];
+  if (!header.includes("|") || !sep.includes("-")) return false;
+  if (!tableSeparator.test(sep)) return false;
+  const headerCells = splitTableRow(header);
+  const sepCells = splitTableRow(sep);
+  return (
+    headerCells.length >= 1 &&
+    sepCells.length >= 1 &&
+    (headerCells.length === sepCells.length || sep.includes("|"))
+  );
+}
+
+function parseAlignments(sep: string): Array<"left" | "center" | "right" | undefined> {
+  return splitTableRow(sep).map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return undefined;
+  });
+}
 
 function parseDelegation(value: unknown) {
   if (!value || typeof value !== "object") return;
@@ -316,13 +374,63 @@ export function Markdown({
       continue;
     }
 
+    if (isTableStart(lines, key)) {
+      const headers = splitTableRow(line);
+      const alignments = parseAlignments(lines[index++]);
+      const rows: string[][] = [];
+      while (
+        index < lines.length &&
+        lines[index].trim() &&
+        lines[index].includes("|") &&
+        !fence.test(lines[index]) &&
+        !heading.test(lines[index])
+      ) {
+        rows.push(splitTableRow(lines[index++]));
+      }
+      const cols = Math.max(
+        headers.length,
+        alignments.length,
+        ...rows.map((r) => r.length),
+      );
+      blocks.push(
+        <div className="md-table-wrap" key={key}>
+          <table className="md-table">
+            <thead>
+              <tr>
+                {Array.from({ length: cols }, (_, c) => (
+                  <th key={c} style={{ textAlign: alignments[c] }}>
+                    {inline(headers[c] ?? "")}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            {rows.length > 0 && (
+              <tbody>
+                {rows.map((row, r) => (
+                  <tr key={r}>
+                    {Array.from({ length: cols }, (_, c) => (
+                      <td key={c} style={{ textAlign: alignments[c] }}>
+                        {inline(row[c] ?? "")}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
     const paragraph = [line];
     while (
       index < lines.length &&
       lines[index].trim() &&
       !fence.test(lines[index]) &&
       !heading.test(lines[index]) &&
-      !list.test(lines[index])
+      !list.test(lines[index]) &&
+      !isTableStart(lines, index)
     ) {
       paragraph.push(lines[index++]);
     }
