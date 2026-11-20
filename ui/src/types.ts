@@ -189,6 +189,11 @@ export type WorkflowEvent =
       chunk: string;
     }
   | {
+      type: "agent_stream_reset";
+      session_id: string;
+      provider: Provider;
+    }
+  | {
       type: "agent_finished";
       session_id: string;
       provider: Provider;

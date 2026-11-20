@@ -766,7 +766,9 @@ function Studio({
                     item.provider === event.provider
                       ? event.type === "agent_thinking"
                         ? { ...item, thinking: item.thinking + event.chunk }
-                        : { ...item, text: item.text + event.chunk }
+                        : event.type === "agent_stream_reset"
+                          ? { ...item, text: "" }
+                          : { ...item, text: item.text + event.chunk }
                       : item,
                   ),
           };

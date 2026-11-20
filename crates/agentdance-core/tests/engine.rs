@@ -2458,3 +2458,115 @@ esac
         "clean-agy"
     );
 }
+
+#[tokio::test]
+async fn active_tool_extends_inactivity_timeout_until_tool_completes() {
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    std::fs::write(
+        &agy,
+        r#"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"agy-tool-1"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"ACTIVE","tool_info":{"parameters":{"CommandLine":"verify_mysql.py"}}}}'
+sleep 2
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command","state":"DONE","tool_info":{"output":{"success":true}}}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Long tool finished cleanly"}}'
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    gemini.timeout_secs = 1; // 1s idle timeout, 3s while a tool is ACTIVE
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine
+        .create_session("active-tool-timeout", temp.path().into())
+        .unwrap();
+
+    let replies = engine
+        .post_message(&session.id, "run long verify")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "Long tool finished cleanly");
+}
+
+#[tokio::test]
+async fn fresh_retry_emits_stream_reset_and_preserves_best_partial_on_subsequent_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let count_file = temp.path().join("count");
+    std::fs::write(
+        &agy,
+        format!(
+            "#!/bin/sh\n\
+             n=0; [ -f '{}' ] && n=$(cat '{}')\n\
+             n=$((n + 1)); echo \"$n\" > '{}'\n\
+             if [ \"$n\" -eq 1 ]; then\n\
+               printf '{{\"event\":\"step_update\",\"step_update\":{{\"step_index\":1,\"text_delta\":\"Complete report from attempt 1\"}}}}\\n'\n\
+               echo 'request failed: EOF' >&2\n\
+               exit 1\n\
+             fi\n\
+             echo 'fatal non-transient failure' >&2\n\
+             exit 1\n",
+            count_file.display(),
+            count_file.display(),
+            count_file.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine
+        .create_session("stream-reset-test", temp.path().into())
+        .unwrap();
+    let mut events = engine.subscribe();
+
+    let replies = engine
+        .post_message(&session.id, "generate summary")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].content.contains("Partial response:"));
+    assert!(replies[0]
+        .content
+        .contains("Complete report from attempt 1"));
+
+    let mut saw_reset = false;
+    while let Ok(event) = events.try_recv() {
+        if matches!(
+            event,
+            WorkflowEvent::AgentStreamReset {
+                provider: Gemini,
+                ..
+            }
+        ) {
+            saw_reset = true;
+        }
+    }
+    assert!(saw_reset, "expected AgentStreamReset event on fresh retry");
+}

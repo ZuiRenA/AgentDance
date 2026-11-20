@@ -118,6 +118,7 @@ pub async fn run(
     let mut output = StreamOutput::default();
     let mut stderr_output = String::new();
     let (activity, mut activity_rx) = watch::channel(Instant::now());
+    let (tool_active, mut tool_active_rx) = watch::channel(false);
     let execution = async {
         let mut child = command
             .spawn()
@@ -143,7 +144,14 @@ pub async fn run(
         };
         let (status, (), (), ()) = tokio::try_join!(
             child.wait(),
-            read_stdout(stdout, mode, &chunk, &on_thinking, &mut output),
+            read_stdout(
+                stdout,
+                mode,
+                &chunk,
+                &on_thinking,
+                &tool_active,
+                &mut output
+            ),
             read_plain(stderr, &|_| {}, &mut stderr_output),
             write
         )?;
@@ -176,17 +184,29 @@ pub async fn run(
     };
     let watchdog = async {
         if config.timeout_secs == 0 {
-            std::future::pending::<()>().await;
+            std::future::pending::<(u64, bool)>().await;
         }
         loop {
-            let deadline =
-                *activity_rx.borrow_and_update() + Duration::from_secs(config.timeout_secs);
+            let active_tool = *tool_active_rx.borrow_and_update();
+            let limit_secs = if active_tool {
+                if config.timeout_secs >= 30 {
+                    config.timeout_secs.saturating_mul(4).max(1_200)
+                } else {
+                    config.timeout_secs.saturating_mul(3)
+                }
+            } else {
+                config.timeout_secs
+            };
+            let deadline = *activity_rx.borrow_and_update() + Duration::from_secs(limit_secs);
             tokio::select! {
                 biased;
                 changed = activity_rx.changed() => {
                     if changed.is_err() { std::future::pending::<()>().await; }
                 }
-                () = sleep_until(deadline) => break,
+                changed = tool_active_rx.changed() => {
+                    if changed.is_err() { std::future::pending::<()>().await; }
+                }
+                () = sleep_until(deadline) => break (limit_secs, active_tool),
             }
         }
     };
@@ -207,7 +227,13 @@ pub async fn run(
         biased;
         () = cancelled => Err(anyhow::anyhow!("{provider} cancelled")),
         result = execution => result,
-        () = watchdog => Err(anyhow::anyhow!("{provider} timed out after {} seconds of inactivity", config.timeout_secs)),
+        (limit_secs, active_tool) = watchdog => {
+            if active_tool {
+                Err(anyhow::anyhow!("{provider} timed out after {limit_secs} seconds while waiting on an active tool"))
+            } else {
+                Err(anyhow::anyhow!("{provider} timed out after {limit_secs} seconds of inactivity"))
+            }
+        }
     };
     output.content.truncate(output.content.trim_end().len());
     output.thinking = output.thinking.and_then(|mut text| {
@@ -463,6 +489,7 @@ async fn read_stdout(
     mode: StreamMode,
     chunk: &impl Fn(String),
     on_thinking: &impl Fn(String),
+    tool_active: &watch::Sender<bool>,
     output: &mut StreamOutput,
 ) -> std::io::Result<()> {
     if matches!(mode, StreamMode::Plain) {
@@ -472,6 +499,7 @@ async fn read_stdout(
     let mut reasoning = HashMap::<String, String>::new();
     let mut emitted = HashMap::<String, String>::new();
     let mut active_tools = HashSet::new();
+    let mut in_flight_tools = HashSet::new();
     let mut completed_tools = HashSet::new();
     let mut claude_message = "claude".to_owned();
     while let Some(line) = lines.next_line().await? {
@@ -565,12 +593,15 @@ async fn read_stdout(
                             || nonempty(&info["error"])
                             || info["output"]["success"] == false;
                         let show = if state == "ACTIVE" {
+                            in_flight_tools.insert(id.clone());
                             active_tools.insert(id.clone())
                         } else {
+                            in_flight_tools.remove(&id);
                             state == "DONE"
                                 && completed_tools.insert(id.clone())
                                 && (tool_error || !active_tools.contains(&id))
                         };
+                        tool_active.send_replace(!in_flight_tools.is_empty());
                         if show {
                             let _ = writeln!(
                                 activity,
@@ -687,6 +718,13 @@ async fn read_stdout(
                             }
                         }
                         _ => {
+                            if kind == "item.started" {
+                                in_flight_tools.insert(id.to_owned());
+                                tool_active.send_replace(true);
+                            } else if kind == "item.completed" {
+                                in_flight_tools.remove(id);
+                                tool_active.send_replace(!in_flight_tools.is_empty());
+                            }
                             if let Some(line) = codex_activity(kind, item) {
                                 if output
                                     .thinking
@@ -707,11 +745,16 @@ async fn read_stdout(
                 }
                 "stream_event" => {
                     if value["event"]["type"] == "message_start" {
+                        tool_active.send_replace(false);
                         claude_message = value["event"]["message"]["id"]
                             .as_str()
                             .unwrap_or("claude")
                             .to_owned();
                         emitted.remove(&claude_message);
+                    } else if value["event"]["type"] == "content_block_start"
+                        && value["event"]["content_block"]["type"] == "tool_use"
+                    {
+                        tool_active.send_replace(true);
                     }
                     delta = value["event"]["delta"]["text"]
                         .as_str()
@@ -719,6 +762,7 @@ async fn read_stdout(
                         .into()
                 }
                 "assistant" => {
+                    tool_active.send_replace(false);
                     let text = message_text(&value["message"]);
                     claude_message = value["message"]["id"]
                         .as_str()

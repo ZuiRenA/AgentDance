@@ -231,8 +231,24 @@ impl ProviderRegistry {
             let has_fresh_prompt = req.fresh_prompt.is_some();
             let mut attempt_req = req;
             let mut prior = cli::StreamOutput::default();
+            let mut best_prior_content = String::new();
             let mut cancel = cancel;
             let mut fresh_precondition_retried = false;
+            let restore_best = |error: &mut anyhow::Error, prior: &mut cli::StreamOutput, best: &str| {
+                let err_empty = error
+                    .downcast_ref::<CliFailure>()
+                    .is_none_or(|failure| failure.content.trim().is_empty());
+                if err_empty && prior.content.trim().is_empty() && !best.trim().is_empty() {
+                    prior.content = best.to_owned();
+                }
+                merge_partial(error, prior);
+            };
+            let reset_stream = || {
+                let _ = event_tx.send(WorkflowEvent::AgentStreamReset {
+                    session_id: session_id.into(),
+                    provider,
+                });
+            };
             for retries in 0..=MAX_TRANSIENT_RETRIES {
                 match cli::run(provider, &settings, &attempt_req, path.clone(), &chunk, &thinking, cancel.clone()).await {
                     Ok(mut output) => {
@@ -245,7 +261,7 @@ impl ProviderRegistry {
                     }
                     Err(mut error) => {
                         if attempt_req.prompt == "/compact" || cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
-                            merge_partial(&mut error, &prior);
+                            restore_best(&mut error, &mut prior, &best_prior_content);
                             return Err(error);
                         }
                         let detail = format!("{error:#}");
@@ -297,16 +313,20 @@ impl ProviderRegistry {
                                     .push_str(FRESH_PRECONDITION_NOTICE);
                                 attempt_req.thread_id = None;
                                 attempt_req.prompt.clone_from(&original_prompt);
+                                if prior.content.len() > best_prior_content.len() {
+                                    best_prior_content.clone_from(&prior.content);
+                                }
                                 prior.content.clear();
                                 prior.thread_id = None;
+                                reset_stream();
                                 continue;
                             }
-                            merge_partial(&mut error, &prior);
+                            restore_best(&mut error, &mut prior, &best_prior_content);
                             return Err(error);
                         }
                         let failure = error.downcast_mut::<CliFailure>();
                         if retries == MAX_TRANSIENT_RETRIES {
-                            merge_partial(&mut error, &prior);
+                            restore_best(&mut error, &mut prior, &best_prior_content);
                             return Err(error);
                         }
                         let repeated_on_thread = retries > 0 && attempt_req.thread_id.is_some();
@@ -343,7 +363,7 @@ impl ProviderRegistry {
                             biased;
                             () = cancelled => {
                                 let mut error = anyhow::anyhow!("{provider} cancelled");
-                                merge_partial(&mut error, &prior);
+                                restore_best(&mut error, &mut prior, &best_prior_content);
                                 return Err(error);
                             }
                             () = tokio::time::sleep(Duration::from_millis(1500 * (retries as u64 + 1))) => {}
@@ -351,8 +371,12 @@ impl ProviderRegistry {
                         attempt_req.thread_id = resumed_thread;
                         if fresh_retry {
                             attempt_req.prompt.clone_from(&original_prompt);
+                            if prior.content.len() > best_prior_content.len() {
+                                best_prior_content.clone_from(&prior.content);
+                            }
                             prior.content.clear();
                             prior.thread_id = None;
+                            reset_stream();
                         } else {
                             attempt_req.prompt = CONTINUATION_PROMPT.into();
                         }

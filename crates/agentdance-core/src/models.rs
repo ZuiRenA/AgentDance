@@ -181,6 +181,10 @@ pub enum WorkflowEvent {
         provider: ProviderKind,
         chunk: String,
     },
+    AgentStreamReset {
+        session_id: String,
+        provider: ProviderKind,
+    },
     AgentFinished {
         session_id: String,
         provider: ProviderKind,
