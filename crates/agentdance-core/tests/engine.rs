@@ -2336,3 +2336,125 @@ async fn context_overflow_auto_compacts_and_retries_successfully() {
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains("/compact"));
 }
+
+#[tokio::test]
+async fn trailing_precondition_error_after_complete_delegation_still_dispatches_subagent() {
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let codex = temp.path().join("codex");
+    std::fs::write(
+        &agy,
+        r#"#!/bin/sh
+case "$*" in
+  *"Subagent results through round"*)
+    printf '%s\n' '{"event":"init","conversation_id":"agy-synth"}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Final verified summary after codex"}}'
+    ;;
+  *)
+    printf '%s\n' '{"event":"init","conversation_id":"agy-1"}'
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text":"Dispatching step 6 now:\n\n```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"optimize ASR\"}\n```"}}'
+    printf '%s\n' '{"event":"result","result":{"status":"ERROR","finished_reason":"error: FAILED_PRECONDITION (code 400): User location is not supported for the API use."}}'
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &codex,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"codex-1"}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Step 6 implemented and tested."}}'
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    config.providers.get_mut(&Gemini).unwrap().binary = agy.display().to_string();
+    config.providers.get_mut(&Gemini).unwrap().args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().binary = codex.display().to_string();
+    config.providers.get_mut(&Codex).unwrap().args = vec!["exec".into(), "{prompt}".into()];
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine
+        .create_session("precondition-delegation", temp.path().into())
+        .unwrap();
+
+    let replies = engine.post_message(&session.id, "继续阶段6").await.unwrap();
+    assert_eq!(replies.len(), 3);
+    assert!(matches!(
+        replies[0].author,
+        agentdance_core::models::Author::Agent(Gemini)
+    ));
+    assert!(matches!(
+        replies[1].author,
+        agentdance_core::models::Author::Agent(Codex)
+    ));
+    assert!(replies[1].content.contains("Step 6 implemented"));
+    assert_eq!(replies[2].content, "Final verified summary after codex");
+}
+
+#[tokio::test]
+async fn failed_precondition_on_resumed_agy_thread_falls_back_once_to_fresh_conversation() {
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    std::fs::write(
+        &agy,
+        r#"#!/bin/sh
+case "$*" in
+  *"--conversation stale-agy"*)
+    printf '%s\n' '{"event":"init","conversation_id":"stale-agy"}'
+    printf '%s\n' '{"event":"result","result":{"status":"ERROR","finished_reason":"error: FAILED_PRECONDITION (code 400): User location is not supported for the API use."}}'
+    exit 3
+    ;;
+  *"Continue on fresh"*)
+    case "$*" in *"Seeded history"*) ;; *) exit 4;; esac
+    printf '%s\n' '{"event":"init","conversation_id":"clean-agy"}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Recovered on fresh conversation"}}'
+    ;;
+  *"Seed turn"*)
+    printf '%s\n' '{"event":"init","conversation_id":"stale-agy"}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Seeded history"}}'
+    ;;
+  *) exit 5;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    config.providers.get_mut(&Gemini).unwrap().binary = agy.display().to_string();
+    config.providers.get_mut(&Gemini).unwrap().args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let session = engine
+        .create_session("precondition-fresh", temp.path().into())
+        .unwrap();
+
+    engine.post_message(&session.id, "Seed turn").await.unwrap();
+    let replies = engine
+        .post_message(&session.id, "Continue on fresh")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "Recovered on fresh conversation");
+    assert_eq!(
+        engine.get_session(&session.id).unwrap().provider_threads[&Gemini],
+        "clean-agy"
+    );
+}

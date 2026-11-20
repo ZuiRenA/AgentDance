@@ -95,8 +95,12 @@ pub fn is_context_overflow_error(detail: &str) -> bool {
 }
 
 const DELEGATION_RECOVERY_NOTICE: &str = "\n⚠ Stream disconnected (EOF) after emitting a complete delegation block; proceeding with dispatch.";
+const TRAILING_ERROR_DELEGATION_NOTICE: &str =
+    "\n⚠ Trailing CLI error after emitting a complete delegation block; proceeding with dispatch.";
 const FRESH_RETRY_NOTICE: &str =
     "\n↻ Repeated EOF on existing thread; retrying on a fresh conversation…\n";
+const FRESH_PRECONDITION_NOTICE: &str =
+    "\n↻ Existing thread failed with FAILED_PRECONDITION; retrying once on a fresh conversation…\n";
 
 fn prepend_content(content: &mut String, prior: &str) {
     if !prior.is_empty()
@@ -224,9 +228,11 @@ impl ProviderRegistry {
                     format!("{provider}: cannot resolve executable {}", config.binary)
                 })?;
             let original_prompt = req.fresh_prompt.clone().unwrap_or_else(|| req.prompt.clone());
+            let has_fresh_prompt = req.fresh_prompt.is_some();
             let mut attempt_req = req;
             let mut prior = cli::StreamOutput::default();
             let mut cancel = cancel;
+            let mut fresh_precondition_retried = false;
             for retries in 0..=MAX_TRANSIENT_RETRIES {
                 match cli::run(provider, &settings, &attempt_req, path.clone(), &chunk, &thinking, cancel.clone()).await {
                     Ok(mut output) => {
@@ -238,31 +244,67 @@ impl ProviderRegistry {
                         return Ok(output);
                     }
                     Err(mut error) => {
-                        if attempt_req.prompt == "/compact" || cancel.as_ref().is_some_and(|rx| *rx.borrow())
-                            || !is_transient_network_error(&format!("{error:#}"))
-                        {
+                        if attempt_req.prompt == "/compact" || cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
                             merge_partial(&mut error, &prior);
                             return Err(error);
                         }
-                        let failure = error.downcast_mut::<CliFailure>();
-                        if let Some(failure) = failure.as_deref() {
+                        let detail = format!("{error:#}");
+                        let transient = is_transient_network_error(&detail);
+                        if let Some(failure) = error.downcast_ref::<CliFailure>() {
                             if crate::board::ends_with_complete_fence(&failure.content)
                                 && !crate::board::parse_delegations(&failure.content).is_empty()
                             {
                                 // Earlier partial text can contain an unclosed fence that
                                 // would hide the complete delegation from the board parser.
-                                thinking(DELEGATION_RECOVERY_NOTICE.into());
+                                let notice = if transient {
+                                    DELEGATION_RECOVERY_NOTICE
+                                } else {
+                                    TRAILING_ERROR_DELEGATION_NOTICE
+                                };
+                                thinking(notice.into());
                                 let mut output = prior;
                                 output.content.clone_from(&failure.content);
-                                output.thread_id = failure.thread_id.clone().or(attempt_req.thread_id);
+                                output.thread_id = if transient {
+                                    failure.thread_id.clone().or(attempt_req.thread_id)
+                                } else {
+                                    None
+                                };
                                 let trace = output.thinking.get_or_insert_default();
                                 if let Some(text) = &failure.thinking {
                                     trace.push_str(text);
                                 }
-                                trace.push_str(DELEGATION_RECOVERY_NOTICE);
+                                trace.push_str(notice);
                                 return Ok(output);
                             }
                         }
+                        if !transient {
+                            let empty_content = error
+                                .downcast_ref::<CliFailure>()
+                                .is_none_or(|failure| failure.content.trim().is_empty());
+                            if provider == ProviderKind::Gemini
+                                && !fresh_precondition_retried
+                                && retries < MAX_TRANSIENT_RETRIES
+                                && attempt_req.thread_id.is_some()
+                                && has_fresh_prompt
+                                && empty_content
+                                && detail.to_ascii_lowercase().contains("failed_precondition")
+                            {
+                                fresh_precondition_retried = true;
+                                thinking(FRESH_PRECONDITION_NOTICE.into());
+                                prior
+                                    .thinking
+                                    .get_or_insert_default()
+                                    .push_str(FRESH_PRECONDITION_NOTICE);
+                                attempt_req.thread_id = None;
+                                attempt_req.prompt.clone_from(&original_prompt);
+                                prior.content.clear();
+                                prior.thread_id = None;
+                                continue;
+                            }
+                            merge_partial(&mut error, &prior);
+                            return Err(error);
+                        }
+                        let failure = error.downcast_mut::<CliFailure>();
                         if retries == MAX_TRANSIENT_RETRIES {
                             merge_partial(&mut error, &prior);
                             return Err(error);
