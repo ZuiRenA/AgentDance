@@ -962,6 +962,13 @@ fn delegation_parsing_accepts_aliases_arrays_and_thread_links() {
     assert_eq!(dirty_fence[0].agent, Codex);
     assert_eq!(dirty_fence[0].task, "Batch 2");
 
+    let trailing_sentence_fence = parse_delegations(
+        "Intro\n```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"WP-3\"}\n```Legal notice: no extra text needed after delegate block.",
+    );
+    assert_eq!(trailing_sentence_fence.len(), 1);
+    assert_eq!(trailing_sentence_fence[0].agent, Codex);
+    assert_eq!(trailing_sentence_fence[0].task, "WP-3");
+
     let omitted_fence = parse_delegations(
         "Intro\n```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"Batch 2\"}",
     );

@@ -1158,7 +1158,7 @@ static FENCE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DELEGATE_FENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?ms)^[ \t]*```([ \t]*(?:(?i:json)[ \t]+)?(?i:delegate)[ \t]*)\r?\n(.*?)(^[ \t]*```[^\s`]{0,12}[ \t]*\r?$|\z)",
+        r"(?ms)^[ \t]*```([ \t]*(?:(?i:json)[ \t]+)?(?i:delegate)[ \t]*)\r?\n(.*?)(^[ \t]*```[^\r\n]*$|\z)",
     )
     .unwrap()
 });

@@ -331,9 +331,7 @@ export function Markdown({
       const label = opening[1].trim();
       const isDelegation =
         allowDelegation && /^(?:json\s+)?delegate$/i.test(label);
-      const closingFence = isDelegation
-        ? /^\s*```[^\s`]{0,12}\s*$/
-        : /^\s*```\s*$/;
+      const closingFence = isDelegation ? /^\s*```/ : /^\s*```\s*$/;
       const code = [];
       while (index < lines.length && !closingFence.test(lines[index]))
         code.push(lines[index++]);
