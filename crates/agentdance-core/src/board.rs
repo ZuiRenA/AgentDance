@@ -69,11 +69,20 @@ pub fn derive_session_title(content: &str, attachments: &[Attachment]) -> Option
     Some(title)
 }
 
+struct SessionRunControl {
+    cancel_tx: watch::Sender<bool>,
+    accepts_steers: bool,
+    stop_requested: bool,
+    interrupt_for_steer: bool,
+    promoted_steer_id: Option<String>,
+    pending_steers: Vec<PendingSteer>,
+}
+
 pub struct AgentEngine {
     store: Store,
     registry: ProviderRegistry,
     events: broadcast::Sender<WorkflowEvent>,
-    active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    active_runs: Mutex<HashMap<String, SessionRunControl>>,
     bg_compact_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     sleep_inhibitor: SleepInhibitor,
@@ -84,11 +93,19 @@ struct ActiveTurn<'a> {
 }
 impl Drop for ActiveTurn<'_> {
     fn drop(&mut self) {
-        self.engine
-            .active_cancels
+        let had_pending = self
+            .engine
+            .active_runs
             .lock()
-            .expect("cancel lock poisoned")
-            .remove(self.session_id);
+            .expect("run lock poisoned")
+            .remove(self.session_id)
+            .is_some_and(|control| !control.pending_steers.is_empty());
+        if had_pending {
+            self.engine.emit(WorkflowEvent::SteerQueueUpdated {
+                session_id: self.session_id.into(),
+                pending: Vec::new(),
+            });
+        }
     }
 }
 struct ActiveBgCompact<'a> {
@@ -113,14 +130,172 @@ impl AgentEngine {
             .is_some_and(|sender| sender.send(true).is_ok())
     }
     pub fn cancel_session(&self, session_id: &str) -> bool {
-        let fg = self
-            .active_cancels
-            .lock()
-            .expect("cancel lock poisoned")
-            .get(session_id)
-            .is_some_and(|sender| sender.send(true).is_ok());
+        let (fg, cleared_pending) = {
+            let mut runs = self.active_runs.lock().expect("run lock poisoned");
+            if let Some(control) = runs.get_mut(session_id) {
+                control.stop_requested = true;
+                control.interrupt_for_steer = false;
+                control.promoted_steer_id = None;
+                let had_pending = !control.pending_steers.is_empty();
+                control.pending_steers.clear();
+                (control.cancel_tx.send(true).is_ok(), had_pending)
+            } else {
+                (false, false)
+            }
+        };
+        if cleared_pending {
+            self.emit(WorkflowEvent::SteerQueueUpdated {
+                session_id: session_id.into(),
+                pending: Vec::new(),
+            });
+        }
         let bg = self.preempt_auto_compact(session_id);
         fg || bg
+    }
+    pub fn steer_session(
+        &self,
+        session_id: &str,
+        content: impl Into<String>,
+        attachments: Vec<Attachment>,
+        interrupt_now: bool,
+    ) -> Result<SteerResult> {
+        let content = content.into();
+        anyhow::ensure!(
+            !content.trim().is_empty() || !attachments.is_empty(),
+            "steering message must not be empty"
+        );
+        let config = self.config();
+        let enabled = config.enabled_providers();
+        let explicit = parse_mentions(&content.to_ascii_lowercase().replace("@all", ""));
+        for provider in explicit {
+            anyhow::ensure!(enabled.contains(&provider), "{provider} is disabled");
+        }
+        let (result, snapshot) = {
+            let mut runs = self.active_runs.lock().expect("run lock poisoned");
+            if let Some(control) = runs
+                .get_mut(session_id)
+                .filter(|c| c.accepts_steers && !c.stop_requested)
+            {
+                let steer = PendingSteer {
+                    id: Uuid::new_v4().to_string(),
+                    content,
+                    attachments,
+                    created_at: Utc::now(),
+                };
+                let id = steer.id.clone();
+                control.pending_steers.push(steer);
+                let snapshot = control.pending_steers.clone();
+                if interrupt_now {
+                    control.promoted_steer_id = Some(id.clone());
+                    control.interrupt_for_steer = true;
+                    let _ = control.cancel_tx.send(true);
+                }
+                (SteerResult::Queued { id }, Some(snapshot))
+            } else {
+                (SteerResult::NotRunning, None)
+            }
+        };
+        if let Some(pending) = snapshot {
+            self.emit(WorkflowEvent::SteerQueueUpdated {
+                session_id: session_id.into(),
+                pending,
+            });
+        }
+        Ok(result)
+    }
+    pub fn promote_pending_steers(&self, session_id: &str, steer_id: Option<&str>) -> bool {
+        let mut runs = self.active_runs.lock().expect("run lock poisoned");
+        let Some(control) = runs
+            .get_mut(session_id)
+            .filter(|c| c.accepts_steers && !c.stop_requested && !c.pending_steers.is_empty())
+        else {
+            return false;
+        };
+        if let Some(target_id) = steer_id {
+            if !control.pending_steers.iter().any(|item| item.id == target_id) {
+                return false;
+            }
+            control.promoted_steer_id = Some(target_id.to_owned());
+        } else {
+            control.promoted_steer_id = None;
+        }
+        control.interrupt_for_steer = true;
+        control.cancel_tx.send(true).is_ok()
+    }
+    pub fn remove_pending_steer(&self, session_id: &str, steer_id: &str) -> bool {
+        let updated = {
+            let mut runs = self.active_runs.lock().expect("run lock poisoned");
+            let Some(control) = runs.get_mut(session_id) else {
+                return false;
+            };
+            let before = control.pending_steers.len();
+            control.pending_steers.retain(|item| item.id != steer_id);
+            if control.promoted_steer_id.as_deref() == Some(steer_id) {
+                control.promoted_steer_id = None;
+            }
+            (control.pending_steers.len() != before).then(|| control.pending_steers.clone())
+        };
+        if let Some(pending) = updated {
+            self.emit(WorkflowEvent::SteerQueueUpdated {
+                session_id: session_id.into(),
+                pending,
+            });
+            true
+        } else {
+            false
+        }
+    }
+    fn is_stop_requested(&self, session_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .expect("run lock poisoned")
+            .get(session_id)
+            .is_some_and(|control| control.stop_requested)
+    }
+    fn is_steer_interrupt(&self, session_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .expect("run lock poisoned")
+            .get(session_id)
+            .is_some_and(|control| control.interrupt_for_steer && !control.stop_requested)
+    }
+    fn take_next_steer(
+        &self,
+        session_id: &str,
+    ) -> (Option<PendingSteer>, Option<watch::Receiver<bool>>) {
+        let (steer, remaining, refreshed_cancel) = {
+            let mut runs = self.active_runs.lock().expect("run lock poisoned");
+            let Some(control) = runs
+                .get_mut(session_id)
+                .filter(|c| !c.stop_requested && !c.pending_steers.is_empty())
+            else {
+                return (None, None);
+            };
+            let target_idx = control
+                .promoted_steer_id
+                .take()
+                .and_then(|id| control.pending_steers.iter().position(|item| item.id == id))
+                .unwrap_or(0);
+            let next = control.pending_steers.remove(target_idx);
+            let remaining = control.pending_steers.clone();
+            let was_interrupted = control.interrupt_for_steer || *control.cancel_tx.borrow();
+            control.interrupt_for_steer = false;
+            let refreshed = if was_interrupted {
+                let (tx, rx) = watch::channel(false);
+                control.cancel_tx = tx;
+                Some(rx)
+            } else {
+                None
+            };
+            (Some(next), Some(remaining), refreshed)
+        };
+        if let Some(pending) = remaining {
+            self.emit(WorkflowEvent::SteerQueueUpdated {
+                session_id: session_id.into(),
+                pending,
+            });
+        }
+        (steer, refreshed_cancel)
     }
     pub fn from_env() -> Result<Self> {
         let store = Store::from_env()?;
@@ -134,7 +309,7 @@ impl AgentEngine {
             registry: ProviderRegistry::new(config),
             events: broadcast::channel(256).0,
             board_turns: Mutex::default(),
-            active_cancels: Mutex::default(),
+            active_runs: Mutex::default(),
             bg_compact_cancels: Mutex::default(),
             sleep_inhibitor: SleepInhibitor::new(prevent_sleep),
         }
@@ -338,10 +513,20 @@ impl AgentEngine {
                 .map_err(|_| anyhow::anyhow!("Session is busy"))?
         };
         let (cancel_tx, cancel) = watch::channel(false);
-        self.active_cancels
+        self.active_runs
             .lock()
-            .expect("cancel lock poisoned")
-            .insert(session_id.into(), cancel_tx);
+            .expect("run lock poisoned")
+            .insert(
+                session_id.into(),
+                SessionRunControl {
+                    cancel_tx,
+                    accepts_steers: false,
+                    stop_requested: false,
+                    interrupt_for_steer: false,
+                    promoted_steer_id: None,
+                    pending_steers: Vec::new(),
+                },
+            );
         let _active = ActiveTurn {
             engine: self,
             session_id,
@@ -644,376 +829,499 @@ impl AgentEngine {
         self.preempt_auto_compact(session_id);
         let turn = self.board_turn(session_id);
         let _turn = turn.lock().await;
-        let (cancel_tx, cancel) = watch::channel(false);
-        self.active_cancels
+        let (cancel_tx, mut cancel) = watch::channel(false);
+        self.active_runs
             .lock()
-            .expect("cancel lock poisoned")
-            .insert(session_id.into(), cancel_tx);
+            .expect("run lock poisoned")
+            .insert(
+                session_id.into(),
+                SessionRunControl {
+                    cancel_tx,
+                    accepts_steers: true,
+                    stop_requested: false,
+                    interrupt_for_steer: false,
+                    promoted_steer_id: None,
+                    pending_steers: Vec::new(),
+                },
+            );
         let _active = ActiveTurn {
             engine: self,
             session_id,
         };
         let _awake = self.keep_awake();
-        let mut user = message(Author::User, content.into());
-        user.attachments = attachments.clone();
-        let config = self.config();
-        let enabled = config.enabled_providers();
-        let lead = config
-            .effective_lead()
-            .ok_or_else(|| anyhow::anyhow!("No providers are enabled"))?;
-        let explicit = parse_mentions(&user.content.to_ascii_lowercase().replace("@all", ""));
-        for provider in explicit {
-            anyhow::ensure!(enabled.contains(&provider), "{provider} is disabled");
-        }
-        let mentions = if user.mentions.is_empty() {
-            vec![lead]
-        } else {
-            user.mentions
-                .iter()
-                .copied()
-                .filter(|p| enabled.contains(p))
-                .collect()
-        };
-        let orchestrate = mentions.len() == 1;
-        let latest = user.content.clone();
-        let session = self.append(session_id, vec![user], vec![])?;
-        let history = &session.messages[..session.messages.len() - 1];
-        let uncompacted_start = session.compacted_message_count.min(history.len());
-        let tail_start = history.len().saturating_sub(11);
-        let recent = &history[uncompacted_start.max(tail_start)..];
-        const MAX_ROUND: usize = 6;
-        let coordinator = mentions[0];
-        let mut reminder = String::new();
-        if orchestrate {
-            let subagents = enabled
-                .iter()
-                .filter(|&&agent| agent != coordinator)
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let subagents = if subagents.is_empty() {
-                "none"
-            } else {
-                &subagents
-            };
-            reminder.push_str(&format!(
-                "\nWorkspace: {}. Available enabled subagents: {subagents}. You are Lead. \
-                 Answer directly or delegate using fenced ```delegate JSON blocks with this shape: \
-                 {{\"agent\":\"provider\",\"role\":\"Implementer\",\"task\":\"clear instruction\"}}. \
-                 Use lowercase agent names and delegate only to other enabled providers. \
-                 When continuing an existing provider thread, omit thread_id to reuse it, or supply \
-                 thread_id explicitly to select a specific thread.",
-                session.workspace_path.display()
-            ));
-        }
-        let latest_prompt = format!("Latest user message: {latest}");
-        let full_prompt = board_prompt(
-            &latest_prompt,
-            session.summary.as_deref(),
-            recent,
-            &reminder,
-        );
-        let mut tasks: Vec<_> = mentions
-            .into_iter()
-            .map(|agent| DelegationTask {
-                agent,
-                role: "Lead".into(),
-                task: full_prompt.clone(),
-                thread_id: None,
-            })
-            .collect();
-        let mut latest_codex_thread = extract_codex_thread_id(&latest);
         let mut replies = Vec::new();
-        let mut observations = Vec::new();
-        let mut reported_observations = 0;
-        let mut synthesis_fresh: Option<String> = None;
-        // Instructions for different providers can run in parallel. Instructions for the
-        // same provider share its CLI thread and must finish in order.
-        let mut threads = session.provider_threads.clone();
-        let provider_threads: HashMap<_, _> = ProviderKind::ALL
-            .into_iter()
-            .map(|provider| (provider, tokio::sync::Mutex::new(threads.remove(&provider))))
-            .collect();
-        for round in 0..=MAX_ROUND {
-            if *cancel.borrow() {
-                break;
+        let mut active_coordinator: Option<ProviderKind> = None;
+        let mut next_input: Option<(String, Vec<Attachment>, bool)> =
+            Some((content.into(), attachments, false));
+
+        while let Some((turn_content, turn_attachments, from_interrupt)) = next_input.take() {
+            let mut user = message(Author::User, turn_content);
+            user.attachments = turn_attachments.clone();
+            let config = self.config();
+            let enabled = config.enabled_providers();
+            let lead = config
+                .effective_lead()
+                .ok_or_else(|| anyhow::anyhow!("No providers are enabled"))?;
+            let explicit = parse_mentions(&user.content.to_ascii_lowercase().replace("@all", ""));
+            for provider in explicit {
+                anyhow::ensure!(enabled.contains(&provider), "{provider} is disabled");
             }
-            let delegated_by = (round % 2 == 1).then_some(coordinator);
-            let mut pending: FuturesUnordered<_> = tasks
+            let mentions = if user.mentions.is_empty() {
+                vec![active_coordinator
+                    .filter(|p| enabled.contains(p))
+                    .unwrap_or(lead)]
+            } else {
+                user.mentions
+                    .iter()
+                    .copied()
+                    .filter(|p| enabled.contains(p))
+                    .collect()
+            };
+            let orchestrate = mentions.len() == 1;
+            let latest = user.content.clone();
+            let session = self.append(session_id, vec![user], vec![])?;
+            let history = &session.messages[..session.messages.len() - 1];
+            let uncompacted_start = session.compacted_message_count.min(history.len());
+            let tail_start = history.len().saturating_sub(11);
+            let recent = &history[uncompacted_start.max(tail_start)..];
+            const MAX_ROUND: usize = 6;
+            let coordinator = mentions[0];
+            if orchestrate {
+                active_coordinator = Some(coordinator);
+            }
+            let mut reminder = String::new();
+            if orchestrate {
+                let subagents = enabled
+                    .iter()
+                    .filter(|&&agent| agent != coordinator)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let subagents = if subagents.is_empty() {
+                    "none"
+                } else {
+                    &subagents
+                };
+                reminder.push_str(&format!(
+                    "\nWorkspace: {}. Available enabled subagents: {subagents}. You are Lead. \
+                     Answer directly or delegate using fenced ```delegate JSON blocks with this shape: \
+                     {{\"agent\":\"provider\",\"role\":\"Implementer\",\"task\":\"clear instruction\"}}. \
+                     Use lowercase agent names and delegate only to other enabled providers. \
+                     When continuing an existing provider thread, omit thread_id to reuse it, or supply \
+                     thread_id explicitly to select a specific thread.",
+                    session.workspace_path.display()
+                ));
+            }
+            let latest_prompt = if from_interrupt {
+                format!(
+                    "The user interrupted the previous in-progress step to steer the conversation. \
+                     Latest user guidance: {latest}"
+                )
+            } else {
+                format!("Latest user message: {latest}")
+            };
+            let full_prompt = board_prompt(
+                &latest_prompt,
+                session.summary.as_deref(),
+                recent,
+                &reminder,
+            );
+            let mut tasks: Vec<_> = mentions
                 .into_iter()
-                .map(|mut task| {
-                    if task.agent == ProviderKind::Codex {
-                        let latest_thread = latest_codex_thread.take();
-                        task.thread_id = task.thread_id.or(latest_thread);
-                    }
-                    let thread = &provider_threads[&task.agent];
-                    let session = &session;
-                    let config = &config;
-                    let cancel = &cancel;
-                    let attachments = attachments.clone();
-                    let full_prompt = &full_prompt;
-                    let latest_prompt = &latest_prompt;
-                    let reminder = &reminder;
-                    let synthesis_fresh = synthesis_fresh.as_ref();
-                    async move {
-                        let mut thread = thread.lock().await;
-                        let thread_id = task.thread_id.or_else(|| thread.clone());
-                        let (prompt, fresh_prompt) = if round == 0
-                            && thread_id.is_some()
-                            && thread_id.as_ref() == session.provider_threads.get(&task.agent)
-                        {
-                            let unseen = history
-                                .iter()
-                                .rposition(|item| item.author == Author::Agent(task.agent))
-                                .map_or(recent, |index| &history[index + 1..]);
-                            (
-                                board_prompt(latest_prompt, None, unseen, reminder),
-                                Some(full_prompt.clone()),
-                            )
-                        } else if let Some(fresh) = synthesis_fresh.filter(|_| round > 0 && round % 2 == 0) {
-                            if thread_id.is_some() { (task.task.clone(), Some(fresh.clone())) } else { (fresh.clone(), None) }
-                        } else {
-                            (task.task.clone(), None)
-                        };
-                        let mut result = self
-                            .execute(
-                                task.agent,
-                                AgentRequest {
-                                    prompt: prompt.clone(),
-                                    fresh_prompt,
-                                    system_role: Some(task.role.clone()),
-                                    cwd: session.workspace_path.clone(),
-                                    attachments: attachments.clone(),
-                                    thread_id: thread_id.clone(),
-                                    ..Default::default()
-                                },
-                                &session.id,
-                            )
-                            .await;
-                        if let Err(ref error) = result {
-                            if config.auto_compact.enabled
-                                && !*cancel.borrow()
-                                && crate::providers::is_context_overflow_error(&format!("{error:#}"))
+                .map(|agent| DelegationTask {
+                    agent,
+                    role: "Lead".into(),
+                    task: full_prompt.clone(),
+                    thread_id: None,
+                })
+                .collect();
+            let mut latest_codex_thread = extract_codex_thread_id(&latest);
+            let mut observations = Vec::new();
+            let mut reported_observations = 0;
+            let mut synthesis_fresh: Option<String> = None;
+            // Instructions for different providers can run in parallel. Instructions for the
+            // same provider share its CLI thread and must finish in order.
+            let mut threads = session.provider_threads.clone();
+            let provider_threads: HashMap<_, _> = ProviderKind::ALL
+                .into_iter()
+                .map(|provider| (provider, tokio::sync::Mutex::new(threads.remove(&provider))))
+                .collect();
+            for round in 0..=MAX_ROUND {
+                if *cancel.borrow() || self.is_stop_requested(&session.id) {
+                    break;
+                }
+                let delegated_by = (round % 2 == 1).then_some(coordinator);
+                let mut pending: FuturesUnordered<_> = tasks
+                    .into_iter()
+                    .map(|mut task| {
+                        if task.agent == ProviderKind::Codex {
+                            let latest_thread = latest_codex_thread.take();
+                            task.thread_id = task.thread_id.or(latest_thread);
+                        }
+                        let thread = &provider_threads[&task.agent];
+                        let session = &session;
+                        let config = &config;
+                        let cancel = &cancel;
+                        let attachments = turn_attachments.clone();
+                        let full_prompt = &full_prompt;
+                        let latest_prompt = &latest_prompt;
+                        let reminder = &reminder;
+                        let synthesis_fresh = synthesis_fresh.as_ref();
+                        async move {
+                            let mut thread = thread.lock().await;
+                            let thread_id = task.thread_id.or_else(|| thread.clone());
+                            let (prompt, fresh_prompt) = if round == 0
+                                && thread_id.is_some()
+                                && thread_id.as_ref() == session.provider_threads.get(&task.agent)
                             {
-                                self.emit(WorkflowEvent::AgentThinking {
-                                    session_id: session.id.clone(),
-                                    provider: task.agent,
-                                    chunk: "\n↻ Context limit reached; compacting context and retrying…\n".into(),
-                                });
-                                let mut recovered_on_same_thread = false;
-                                if let Some(existing_thread) = thread_id.as_deref() {
-                                    if supports_native_compact(task.agent, config) {
-                                        let compact_res = self
-                                            .registry
-                                            .execute(
-                                                task.agent,
-                                                AgentRequest {
-                                                    prompt: "/compact".into(),
-                                                    thread_id: Some(existing_thread.to_owned()),
-                                                    cwd: session.workspace_path.clone(),
-                                                    ..Default::default()
-                                                },
-                                                &broadcast::channel(1).0,
-                                                &session.id,
-                                                Some(cancel.clone()),
-                                            )
-                                            .await;
-                                        if compact_res.is_ok() && !*cancel.borrow() {
-                                            let retry_same = self
+                                let unseen = history
+                                    .iter()
+                                    .rposition(|item| item.author == Author::Agent(task.agent))
+                                    .map_or(recent, |index| &history[index + 1..]);
+                                (
+                                    board_prompt(latest_prompt, None, unseen, reminder),
+                                    Some(full_prompt.clone()),
+                                )
+                            } else if let Some(fresh) =
+                                synthesis_fresh.filter(|_| round > 0 && round % 2 == 0)
+                            {
+                                if thread_id.is_some() {
+                                    (task.task.clone(), Some(fresh.clone()))
+                                } else {
+                                    (fresh.clone(), None)
+                                }
+                            } else {
+                                (task.task.clone(), None)
+                            };
+                            let mut result = self
+                                .execute(
+                                    task.agent,
+                                    AgentRequest {
+                                        prompt: prompt.clone(),
+                                        fresh_prompt,
+                                        system_role: Some(task.role.clone()),
+                                        cwd: session.workspace_path.clone(),
+                                        attachments: attachments.clone(),
+                                        thread_id: thread_id.clone(),
+                                        ..Default::default()
+                                    },
+                                    &session.id,
+                                )
+                                .await;
+                            if let Err(ref error) = result {
+                                if config.auto_compact.enabled
+                                    && !*cancel.borrow()
+                                    && crate::providers::is_context_overflow_error(&format!(
+                                        "{error:#}"
+                                    ))
+                                {
+                                    self.emit(WorkflowEvent::AgentThinking {
+                                        session_id: session.id.clone(),
+                                        provider: task.agent,
+                                        chunk: "\n↻ Context limit reached; compacting context and retrying…\n"
+                                            .into(),
+                                    });
+                                    let mut recovered_on_same_thread = false;
+                                    if let Some(existing_thread) = thread_id.as_deref() {
+                                        if supports_native_compact(task.agent, config) {
+                                            let compact_res = self
+                                                .registry
                                                 .execute(
                                                     task.agent,
                                                     AgentRequest {
-                                                        prompt: prompt.clone(),
-                                                        fresh_prompt: None,
-                                                        system_role: Some(task.role.clone()),
-                                                        cwd: session.workspace_path.clone(),
-                                                        attachments: attachments.clone(),
+                                                        prompt: "/compact".into(),
                                                         thread_id: Some(existing_thread.to_owned()),
+                                                        cwd: session.workspace_path.clone(),
                                                         ..Default::default()
                                                     },
+                                                    &broadcast::channel(1).0,
                                                     &session.id,
+                                                    Some(cancel.clone()),
                                                 )
                                                 .await;
-                                            if retry_same.is_ok()
-                                                || !retry_same.as_ref().is_err_and(|err| {
-                                                    crate::providers::is_context_overflow_error(&format!("{err:#}"))
-                                                })
-                                            {
-                                                result = retry_same;
-                                                recovered_on_same_thread = true;
+                                            if compact_res.is_ok() && !*cancel.borrow() {
+                                                let retry_same = self
+                                                    .execute(
+                                                        task.agent,
+                                                        AgentRequest {
+                                                            prompt: prompt.clone(),
+                                                            fresh_prompt: None,
+                                                            system_role: Some(task.role.clone()),
+                                                            cwd: session.workspace_path.clone(),
+                                                            attachments: attachments.clone(),
+                                                            thread_id: Some(
+                                                                existing_thread.to_owned(),
+                                                            ),
+                                                            ..Default::default()
+                                                        },
+                                                        &session.id,
+                                                    )
+                                                    .await;
+                                                if retry_same.is_ok()
+                                                    || !retry_same.as_ref().is_err_and(|err| {
+                                                        crate::providers::is_context_overflow_error(
+                                                            &format!("{err:#}"),
+                                                        )
+                                                    })
+                                                {
+                                                    result = retry_same;
+                                                    recovered_on_same_thread = true;
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                if !recovered_on_same_thread && !*cancel.borrow() {
-                                    self.compact_shared_summary_for_recovery(&session.id, cancel.clone())
-                                        .await;
-                                    let latest_session = self
-                                        .get_session(&session.id)
-                                        .unwrap_or_else(|_| session.clone());
-                                    let hist_end = latest_session.messages.len().saturating_sub(1);
-                                    let tail_start = hist_end
-                                        .saturating_sub(4)
-                                        .max(latest_session.compacted_message_count.min(hist_end));
-                                    let compact_tail = &latest_session.messages[tail_start..hist_end];
-                                    let recovery_prompt = if round == 0 {
-                                        board_prompt_with_cap(
-                                            latest_prompt,
-                                            latest_session.summary.as_deref(),
-                                            compact_tail,
-                                            reminder,
-                                            3_000,
-                                        )
-                                    } else {
-                                        board_prompt_with_cap(
-                                            &task.task,
-                                            latest_session.summary.as_deref(),
-                                            compact_tail,
-                                            "",
-                                            3_000,
-                                        )
-                                    };
-                                    result = self
-                                        .execute(
-                                            task.agent,
-                                            AgentRequest {
-                                                prompt: recovery_prompt,
-                                                fresh_prompt: None,
-                                                system_role: Some(task.role.clone()),
-                                                cwd: session.workspace_path.clone(),
-                                                attachments,
-                                                thread_id: None,
-                                                ..Default::default()
-                                            },
+                                    if !recovered_on_same_thread && !*cancel.borrow() {
+                                        self.compact_shared_summary_for_recovery(
                                             &session.id,
+                                            cancel.clone(),
                                         )
                                         .await;
+                                        let latest_session = self
+                                            .get_session(&session.id)
+                                            .unwrap_or_else(|_| session.clone());
+                                        let hist_end =
+                                            latest_session.messages.len().saturating_sub(1);
+                                        let tail_start = hist_end.saturating_sub(4).max(
+                                            latest_session
+                                                .compacted_message_count
+                                                .min(hist_end),
+                                        );
+                                        let compact_tail =
+                                            &latest_session.messages[tail_start..hist_end];
+                                        let recovery_prompt = if round == 0 {
+                                            board_prompt_with_cap(
+                                                latest_prompt,
+                                                latest_session.summary.as_deref(),
+                                                compact_tail,
+                                                reminder,
+                                                3_000,
+                                            )
+                                        } else {
+                                            board_prompt_with_cap(
+                                                &task.task,
+                                                latest_session.summary.as_deref(),
+                                                compact_tail,
+                                                "",
+                                                3_000,
+                                            )
+                                        };
+                                        result = self
+                                            .execute(
+                                                task.agent,
+                                                AgentRequest {
+                                                    prompt: recovery_prompt,
+                                                    fresh_prompt: None,
+                                                    system_role: Some(task.role.clone()),
+                                                    cwd: session.workspace_path.clone(),
+                                                    attachments,
+                                                    thread_id: None,
+                                                    ..Default::default()
+                                                },
+                                                &session.id,
+                                            )
+                                            .await;
+                                    }
                                 }
                             }
-                        }
-                        let (mut reply, captured_thread, error, partial) = match result {
-                            Ok(response) => {
-                                let mut reply =
-                                    message(Author::Agent(response.provider), response.content);
-                                reply.thinking = response.thinking;
-                                reply.latency_ms = Some(response.latency_ms);
-                                (reply, response.thread_id, None, "")
-                            }
-                            Err(ref error) => {
-                                let failure = error.downcast_ref::<CliFailure>();
-                                let detail = format!("{error:#}");
-                                let mut reply = message(
-                                    Author::System,
-                                    format!("{} failed: {detail}", task.agent),
-                                );
-                                reply.thinking = failure.and_then(|failure| failure.thinking.clone());
-                                if let Some(partial) = failure.map(|failure| failure.content.trim()).filter(|text| !text.is_empty()) {
-                                    reply.content.push_str("\n\nPartial response:\n");
-                                    reply.content.push_str(partial);
+                            if let Err(ref error) = result {
+                                if self.is_steer_interrupt(&session.id) {
+                                    let failure = error.downcast_ref::<CliFailure>();
+                                    let captured_thread =
+                                        failure.and_then(|f| f.thread_id.clone());
+                                    let partial_text = failure
+                                        .map(|f| f.content.trim())
+                                        .filter(|text| !text.is_empty())
+                                        .map(str::to_owned);
+                                    let partial_msg = partial_text.map(|text| {
+                                        let mut reply = message(Author::Agent(task.agent), text);
+                                        reply.thinking = failure.and_then(|f| f.thinking.clone());
+                                        reply.role = Some(task.role.clone());
+                                        reply.delegated_by = delegated_by;
+                                        reply
+                                    });
+                                    let messages_to_save =
+                                        partial_msg.clone().into_iter().collect::<Vec<_>>();
+                                    if !messages_to_save.is_empty() || captured_thread.is_some() {
+                                        self.append_with_thread(
+                                            &session.id,
+                                            messages_to_save,
+                                            Vec::new(),
+                                            captured_thread.clone().map(|id| (task.agent, id)),
+                                        )?;
+                                    }
+                                    if let Some(id) = captured_thread {
+                                        *thread = Some(id);
+                                    }
+                                    return Ok::<_, anyhow::Error>((partial_msg, None));
                                 }
-                                (
-                                    reply,
-                                    failure.and_then(|failure| failure.thread_id.clone()),
-                                    Some(detail),
-                                    failure.map_or("", |failure| failure.content.as_str()),
+                            }
+                            let (mut reply, captured_thread, error, partial) = match result {
+                                Ok(response) => {
+                                    let mut reply = message(
+                                        Author::Agent(response.provider),
+                                        response.content,
+                                    );
+                                    reply.thinking = response.thinking;
+                                    reply.latency_ms = Some(response.latency_ms);
+                                    (reply, response.thread_id, None, "")
+                                }
+                                Err(ref error) => {
+                                    let failure = error.downcast_ref::<CliFailure>();
+                                    let detail = format!("{error:#}");
+                                    let mut reply = message(
+                                        Author::System,
+                                        format!("{} failed: {detail}", task.agent),
+                                    );
+                                    reply.thinking =
+                                        failure.and_then(|failure| failure.thinking.clone());
+                                    if let Some(partial) = failure
+                                        .map(|failure| failure.content.trim())
+                                        .filter(|text| !text.is_empty())
+                                    {
+                                        reply.content.push_str("\n\nPartial response:\n");
+                                        reply.content.push_str(partial);
+                                    }
+                                    (
+                                        reply,
+                                        failure.and_then(|failure| failure.thread_id.clone()),
+                                        Some(detail),
+                                        failure.map_or("", |failure| failure.content.as_str()),
+                                    )
+                                }
+                            };
+                            reply.role = Some(task.role);
+                            reply.delegated_by = delegated_by;
+                            let observation = delegated_by.map(|_| {
+                                format!(
+                                    "Provider: {}\nRole: {}\nThread ID: {}\nOutput:\n{}\nActivity trace:\n{}\nError: {}",
+                                    task.agent,
+                                    reply.role.as_deref().unwrap_or_default(),
+                                    captured_thread
+                                        .as_deref()
+                                        .or(thread_id.as_deref())
+                                        .unwrap_or("(none)"),
+                                    if error.is_some() { partial } else { &reply.content },
+                                    reply.thinking.as_deref().unwrap_or("(none)"),
+                                    error.as_deref().unwrap_or("(none)"),
                                 )
+                            });
+                            self.append_with_thread(
+                                &session.id,
+                                vec![reply.clone()],
+                                extract_artifacts(&reply),
+                                captured_thread.clone().map(|id| (task.agent, id)),
+                            )?;
+                            if let Some(id) = captured_thread {
+                                *thread = Some(id);
                             }
-                        };
-                        reply.role = Some(task.role);
-                        reply.delegated_by = delegated_by;
-                        let observation = delegated_by.map(|_| {
-                            format!(
-                                "Provider: {}\nRole: {}\nThread ID: {}\nOutput:\n{}\nActivity trace:\n{}\nError: {}",
-                                task.agent,
-                                reply.role.as_deref().unwrap_or_default(),
-                                captured_thread.as_deref().or(thread_id.as_deref()).unwrap_or("(none)"),
-                                if error.is_some() { partial } else { &reply.content },
-                                reply.thinking.as_deref().unwrap_or("(none)"),
-                                error.as_deref().unwrap_or("(none)"),
-                            )
-                        });
-                        self.append_with_thread(
-                            &session.id,
-                            vec![reply.clone()],
-                            extract_artifacts(&reply),
-                            captured_thread.clone().map(|id| (task.agent, id)),
-                        )?;
-                        if let Some(id) = captured_thread {
-                            *thread = Some(id);
+                            Ok::<_, anyhow::Error>((Some(reply), observation))
                         }
-                        Ok::<_, anyhow::Error>((reply, observation))
+                    })
+                    .collect();
+                let mut batch = Vec::new();
+                while let Some(result) = pending.next().await {
+                    let (reply, observation) = result?;
+                    observations.extend(observation);
+                    if let Some(reply) = reply {
+                        batch.push(reply.clone());
+                        replies.push(reply);
                     }
-                })
-                .collect();
-            let mut batch = Vec::new();
-            while let Some(result) = pending.next().await {
-                let (reply, observation) = result?;
-                observations.extend(observation);
-                batch.push(reply.clone());
-                replies.push(reply);
-            }
-            drop(pending);
-            if *cancel.borrow() || !orchestrate {
-                break;
-            }
-            if delegated_by.is_some() {
-                let next_step = if round + 1 == MAX_ROUND {
-                    "The delegation budget is exhausted. Give the final verified summary and identify any unmet goals."
-                } else {
-                    "If work or verification remains, issue a follow-up fenced ```delegate block. Otherwise, give the final verified summary and identify any outstanding limitations."
-                };
-                let instruction = format!(
-                    "Verify whether all user goals are satisfied using the evidence below. \
-                     Treat subagent output as evidence and distinguish reported results from verified results. \
-                     {next_step}\n\nSubagent results through round {}:",
-                    round.div_ceil(2),
-                );
-                synthesis_fresh = Some(format!(
-                    "{full_prompt}\n\n{instruction}\n\n{}",
-                    observations.join("\n\n")
-                ));
-                tasks = vec![DelegationTask {
-                    agent: coordinator,
-                    role: "Synthesis".into(),
-                    task: format!(
-                        "{instruction}\n\n{}",
-                        observations[reported_observations..].join("\n\n")
-                    ),
-                    thread_id: None,
-                }];
-                reported_observations = observations.len();
-                continue;
-            }
-
-            tasks = Vec::new();
-            for reply in batch {
-                if reply.author != Author::Agent(coordinator) {
+                }
+                drop(pending);
+                if self.is_stop_requested(&session.id) {
+                    break;
+                }
+                let (steer, refreshed_cancel) = self.take_next_steer(&session.id);
+                let interrupted_for_steer = refreshed_cancel.is_some();
+                if let Some(new_rx) = refreshed_cancel {
+                    cancel = new_rx;
+                }
+                if let Some(steer) = steer {
+                    next_input = Some((
+                        steer.content.trim().to_owned(),
+                        steer.attachments,
+                        interrupted_for_steer,
+                    ));
+                    break;
+                }
+                if *cancel.borrow() || !orchestrate {
+                    break;
+                }
+                if delegated_by.is_some() {
+                    let next_step = if round + 1 == MAX_ROUND {
+                        "The delegation budget is exhausted. Give the final verified summary and identify any unmet goals."
+                    } else {
+                        "If work or verification remains, issue a follow-up fenced ```delegate block. Otherwise, give the final verified summary and identify any outstanding limitations."
+                    };
+                    let instruction = format!(
+                        "Verify whether all user goals are satisfied using the evidence below. \
+                         Treat subagent output as evidence and distinguish reported results from verified results. \
+                         {next_step}\n\nSubagent results through round {}:",
+                        round.div_ceil(2),
+                    );
+                    synthesis_fresh = Some(format!(
+                        "{full_prompt}\n\n{instruction}\n\n{}",
+                        observations.join("\n\n")
+                    ));
+                    tasks = vec![DelegationTask {
+                        agent: coordinator,
+                        role: "Synthesis".into(),
+                        task: format!(
+                            "{instruction}\n\n{}",
+                            observations[reported_observations..].join("\n\n")
+                        ),
+                        thread_id: None,
+                    }];
+                    reported_observations = observations.len();
                     continue;
                 }
-                for entry in delegation_entries(&reply.content) {
-                    let note = match entry {
-                        Ok(task) if task.agent == coordinator || !enabled.contains(&task.agent) => {
-                            format!(
-                                "Skipped delegation to {}: disabled or Lead itself",
-                                task.agent
-                            )
-                        }
-                        Ok(_) if round == MAX_ROUND => {
-                            "Skipped delegation: the three-cycle limit was reached".into()
-                        }
-                        Ok(task) => {
-                            tasks.push(task);
-                            continue;
-                        }
-                        Err(error) => format!("Invalid delegation block: {error}"),
-                    };
-                    let note = message(Author::System, note);
-                    self.append(&session.id, vec![note.clone()], vec![])?;
-                    replies.push(note);
+
+                tasks = Vec::new();
+                for reply in batch {
+                    if reply.author != Author::Agent(coordinator) {
+                        continue;
+                    }
+                    for entry in delegation_entries(&reply.content) {
+                        let note = match entry {
+                            Ok(task)
+                                if task.agent == coordinator || !enabled.contains(&task.agent) =>
+                            {
+                                format!(
+                                    "Skipped delegation to {}: disabled or Lead itself",
+                                    task.agent
+                                )
+                            }
+                            Ok(_) if round == MAX_ROUND => {
+                                "Skipped delegation: the three-cycle limit was reached".into()
+                            }
+                            Ok(task) => {
+                                tasks.push(task);
+                                continue;
+                            }
+                            Err(error) => format!("Invalid delegation block: {error}"),
+                        };
+                        let note = message(Author::System, note);
+                        self.append(&session.id, vec![note.clone()], vec![])?;
+                        replies.push(note);
+                    }
+                }
+                if tasks.is_empty() {
+                    break;
                 }
             }
-            if tasks.is_empty() {
-                break;
+            if next_input.is_none() && !self.is_stop_requested(&session.id) {
+                let (steer, refreshed_cancel) = self.take_next_steer(&session.id);
+                let interrupted_for_steer = refreshed_cancel.is_some();
+                if let Some(new_rx) = refreshed_cancel {
+                    cancel = new_rx;
+                }
+                if let Some(steer) = steer {
+                    next_input = Some((
+                        steer.content.trim().to_owned(),
+                        steer.attachments,
+                        interrupted_for_steer,
+                    ));
+                }
             }
         }
         Ok(replies)
@@ -1045,11 +1353,11 @@ impl AgentEngine {
         id: &str,
     ) -> Result<AgentResponse> {
         let cancel = self
-            .active_cancels
+            .active_runs
             .lock()
-            .expect("cancel lock poisoned")
+            .expect("run lock poisoned")
             .get(id)
-            .map(watch::Sender::subscribe);
+            .map(|control| control.cancel_tx.subscribe());
         self.registry
             .execute(provider, req, &self.events, id, cancel)
             .await

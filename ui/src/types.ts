@@ -71,6 +71,7 @@ export interface ProviderConfig {
   args: string[];
   model: string | null;
   reasoning_effort: string | null;
+  service_tier?: string | null;
   timeout_secs: number;
   enabled: boolean;
   auto_approve: boolean;
@@ -167,9 +168,25 @@ export interface PipelineRun {
   summary: string;
 }
 
+export interface PendingSteer {
+  id: string;
+  content: string;
+  attachments?: Attachment[];
+  created_at: string;
+}
+
+export type SteerResult =
+  | { status: "queued"; id: string }
+  | { status: "not_running" };
+
 export type WorkflowEvent =
   | { type: "session_updated"; session_id: string; title: string }
   | { type: "message_added"; session_id: string; message: Message }
+  | {
+      type: "steer_queue_updated";
+      session_id: string;
+      pending: PendingSteer[];
+    }
   | { type: "artifact_added"; session_id: string; artifact: Artifact }
   | {
       type: "agent_started";

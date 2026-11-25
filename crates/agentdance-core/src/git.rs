@@ -7,7 +7,7 @@ use std::{
     process::Command,
 };
 
-const MAX_DIFF_BYTES: usize = 64 * 1024;
+const MAX_DIFF_BYTES: usize = 128 * 1024;
 const MAX_UNTRACKED_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -117,14 +117,23 @@ pub fn inspect_workspace_changes(workspace: &Path) -> Result<WorkspaceChanges> {
         .filter(|b| !b.is_empty());
 
     let mut numstat = HashMap::new();
-    if let Ok(out) = git_output(&root, &["diff", "--numstat"]) {
-        if out.status.success() {
+    let has_head = git_output(&root, &["diff", "HEAD", "--numstat"])
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
             parse_numstat(&String::from_utf8_lossy(&out.stdout), &mut numstat);
+        })
+        .is_some();
+    if !has_head {
+        if let Ok(out) = git_output(&root, &["diff", "--numstat"]) {
+            if out.status.success() {
+                parse_numstat(&String::from_utf8_lossy(&out.stdout), &mut numstat);
+            }
         }
-    }
-    if let Ok(out) = git_output(&root, &["diff", "--cached", "--numstat"]) {
-        if out.status.success() {
-            parse_numstat(&String::from_utf8_lossy(&out.stdout), &mut numstat);
+        if let Ok(out) = git_output(&root, &["diff", "--cached", "--numstat"]) {
+            if out.status.success() {
+                parse_numstat(&String::from_utf8_lossy(&out.stdout), &mut numstat);
+            }
         }
     }
 

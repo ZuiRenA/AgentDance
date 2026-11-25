@@ -10,18 +10,35 @@ import {
 import { useEffect, useRef, useState } from "react";
 import {
   Boxes,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Columns2,
+  Copy,
   ExternalLink,
   FileCode2,
   FileDiff,
   FileText,
   GitBranch,
+  Maximize2,
+  MessageSquarePlus,
   Play,
   RefreshCw,
+  Rows2,
+  Search,
   Sparkles,
   Workflow,
+  WrapText,
   X,
 } from "lucide-react";
-import { CodeBlock, CopyButton, Markdown } from "./Markdown";
+import {
+  CodeBlock,
+  CopyButton,
+  copyTextToClipboard,
+  Markdown,
+} from "./Markdown";
+import { DiffModal, DiffViewer } from "./DiffViewer";
+import type { DiffViewMode } from "./DiffViewer";
 import { names, ProviderMark } from "./ProviderMark";
 import { defaultProvider } from "./providerDefaults";
 import { providerKinds } from "./types";
@@ -244,33 +261,32 @@ const mcpClients = [
   ["gemini_cli", "Gemini CLI", "JSON"],
 ] as const;
 
-function DiffViewer({ diff }: { diff: string }) {
-  const t = useTranslations();
-  if (!diff.trim()) {
-    return <p className="muted diff-empty">{t.noDiff}</p>;
-  }
+function DiffStatBar({
+  additions,
+  deletions,
+}: {
+  additions: number;
+  deletions: number;
+}) {
+  const total = additions + deletions;
+  if (total === 0) return null;
+  const blocks = 5;
+  const addBlocks =
+    additions === 0
+      ? 0
+      : deletions === 0
+        ? blocks
+        : Math.max(1, Math.min(blocks - 1, Math.round((additions / total) * blocks)));
+  const delBlocks = blocks - addBlocks;
   return (
-    <pre className="diff-viewer">
-      <code>
-        {diff.split("\n").map((line, idx) => {
-          const cls =
-            line.startsWith("+++") || line.startsWith("---")
-              ? "diff-meta"
-              : line.startsWith("@@")
-                ? "diff-hunk"
-                : line.startsWith("+")
-                  ? "diff-add"
-                  : line.startsWith("-")
-                    ? "diff-del"
-                    : "diff-ctx";
-          return (
-            <span key={idx} className={"diff-line " + cls}>
-              {line || " "}
-            </span>
-          );
-        })}
-      </code>
-    </pre>
+    <span className="diff-stat-bar" aria-hidden="true">
+      {Array.from({ length: addBlocks }, (_, i) => (
+        <i key={`a${i}`} className="bar-add" />
+      ))}
+      {Array.from({ length: delBlocks }, (_, i) => (
+        <i key={`d${i}`} className="bar-del" />
+      ))}
+    </span>
   );
 }
 
@@ -279,12 +295,18 @@ export function Inspector({
   workspacePath,
   refreshKey,
   bootstrap,
+  onInsertReference,
+  onStartResize,
+  onResetWidth,
   close,
 }: {
   artifacts: Artifact[];
   workspacePath?: string;
   refreshKey?: string;
   bootstrap: Bootstrap | null;
+  onInsertReference?: (text: string) => void;
+  onStartResize?: (event: React.PointerEvent<HTMLDivElement>) => void;
+  onResetWidth?: () => void;
   close: () => void;
 }) {
   const t = useTranslations();
@@ -295,6 +317,12 @@ export function Inspector({
   const [selectedFile, setSelectedFile] = useState<ChangedFile | null>(null);
   const [diffText, setDiffText] = useState("");
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const [fileQuery, setFileQuery] = useState("");
+  const [filesCollapsed, setFilesCollapsed] = useState(false);
+  const [diffMode, setDiffMode] = useState<DiffViewMode>("unified");
+  const [diffWrap, setDiffWrap] = useState(true);
+  const [diffExpanded, setDiffExpanded] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
 
   const visibleArtifacts = artifacts.filter(
     (item) => item.title.trim().toLowerCase() !== "delegate",
@@ -335,6 +363,14 @@ export function Inspector({
   }, [workspacePath, refreshKey]);
 
   useEffect(() => {
+    if (tab !== "changes") return;
+    const onFocus = () => void loadChanges();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, workspacePath]);
+
+  useEffect(() => {
     let cancelled = false;
     if (!workspacePath || !selectedFile) {
       setDiffText("");
@@ -357,8 +393,33 @@ export function Inspector({
     };
   }, [workspacePath, selectedFile, refreshKey]);
 
+  const filteredFiles = (changes?.files ?? []).filter((file) =>
+    fileQuery.trim()
+      ? file.path.toLowerCase().includes(fileQuery.trim().toLowerCase())
+      : true,
+  );
+
+  async function copySelectedPath() {
+    if (!selectedFile) return;
+    if (await copyTextToClipboard(selectedFile.path)) {
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1600);
+    }
+  }
+
   return (
     <aside className="inspector" aria-label={t.inspector}>
+      {onStartResize && (
+        <div
+          className="inspector-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t.resizeInspector}
+          title={t.resizeInspector}
+          onPointerDown={onStartResize}
+          onDoubleClick={onResetWidth}
+        />
+      )}
       <div className="inspector-header">
         <h2>{t.inspector}</h2>
         <button
@@ -372,7 +433,10 @@ export function Inspector({
       <div className="inspector-tabs inspector-tabs-3">
         <button
           aria-pressed={tab === "changes"}
-          onClick={() => setTab("changes")}
+          onClick={() => {
+            setTab("changes");
+            void loadChanges();
+          }}
         >
           {t.changes} <span>{changes?.files.length ?? 0}</span>
         </button>
@@ -406,6 +470,20 @@ export function Inspector({
                 <button
                   type="button"
                   className="icon-button"
+                  title={t.diffCollapseFiles}
+                  aria-label={t.diffCollapseFiles}
+                  aria-expanded={!filesCollapsed}
+                  onClick={() => setFilesCollapsed(!filesCollapsed)}
+                >
+                  {filesCollapsed ? (
+                    <ChevronRight size={14} />
+                  ) : (
+                    <ChevronDown size={14} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
                   title={t.refresh}
                   aria-label={t.refresh}
                   disabled={loadingChanges}
@@ -419,78 +497,203 @@ export function Inspector({
               </div>
               {changes.files.length > 0 ? (
                 <>
-                  <div className="change-list">
-                    {changes.files.map((file) => {
-                      const parts = file.path.split("/");
-                      const name = parts.pop() ?? file.path;
-                      const dir = parts.join("/");
-                      const active = selectedFile?.path === file.path;
-                      return (
-                        <div
-                          key={file.path}
-                          className={"change-row" + (active ? " active" : "")}
-                        >
-                          <button
-                            type="button"
-                            className="change-select"
-                            aria-pressed={active}
-                            title={file.path}
-                            onClick={() => setSelectedFile(file)}
-                          >
-                            <span
+                  {!filesCollapsed && (
+                    <>
+                      {changes.files.length > 4 && (
+                        <div className="change-filter">
+                          <Search size={12} />
+                          <input
+                            type="search"
+                            value={fileQuery}
+                            onChange={(event) =>
+                              setFileQuery(event.target.value)
+                            }
+                            placeholder={t.diffFilterFiles}
+                            aria-label={t.diffFilterFiles}
+                          />
+                        </div>
+                      )}
+                      <div className="change-list">
+                        {filteredFiles.map((file) => {
+                          const parts = file.path.split("/");
+                          const name = parts.pop() ?? file.path;
+                          const dir = parts.join("/");
+                          const active = selectedFile?.path === file.path;
+                          return (
+                            <div
+                              key={file.path}
                               className={
-                                "change-status status-" +
-                                (file.status === "?"
-                                  ? "untracked"
-                                  : file.status.toLowerCase())
+                                "change-row" + (active ? " active" : "")
                               }
                             >
-                              {file.status}
-                            </span>
-                            <span className="change-name">
-                              <strong>{name}</strong>
-                              {dir && <small>{dir}</small>}
-                            </span>
-                            <span className="change-stats">
-                              {file.additions > 0 && (
-                                <em className="stat-add">+{file.additions}</em>
+                              <button
+                                type="button"
+                                className="change-select"
+                                aria-pressed={active}
+                                title={file.path}
+                                onClick={() => setSelectedFile(file)}
+                                onDoubleClick={() => {
+                                  setSelectedFile(file);
+                                  setDiffExpanded(true);
+                                }}
+                              >
+                                <span
+                                  className={
+                                    "change-status status-" +
+                                    (file.status === "?"
+                                      ? "untracked"
+                                      : file.status.toLowerCase())
+                                  }
+                                >
+                                  {file.status}
+                                </span>
+                                <span className="change-name">
+                                  <strong>{name}</strong>
+                                  {dir && <small>{dir}</small>}
+                                </span>
+                                <span className="change-stats">
+                                  {file.additions > 0 && (
+                                    <em className="stat-add">
+                                      +{file.additions}
+                                    </em>
+                                  )}
+                                  {file.deletions > 0 && (
+                                    <em className="stat-del">
+                                      -{file.deletions}
+                                    </em>
+                                  )}
+                                  <DiffStatBar
+                                    additions={file.additions}
+                                    deletions={file.deletions}
+                                  />
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-button change-open"
+                                title={t.openFile}
+                                aria-label={t.openFile + " · " + file.path}
+                                onClick={() =>
+                                  void api.openExternalLink(
+                                    "file://" + encodeURI(file.abs_path),
+                                  )
+                                }
+                              >
+                                <ExternalLink size={12} />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                  {selectedFile && (
+                    <section className="artifact-preview diff-card">
+                      <div className="diff-card-header">
+                        <div className="diff-card-title" title={selectedFile.path}>
+                          <strong>{selectedFile.path.split("/").pop()}</strong>
+                          {selectedFile.path.includes("/") && (
+                            <small>
+                              {selectedFile.path.slice(
+                                0,
+                                selectedFile.path.lastIndexOf("/"),
                               )}
-                              {file.deletions > 0 && (
-                                <em className="stat-del">-{file.deletions}</em>
-                              )}
-                            </span>
-                          </button>
+                            </small>
+                          )}
+                        </div>
+                        <div className="diff-card-actions">
                           <button
                             type="button"
-                            className="icon-button change-open"
-                            title={t.openFile}
-                            aria-label={t.openFile + " · " + file.path}
+                            className="icon-button"
+                            aria-pressed={diffMode === "split"}
+                            title={
+                              diffMode === "split" ? t.diffUnified : t.diffSplit
+                            }
+                            aria-label={
+                              diffMode === "split" ? t.diffUnified : t.diffSplit
+                            }
                             onClick={() =>
-                              void api.openExternalLink(
-                                "file://" + encodeURI(file.abs_path),
+                              setDiffMode((m) =>
+                                m === "unified" ? "split" : "unified",
                               )
                             }
                           >
-                            <ExternalLink size={12} />
+                            {diffMode === "split" ? (
+                              <Rows2 size={13} />
+                            ) : (
+                              <Columns2 size={13} />
+                            )}
                           </button>
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-pressed={diffWrap}
+                            title={t.diffWrap}
+                            aria-label={t.diffWrap}
+                            onClick={() => setDiffWrap(!diffWrap)}
+                          >
+                            <WrapText size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-button"
+                            title={t.diffCopyPath}
+                            aria-label={t.diffCopyPath}
+                            onClick={() => void copySelectedPath()}
+                          >
+                            {copiedPath ? (
+                              <Check size={13} />
+                            ) : (
+                              <Copy size={13} />
+                            )}
+                          </button>
+                          {onInsertReference && (
+                            <button
+                              type="button"
+                              className="icon-button"
+                              title={t.diffReferenceFile}
+                              aria-label={t.diffReferenceFile}
+                              onClick={() =>
+                                onInsertReference(`\`${selectedFile.path}\` `)
+                              }
+                            >
+                              <MessageSquarePlus size={13} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-button"
+                            title={t.diffExpand}
+                            aria-label={t.diffExpand}
+                            onClick={() => setDiffExpanded(true)}
+                          >
+                            <Maximize2 size={13} />
+                          </button>
+                          <CopyButton text={diffText} compact />
                         </div>
-                      );
-                    })}
-                  </div>
-                  {selectedFile && (
-                    <section className="artifact-preview diff-card">
-                      <div className="section-heading">
-                        <h3 title={selectedFile.path}>
-                          {selectedFile.path.split("/").pop()}
-                        </h3>
-                        <CopyButton text={diffText} />
                       </div>
                       {loadingDiff ? (
                         <p className="muted diff-empty">{t.loadingDiff}</p>
                       ) : (
-                        <DiffViewer diff={diffText} />
+                        <DiffViewer
+                          diff={diffText}
+                          mode={diffMode}
+                          wrap={diffWrap}
+                        />
                       )}
                     </section>
+                  )}
+                  {diffExpanded && selectedFile && (
+                    <DiffModal
+                      files={changes.files}
+                      selectedFile={selectedFile}
+                      onSelectFile={setSelectedFile}
+                      diffText={diffText}
+                      loadingDiff={loadingDiff}
+                      branch={changes.branch}
+                      onInsertReference={onInsertReference}
+                      close={() => setDiffExpanded(false)}
+                    />
                   )}
                 </>
               ) : (
@@ -1085,6 +1288,23 @@ export function Settings({
                       ))}
                     </select>
                   </label>
+                  {provider === "codex" && (
+                    <label>
+                      {t.speedTier}
+                      <select
+                        value={fields.service_tier ?? ""}
+                        onChange={(event) =>
+                          patch(provider, {
+                            service_tier: event.target.value || null,
+                          })
+                        }
+                      >
+                        <option value="">{t.speedStandard}</option>
+                        <option value="fast">{t.speedFast}</option>
+                        <option value="ultrafast">{t.speedUltrafast}</option>
+                      </select>
+                    </label>
+                  )}
                   <label>
                     {t.binary}
                     <input

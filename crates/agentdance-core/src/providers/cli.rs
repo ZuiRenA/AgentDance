@@ -379,6 +379,27 @@ fn reasoning_text(item: &serde_json::Value) -> String {
     if !text.is_empty() {
         return text;
     }
+    for key in ["thinking", "thought", "reasoning", "summary_text"] {
+        if let Some(val) = item[key].as_str() {
+            if !val.is_empty() {
+                return val.to_owned();
+            }
+        }
+    }
+    if let Some(items) = item["content"].as_array() {
+        let joined: String = items
+            .iter()
+            .filter_map(|part| {
+                part["thinking"]
+                    .as_str()
+                    .or_else(|| part["thought"].as_str())
+                    .or_else(|| part["text"].as_str())
+            })
+            .collect();
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
     if let Some(summary) = item["summary"].as_str() {
         return summary.to_owned();
     }
@@ -389,6 +410,83 @@ fn reasoning_text(item: &serde_json::Value) -> String {
         .filter_map(|part| part.as_str().or_else(|| part["text"].as_str()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn agy_thinking_text(step: &serde_json::Value, is_thinking_step: bool) -> String {
+    for key in ["thinking", "thought", "reasoning", "thinking_text"] {
+        if let Some(text) = step[key].as_str() {
+            if !text.is_empty() {
+                return text.to_owned();
+            }
+        }
+        if let Some(items) = step[key].as_array() {
+            let joined: String = items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .or_else(|| item["thinking"].as_str())
+                        .or_else(|| item["text"].as_str())
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !joined.is_empty() {
+                return joined;
+            }
+        }
+    }
+    if let Some(text) = step["planner_response"]["thinking"].as_str() {
+        if !text.is_empty() {
+            return text.to_owned();
+        }
+    }
+    if is_thinking_step {
+        let text = first_text(step, &["text", "content", "response"]);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn claude_thinking_text(message: &serde_json::Value) -> String {
+    message["content"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["type"].as_str() == Some("thinking"))
+                .filter_map(|item| item["thinking"].as_str().or_else(|| item["text"].as_str()))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn claude_tool_param(input: &serde_json::Value) -> String {
+    first_text(
+        input,
+        &[
+            "command",
+            "file_path",
+            "path",
+            "pattern",
+            "query",
+            "url",
+            "description",
+            "prompt",
+        ],
+    )
+}
+
+fn needs_leading_newline(existing: &Option<String>, pending: &str) -> bool {
+    if !pending.is_empty() {
+        !pending.ends_with('\n')
+    } else {
+        existing
+            .as_ref()
+            .is_some_and(|text| !text.is_empty() && !text.ends_with('\n'))
+    }
 }
 
 fn codex_activity(kind: &str, item: &serde_json::Value) -> Option<String> {
@@ -502,6 +600,8 @@ async fn read_stdout(
     let mut in_flight_tools = HashSet::new();
     let mut completed_tools = HashSet::new();
     let mut claude_message = "claude".to_owned();
+    let mut claude_blocks = HashMap::<u64, String>::new();
+    let mut claude_tool_ids = HashSet::<String>::new();
     while let Some(line) = lines.next_line().await? {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             let line = line.trim();
@@ -529,24 +629,81 @@ async fn read_stdout(
                 "init" => {
                     output.thread_id = value["conversation_id"].as_str().map(str::to_owned);
                 }
+                "thinking" | "thought" | "reasoning" => {
+                    let t_delta = first_text(
+                        &value,
+                        &["thinking_delta", "thought_delta", "reasoning_delta", "delta"],
+                    );
+                    if !t_delta.is_empty() {
+                        let prev = reasoning.entry("agy:top".into()).or_default();
+                        let is_new = prev.is_empty();
+                        prev.push_str(&t_delta);
+                        if is_new && needs_leading_newline(&output.thinking, &activity) {
+                            activity.push('\n');
+                        }
+                        activity.push_str(&t_delta);
+                    } else {
+                        let full = agy_thinking_text(&value, true);
+                        if !full.is_empty() {
+                            let prev = reasoning.entry("agy:top".into()).or_default();
+                            let is_new = prev.is_empty();
+                            let piece = append_delta(prev, full);
+                            if !piece.is_empty() {
+                                if is_new && needs_leading_newline(&output.thinking, &activity) {
+                                    activity.push('\n');
+                                }
+                                activity.push_str(&piece);
+                            }
+                        }
+                    }
+                }
                 "step_update" => {
                     let step = &value["step_update"];
                     let id = step["step_index"].to_string();
-                    activity = step["thinking_delta"].as_str().unwrap_or_default().into();
-                    if activity.is_empty() {
-                        activity = append_delta(
-                            reasoning.entry(id.clone()).or_default(),
-                            step["thinking"].as_str().unwrap_or_default().into(),
-                        );
+                    let step_type = step["step_type"].as_str().unwrap_or_default();
+                    let is_thinking_step = matches!(
+                        step_type,
+                        "thinking" | "thought" | "reasoning" | "planner_thought"
+                    );
+                    let mut t_delta = first_text(
+                        step,
+                        &["thinking_delta", "thought_delta", "reasoning_delta"],
+                    );
+                    if t_delta.is_empty() && is_thinking_step {
+                        t_delta = step["text_delta"].as_str().unwrap_or_default().into();
                     }
-                    delta = step["text_delta"].as_str().unwrap_or_default().into();
-                    let previous = emitted.entry(id.clone()).or_default();
-                    if !delta.is_empty() {
-                        previous.push_str(&delta);
-                    } else if step["step_type"] == "agent_response" {
-                        delta = append_delta(previous, first_text(step, &["text", "response"]));
+                    if !t_delta.is_empty() {
+                        let prev = reasoning.entry(id.clone()).or_default();
+                        let is_new = prev.is_empty();
+                        prev.push_str(&t_delta);
+                        if is_new && needs_leading_newline(&output.thinking, &activity) {
+                            activity.push('\n');
+                        }
+                        activity.push_str(&t_delta);
+                    } else {
+                        let full_thinking = agy_thinking_text(step, is_thinking_step);
+                        if !full_thinking.is_empty() {
+                            let prev = reasoning.entry(id.clone()).or_default();
+                            let is_new = prev.is_empty();
+                            let piece = append_delta(prev, full_thinking);
+                            if !piece.is_empty() {
+                                if is_new && needs_leading_newline(&output.thinking, &activity) {
+                                    activity.push('\n');
+                                }
+                                activity.push_str(&piece);
+                            }
+                        }
                     }
-                    if step["step_type"] == "tool" {
+                    if !is_thinking_step {
+                        delta = step["text_delta"].as_str().unwrap_or_default().into();
+                        let previous = emitted.entry(id.clone()).or_default();
+                        if !delta.is_empty() {
+                            previous.push_str(&delta);
+                        } else if step_type == "agent_response" {
+                            delta = append_delta(previous, first_text(step, &["text", "response"]));
+                        }
+                    }
+                    if step_type == "tool" {
                         let info = &step["tool_info"];
                         let name = step["tool_name"]
                             .as_str()
@@ -603,6 +760,9 @@ async fn read_stdout(
                         };
                         tool_active.send_replace(!in_flight_tools.is_empty());
                         if show {
+                            if needs_leading_newline(&output.thinking, &activity) {
+                                activity.push('\n');
+                            }
                             let _ = writeln!(
                                 activity,
                                 "> {name} {}{}",
@@ -621,7 +781,7 @@ async fn read_stdout(
                                 }
                             );
                         }
-                    } else if step["step_type"] == "error_message" {
+                    } else if step_type == "error_message" {
                         let error = human_text(step);
                         let error = if error.is_empty() {
                             step.to_string()
@@ -629,6 +789,9 @@ async fn read_stdout(
                             error
                         };
                         let _ = writeln!(output.errors, "{error}");
+                        if needs_leading_newline(&output.thinking, &activity) {
+                            activity.push('\n');
+                        }
                         let _ = writeln!(activity, "Error: {error}");
                         output.failed = true;
                     }
@@ -680,6 +843,30 @@ async fn read_stdout(
                 if kind == "thread.started" {
                     output.thread_id = value["thread_id"].as_str().map(str::to_owned);
                 }
+                if matches!(
+                    kind,
+                    "item.reasoning.delta"
+                        | "response.reasoning_summary_text.delta"
+                        | "response.reasoning_text.delta"
+                        | "reasoning.delta"
+                        | "agent_reasoning_delta"
+                ) {
+                    let r_delta = first_text(&value, &["delta", "text", "thinking"]);
+                    if !r_delta.is_empty() {
+                        let r_id = value["item_id"]
+                            .as_str()
+                            .or_else(|| value["id"].as_str())
+                            .unwrap_or("reasoning")
+                            .to_owned();
+                        let previous = reasoning.entry(r_id).or_default();
+                        let is_new = previous.is_empty();
+                        previous.push_str(&r_delta);
+                        if is_new && needs_leading_newline(&output.thinking, &activity) {
+                            activity.push('\n');
+                        }
+                        activity.push_str(&r_delta);
+                    }
+                }
                 let item = &value["item"];
                 let id = item["id"].as_str().unwrap_or_default();
                 if matches!(kind, "item.started" | "item.updated" | "item.completed") {
@@ -703,7 +890,7 @@ async fn read_stdout(
                                 );
                             }
                         }
-                        Some("reasoning") => {
+                        Some("reasoning" | "thinking") => {
                             let previous = reasoning.entry(id.into()).or_default();
                             let is_new = previous.is_empty();
                             activity = append_delta(previous, reasoning_text(item));
@@ -744,33 +931,138 @@ async fn read_stdout(
                     output.thread_id = value["session_id"].as_str().map(str::to_owned);
                 }
                 "stream_event" => {
-                    if value["event"]["type"] == "message_start" {
+                    let ev = &value["event"];
+                    let ev_type = ev["type"].as_str().unwrap_or_default();
+                    if ev_type == "message_start" {
                         tool_active.send_replace(false);
-                        claude_message = value["event"]["message"]["id"]
+                        claude_message = ev["message"]["id"]
                             .as_str()
                             .unwrap_or("claude")
                             .to_owned();
                         emitted.remove(&claude_message);
-                    } else if value["event"]["type"] == "content_block_start"
-                        && value["event"]["content_block"]["type"] == "tool_use"
-                    {
-                        tool_active.send_replace(true);
+                        claude_blocks.clear();
+                    } else if ev_type == "content_block_start" {
+                        let idx = ev["index"].as_u64().unwrap_or(0);
+                        let block = &ev["content_block"];
+                        let block_type = block["type"].as_str().unwrap_or_default();
+                        claude_blocks.insert(idx, block_type.to_owned());
+                        if block_type == "tool_use" {
+                            tool_active.send_replace(true);
+                            let name = block["name"].as_str().unwrap_or("tool");
+                            let tool_id = block["id"].as_str().unwrap_or_default();
+                            if tool_id.is_empty() || claude_tool_ids.insert(tool_id.to_owned()) {
+                                if needs_leading_newline(&output.thinking, &activity) {
+                                    activity.push('\n');
+                                }
+                                let param = claude_tool_param(&block["input"]);
+                                if param.is_empty() {
+                                    let _ = writeln!(activity, "> {name}");
+                                } else {
+                                    let _ = writeln!(activity, "> {name} {}", concise(&param));
+                                }
+                            }
+                        } else if block_type == "thinking" {
+                            if let Some(initial) = block["thinking"].as_str() {
+                                if !initial.is_empty() {
+                                    let key = format!("{claude_message}:thinking");
+                                    let prev = reasoning.entry(key).or_default();
+                                    let is_new = prev.is_empty();
+                                    prev.push_str(initial);
+                                    if is_new && needs_leading_newline(&output.thinking, &activity)
+                                    {
+                                        activity.push('\n');
+                                    }
+                                    activity.push_str(initial);
+                                }
+                            }
+                        }
+                    } else if ev_type == "content_block_stop" {
+                        let idx = ev["index"].as_u64().unwrap_or(0);
+                        if claude_blocks
+                            .get(&idx)
+                            .is_some_and(|block_type| block_type == "thinking")
+                            && needs_leading_newline(&output.thinking, &activity)
+                        {
+                            activity.push('\n');
+                        }
                     }
-                    delta = value["event"]["delta"]["text"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .into()
+                    if let Some(thinking_delta) = ev["delta"]["thinking"].as_str() {
+                        if !thinking_delta.is_empty() {
+                            let key = format!("{claude_message}:thinking");
+                            let prev = reasoning.entry(key).or_default();
+                            let is_new = prev.is_empty();
+                            prev.push_str(thinking_delta);
+                            if is_new && needs_leading_newline(&output.thinking, &activity) {
+                                activity.push('\n');
+                            }
+                            activity.push_str(thinking_delta);
+                        }
+                    }
+                    delta = ev["delta"]["text"].as_str().unwrap_or_default().into();
                 }
                 "assistant" => {
                     tool_active.send_replace(false);
-                    let text = message_text(&value["message"]);
                     claude_message = value["message"]["id"]
                         .as_str()
                         .unwrap_or(&claude_message)
                         .to_owned();
+                    let full_thinking = claude_thinking_text(&value["message"]);
+                    if !full_thinking.is_empty() {
+                        let key = format!("{claude_message}:thinking");
+                        let prev = reasoning.entry(key).or_default();
+                        let is_new = prev.is_empty();
+                        let piece = append_delta(prev, full_thinking);
+                        if !piece.is_empty() {
+                            if is_new && needs_leading_newline(&output.thinking, &activity) {
+                                activity.push('\n');
+                            }
+                            activity.push_str(&piece);
+                            if !activity.ends_with('\n') {
+                                activity.push('\n');
+                            }
+                        }
+                    }
+                    if let Some(items) = value["message"]["content"].as_array() {
+                        for item in items {
+                            if item["type"].as_str() == Some("tool_use") {
+                                let name = item["name"].as_str().unwrap_or("tool");
+                                let tool_id = item["id"].as_str().unwrap_or_default();
+                                if tool_id.is_empty() || claude_tool_ids.insert(tool_id.to_owned())
+                                {
+                                    if needs_leading_newline(&output.thinking, &activity) {
+                                        activity.push('\n');
+                                    }
+                                    let param = claude_tool_param(&item["input"]);
+                                    if param.is_empty() {
+                                        let _ = writeln!(activity, "> {name}");
+                                    } else {
+                                        let _ = writeln!(activity, "> {name} {}", concise(&param));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let text = message_text(&value["message"]);
                     let previous = emitted.entry(claude_message.clone()).or_default();
                     if let Some(suffix) = text.strip_prefix(previous.as_str()) {
                         delta = suffix.into();
+                    }
+                }
+                "user" => {
+                    if let Some(items) = value["message"]["content"].as_array() {
+                        for item in items {
+                            if item["type"].as_str() == Some("tool_result")
+                                && item["is_error"] == true
+                            {
+                                let err = human_text(&item["content"]);
+                                if !err.trim().is_empty() {
+                                    if needs_leading_newline(&output.thinking, &activity) {
+                                        activity.push('\n');
+                                    }
+                                    let _ = writeln!(activity, "Error: {}", concise(&err));
+                                }
+                            }
+                        }
                     }
                 }
                 "result" if output.content.is_empty() => {
@@ -918,6 +1210,19 @@ fn codex_resume_args(
                 serde_json::to_string(level).unwrap()
             ),
         ]);
+    }
+    if let Some(tier) = config
+        .service_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !config.args.iter().any(|a| a.contains("service_tier")) {
+            args.extend([
+                "-c".into(),
+                format!("service_tier={}", serde_json::to_string(tier).unwrap()),
+            ]);
+        }
     }
     args.extend(image_args(req, attachment_paths));
     args.extend(["--skip-git-repo-check".into(), "--json".into()]);
@@ -1071,6 +1376,25 @@ async fn invocation_args(
         {
             let index = args.iter().position(|a| a == "-p").unwrap_or(0);
             args.splice(index..index, ["--effort".into(), level.into()]);
+        }
+    }
+    if codex_exec
+        && !config.args.iter().any(|a| a.contains("service_tier"))
+    {
+        if let Some(tier) = config
+            .service_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let index = args.iter().position(|a| a == "exec").unwrap() + 1;
+            args.splice(
+                index..index,
+                [
+                    "-c".into(),
+                    format!("service_tier={}", serde_json::to_string(tier).unwrap()),
+                ],
+            );
         }
     }
     if agy

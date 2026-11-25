@@ -10,6 +10,7 @@ import type {
   PipelineRun,
   ProviderHealth,
   Session,
+  SteerResult,
   WorkspaceChanges,
   WorkflowEvent,
 } from "./types";
@@ -19,6 +20,8 @@ export const desktop = isTauri();
 export const api = {
   openExternalLink: (target: string): Promise<void> =>
     invoke<void>("open_external_link", { target }),
+  revealInFolder: (target: string, workspacePath?: string): Promise<void> =>
+    invoke<void>("reveal_in_folder", { target, workspacePath }),
   pickWorkspaceDirectory: (initialDir?: string, title?: string) =>
     invoke<string | null>("pick_workspace_directory", { initialDir, title }),
   syncExternalProjects: (importNew: boolean): Promise<AppConfig> =>
@@ -39,6 +42,26 @@ export const api = {
     invoke<Session>("update_session_workspace", { sessionId, workspacePath }),
   cancelSessionRun: (sessionId: string): Promise<boolean> =>
     invoke("cancel_session_run", { sessionId }),
+  steerSessionMessage: (
+    sessionId: string,
+    content: string,
+    attachments: Attachment[],
+    interruptNow: boolean,
+  ): Promise<SteerResult> =>
+    invoke<SteerResult>("steer_session_message", {
+      sessionId,
+      content,
+      attachments,
+      interruptNow,
+    }),
+  promotePendingSteers: (sessionId: string, steerId?: string): Promise<boolean> =>
+    invoke<boolean>("promote_pending_steers", { sessionId, steerId }),
+  removePendingSteer: (sessionId: string, steerId: string): Promise<boolean> =>
+    invoke<boolean>("remove_pending_steer", { sessionId, steerId }),
+  writeClipboardText: (text: string): Promise<void> =>
+    invoke<void>("write_clipboard_text", { text }),
+  readClipboardText: (): Promise<string> =>
+    invoke<string>("read_clipboard_text"),
   compactSession: (sessionId: string): Promise<Session> =>
     invoke<Session>("compact_session", { sessionId }),
   getWorkspaceChanges: (workspacePath: string): Promise<WorkspaceChanges> =>

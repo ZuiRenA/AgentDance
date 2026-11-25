@@ -1,21 +1,31 @@
 import { formatDuration } from "./duration";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowUp,
+  Brain,
+  ClipboardPaste,
+  Copy,
+  CornerDownRight,
   Square,
   Check,
   ChevronDown,
+  ChevronRight,
   Monitor,
   Moon,
   Sun,
   FolderOpen,
   File as FileIcon,
   Image as ImageIcon,
+  ListEnd,
   Minimize2,
+  MoreHorizontal,
   Paperclip,
+  Quote,
+  Terminal,
   Users,
   X,
+  Zap,
   GitFork,
   PanelRight,
   MessageSquare,
@@ -27,17 +37,28 @@ import {
   Workflow,
 } from "lucide-react";
 import { LanguageContext, resolveLanguage, useTranslations } from "./i18n";
-import { addProject, projectForPath, shortPath } from "./projects";
+import {
+  addProject,
+  projectForPath,
+  removeProject,
+  shortPath,
+} from "./projects";
 import { api, desktop } from "./api";
 import { Health, Inspector, Pipelines, Settings } from "./components";
 import { names, ProviderMark } from "./ProviderMark";
 import type { Progress } from "./components";
-import { Markdown } from "./Markdown";
+import {
+  CopyButton,
+  copyTextToClipboard,
+  Markdown,
+  readTextFromClipboard,
+} from "./Markdown";
 import { providerKinds } from "./types";
 import type {
   AppConfig,
   ProviderModelCatalog,
   PendingAttachment,
+  PendingSteer,
   Bootstrap,
   Message,
   Provider,
@@ -69,27 +90,137 @@ const time = (value: string, language: string) =>
 const explain = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
-function LiveActivity({ content }: { content: string }) {
+type TraceSegment =
+  | { kind: "thought"; text: string }
+  | { kind: "tool"; text: string }
+  | { kind: "notice"; text: string; isError: boolean };
+
+function parseActivityTrace(content: string): {
+  segments: TraceSegment[];
+  hasThought: boolean;
+  toolCount: number;
+} {
+  const segments: TraceSegment[] = [];
+  let thoughtBuf: string[] = [];
+  let hasThought = false;
+  let toolCount = 0;
+
+  const flushThought = () => {
+    const joined = thoughtBuf.join("\n").trim();
+    if (joined) {
+      hasThought = true;
+      segments.push({ kind: "thought", text: joined });
+    }
+    thoughtBuf = [];
+  };
+
+  for (const raw of content.split(/\r?\n/)) {
+    const trimmed = raw.trim();
+    if (
+      trimmed.startsWith("> ") ||
+      trimmed.startsWith("Files: ") ||
+      trimmed.startsWith("MCP ")
+    ) {
+      flushThought();
+      toolCount++;
+      segments.push({
+        kind: "tool",
+        text: trimmed.startsWith("> ") ? trimmed.slice(2) : trimmed,
+      });
+    } else if (
+      trimmed.startsWith("Error:") ||
+      trimmed.startsWith("⚠") ||
+      trimmed.startsWith("↻")
+    ) {
+      flushThought();
+      segments.push({
+        kind: "notice",
+        text: trimmed,
+        isError: trimmed.startsWith("Error:") || trimmed.startsWith("⚠"),
+      });
+    } else {
+      thoughtBuf.push(raw);
+    }
+  }
+  flushThought();
+
+  return { segments, hasThought, toolCount };
+}
+
+function ActivityTrace({
+  content,
+  live = false,
+  defaultOpen = false,
+}: {
+  content: string;
+  live?: boolean;
+  defaultOpen?: boolean;
+}) {
   const t = useTranslations();
-  const trace = useRef<HTMLPreElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const parsed = useMemo(() => parseActivityTrace(content), [content]);
+
   useEffect(() => {
-    const panel = trace.current;
+    if (!live) return;
+    const panel = bodyRef.current;
     if (panel && follow.current) panel.scrollTop = panel.scrollHeight;
-  }, [content]);
+  }, [content, live]);
 
   return (
-    <details className="thinking live" open>
-      <summary>{t.liveActivity}</summary>
-      <pre
-        ref={trace}
+    <details className={"thinking" + (live ? " live" : "")} open={defaultOpen}>
+      <summary>
+        <span className="thinking-summary-main">
+          {parsed.hasThought ? (
+            <Brain size={13} className="thinking-icon" />
+          ) : (
+            <Terminal size={13} className="thinking-icon" />
+          )}
+          <span>{live ? t.liveActivity : t.thinking}</span>
+          {parsed.hasThought && (
+            <span className="thinking-pill">{t.chainOfThought}</span>
+          )}
+          {parsed.toolCount > 0 && (
+            <span className="thinking-pill">
+              {t.toolActivity} · {parsed.toolCount}
+            </span>
+          )}
+        </span>
+        <span
+          className="thinking-summary-actions"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <CopyButton text={content} compact />
+        </span>
+      </summary>
+      <div
+        ref={bodyRef}
+        className="thinking-body"
         onScroll={(event) => {
           const { scrollTop, clientHeight, scrollHeight } = event.currentTarget;
           follow.current = scrollHeight - clientHeight - scrollTop < 24;
         }}
       >
-        {content}
-      </pre>
+        {parsed.segments.map((seg, idx) =>
+          seg.kind === "thought" ? (
+            <div key={idx} className="activity-thought">
+              {seg.text}
+            </div>
+          ) : seg.kind === "tool" ? (
+            <div key={idx} className="activity-tool">
+              <Terminal size={11} />
+              <span>{seg.text}</span>
+            </div>
+          ) : (
+            <div
+              key={idx}
+              className={"activity-notice" + (seg.isError ? " is-error" : "")}
+            >
+              {seg.text}
+            </div>
+          ),
+        )}
+      </div>
     </details>
   );
 }
@@ -232,52 +363,137 @@ function SessionRow({
   );
 }
 
+function effortLabel(
+  t: ReturnType<typeof useTranslations>,
+  level: string | null,
+): string {
+  switch (level) {
+    case null:
+    case "":
+      return t.defaultEffort;
+    case "low":
+      return t.effortLow;
+    case "medium":
+      return t.effortMedium;
+    case "high":
+      return t.effortHigh;
+    case "xhigh":
+      return t.effortXhigh;
+    case "max":
+      return t.effortMax;
+    case "ultra":
+      return t.effortUltra;
+    default:
+      return level;
+  }
+}
+
+function speedTierLabel(
+  t: ReturnType<typeof useTranslations>,
+  tier: string | null | undefined,
+): string {
+  if (tier === "ultrafast") return t.speedUltrafast;
+  if (tier === "fast") return t.speedFast;
+  return t.speedStandard;
+}
+
 function AgentModelSwitcher({
+  provider,
   model,
   catalog,
   effort,
+  serviceTier,
   onEffort,
+  onServiceTier,
   onRefresh,
   disabled,
   onSelect,
 }: {
+  provider: Provider;
   model: string | null;
   catalog: ProviderModelCatalog;
   effort: string | null;
+  serviceTier?: string | null;
   onEffort: (effort: string | null) => Promise<void>;
+  onServiceTier?: (tier: string | null) => Promise<void>;
   onRefresh: () => Promise<void>;
   disabled: boolean;
   onSelect: (model: string | null) => Promise<void>;
 }) {
   const t = useTranslations();
   const [open, setOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [position, setPosition] = useState({ left: 12, bottom: 12 });
   const [custom, setCustom] = useState("");
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const track = useRef<HTMLDivElement>(null);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setModelsOpen(false);
+      setDragIndex(null);
+      return;
+    }
     const close = (event: PointerEvent) => {
       if (!root.current?.contains(event.target as Node)) setOpen(false);
     };
     document.addEventListener("pointerdown", close);
     return () => document.removeEventListener("pointerdown", close);
   }, [open]);
+
   const selectedOption = catalog.models.find(
     (option) => option.id === model || option.label === model,
   );
   const selectedId = selectedOption?.id ?? model;
   const selectedLabel = selectedOption?.label ?? model ?? t.defaultModel;
   const options = Array.from(
-    new Set([...(selectedId ? [selectedId] : []), ...catalog.models.map((m) => m.id)]),
+    new Set([
+      ...(selectedId ? [selectedId] : []),
+      ...catalog.models.map((m) => m.id),
+    ]),
   );
+  const stops: Array<string | null> = [
+    null,
+    ...new Set([
+      ...(selectedOption?.efforts.length
+        ? selectedOption.efforts
+        : catalog.default_efforts),
+      ...(effort ? [effort] : []),
+    ]),
+  ];
+  const committedIndex = Math.max(0, stops.indexOf(effort));
+  const activeIndex = dragIndex ?? committedIndex;
+  const displayEffort = stops[activeIndex] ?? null;
+  const maxIndex = Math.max(1, stops.length - 1);
+  const ratio = stops.length > 1 ? activeIndex / maxIndex : 0;
+  const activeTier = serviceTier ?? null;
+
+  function indexFromClientX(clientX: number): number {
+    const el = track.current;
+    if (!el || stops.length <= 1) return 0;
+    const rect = el.getBoundingClientRect();
+    const pad = 18;
+    const usable = Math.max(1, rect.width - pad * 2);
+    const clamped = Math.max(0, Math.min(1, (clientX - (rect.left + pad)) / usable));
+    return Math.round(clamped * maxIndex);
+  }
+
   function select(value: string | null) {
-    setOpen(false);
+    setModelsOpen(false);
     setCustom("");
-    trigger.current?.focus();
     void onSelect(value);
   }
+
+  function cycleSpeedTier() {
+    if (!onServiceTier || disabled) return;
+    const order: Array<string | null> = [null, "fast", "ultrafast"];
+    const next = order[(order.indexOf(activeTier) + 1) % order.length];
+    void onServiceTier(next);
+  }
+
   return (
     <div
       className="agent-model"
@@ -294,7 +510,7 @@ function AgentModelSwitcher({
         type="button"
         className="agent-model-trigger"
         disabled={disabled}
-        title={`${t.selectModel}: ${selectedLabel}`}
+        title={`${t.selectModel}: ${selectedLabel}${effort ? ` · ${effortLabel(t, effort)}` : ""}${activeTier ? ` · ${speedTierLabel(t, activeTier)}` : ""}`}
         aria-label={`${t.selectModel}: ${selectedLabel}`}
         aria-expanded={open}
         onClick={() => {
@@ -303,20 +519,29 @@ function AgentModelSwitcher({
             setPosition({
               left: Math.max(
                 12,
-                Math.min(window.innerWidth - 264, rect.right - 252),
+                Math.min(window.innerWidth - 292, rect.right - 280),
               ),
-              bottom: Math.max(12, window.innerHeight - rect.top + 5),
+              bottom: Math.max(12, window.innerHeight - rect.top + 6),
             });
           setOpen(!open);
         }}
       >
-        <span>{catalog.models.find((m) => m.id === model || m.label === model)?.label ?? model ?? t.defaultModel}</span>
-        {effort && <small className="agent-effort-tag">· {effort}</small>}
+        {provider === "codex" && activeTier && (
+          <Zap
+            size={10}
+            fill="currentColor"
+            className={"agent-speed-bolt tier-" + activeTier}
+          />
+        )}
+        <span>{selectedLabel}</span>
+        {effort && (
+          <small className="agent-effort-tag">· {effortLabel(t, effort)}</small>
+        )}
         <ChevronDown size={11} />
       </button>
       {open && (
         <div
-          className="agent-model-popover"
+          className="agent-model-popover codex-effort-popover"
           style={{
             position: "fixed",
             right: "auto",
@@ -326,81 +551,216 @@ function AgentModelSwitcher({
           role="group"
           aria-label={t.selectModel}
         >
-          <div className="agent-model-heading">{t.reasoningEffort}</div>
-          <div className="agent-effort-options">
-            {[
-              null,
-              ...new Set([
-                ...(catalog.models.find((m) => (m.id === model || m.label === model))?.efforts.length
-                  ? catalog.models.find((m) => (m.id === model || m.label === model))!.efforts
-                  : catalog.default_efforts),
-                ...(effort ? [effort] : []),
-              ]),
-            ].map((level) => (
+          <div className="effort-card-header">
+            <div className="effort-header-side">
+              {provider === "codex" && onServiceTier && (
+                <button
+                  type="button"
+                  className={
+                    "effort-speed-btn" +
+                    (activeTier ? " active tier-" + activeTier : "")
+                  }
+                  disabled={disabled}
+                  title={`${t.speedTier}: ${speedTierLabel(t, activeTier)}`}
+                  aria-label={`${t.speedTier}: ${speedTierLabel(t, activeTier)}`}
+                  onClick={cycleSpeedTier}
+                >
+                  <Zap
+                    size={16}
+                    fill={activeTier ? "currentColor" : "none"}
+                  />
+                </button>
+              )}
+            </div>
+            <div className="effort-header-center">
+              <strong className="effort-title">
+                {effortLabel(t, displayEffort)}
+              </strong>
               <button
                 type="button"
-                key={level ?? "default"}
-                disabled={disabled}
-                aria-pressed={level === effort}
-                onClick={() => void onEffort(level)}
+                className={"effort-model-toggle" + (modelsOpen ? " open" : "")}
+                aria-expanded={modelsOpen}
+                onClick={() => setModelsOpen((v) => !v)}
               >
-                {level ?? t.defaultEffort}
+                <span>{selectedLabel}</span>
+                <ChevronRight size={13} />
               </button>
-            ))}
-          </div>
-          <div className="agent-model-heading">
-            {t.model}
-            <button
-              type="button"
-              className="icon-button"
-              title={t.refreshModels}
-              aria-label={t.refreshModels}
-              disabled={refreshingModels}
-              onClick={async () => {
-                setRefreshingModels(true);
-                try {
-                  await onRefresh();
-                } finally {
-                  setRefreshingModels(false);
-                }
-              }}
-            >
-              <RefreshCw
-                size={13}
-                className={refreshingModels ? "spinning" : ""}
-              />
-            </button>
-          </div>
-          <div className="agent-model-options">
-            {[null, ...options].map((value) => (
+            </div>
+            <div className="effort-header-side effort-header-right">
               <button
                 type="button"
-                key={value ?? "default"}
-                aria-pressed={value === selectedId}
-                onClick={() => select(catalog.models.find((m) => m.id === value || m.label === value)?.id ?? value)}
+                className="icon-button effort-refresh-btn"
+                title={t.refreshModels}
+                aria-label={t.refreshModels}
+                disabled={refreshingModels}
+                onClick={async () => {
+                  setRefreshingModels(true);
+                  try {
+                    await onRefresh();
+                  } finally {
+                    setRefreshingModels(false);
+                  }
+                }}
               >
-                <span>{catalog.models.find((m) => m.id === value || m.label === value)?.label ?? value ?? t.defaultModel}</span>
-                {value === selectedId && <Check size={13} />}
+                <RefreshCw
+                  size={15}
+                  className={refreshingModels ? "spinning" : ""}
+                />
               </button>
-            ))}
+            </div>
           </div>
-          <form
-            onSubmit={(event) => {
+
+          <div
+            ref={track}
+            className="effort-slider"
+            role="slider"
+            tabIndex={disabled ? -1 : 0}
+            aria-label={t.reasoningEffort}
+            aria-valuemin={0}
+            aria-valuemax={maxIndex}
+            aria-valuenow={activeIndex}
+            aria-valuetext={effortLabel(t, displayEffort)}
+            onPointerDown={(event) => {
+              if (disabled) return;
               event.preventDefault();
-              if (custom.trim()) select(custom.trim());
+              event.currentTarget.setPointerCapture(event.pointerId);
+              setDragIndex(indexFromClientX(event.clientX));
+            }}
+            onPointerMove={(event) => {
+              if (dragIndex === null || disabled) return;
+              setDragIndex(indexFromClientX(event.clientX));
+            }}
+            onPointerUp={(event) => {
+              if (dragIndex === null) return;
+              const finalIdx = indexFromClientX(event.clientX);
+              setDragIndex(null);
+              const target = stops[finalIdx] ?? null;
+              if (target !== effort) void onEffort(target);
+            }}
+            onPointerCancel={() => setDragIndex(null)}
+            onKeyDown={(event) => {
+              if (disabled) return;
+              let nextIdx: number | null = null;
+              if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
+                nextIdx = Math.max(0, committedIndex - 1);
+              } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
+                nextIdx = Math.min(maxIndex, committedIndex + 1);
+              } else if (event.key === "Home") {
+                nextIdx = 0;
+              } else if (event.key === "End") {
+                nextIdx = maxIndex;
+              }
+              if (nextIdx !== null) {
+                event.preventDefault();
+                void onEffort(stops[nextIdx] ?? null);
+              }
             }}
           >
-            <input
-              autoFocus
-              value={custom}
-              onChange={(event) => setCustom(event.target.value)}
-              placeholder={t.customModelPlaceholder}
-              aria-label={t.customModelPlaceholder}
+            <div
+              className="effort-slider-fill"
+              style={{
+                width: `calc(18px + (100% - 36px) * ${ratio} + 18px)`,
+              }}
+            >
+              {activeIndex > 0 && (
+                <span className="effort-slider-sparkles" aria-hidden="true">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              )}
+            </div>
+            <div className="effort-slider-dots" aria-hidden="true">
+              {stops.map((stop, idx) => (
+                <span
+                  key={stop ?? "default"}
+                  className={
+                    "effort-slider-dot" + (idx <= activeIndex ? " filled" : "")
+                  }
+                />
+              ))}
+            </div>
+            <span
+              className="effort-slider-thumb"
+              style={{
+                left: `calc(18px + (100% - 36px) * ${ratio})`,
+              }}
             />
-            <button type="submit" disabled={!custom.trim() || disabled}>
-              {t.applyModel}
-            </button>
-          </form>
+          </div>
+
+          {provider === "codex" && onServiceTier && (
+            <div
+              className="effort-speed-pills"
+              role="group"
+              aria-label={t.speedTier}
+            >
+              {(
+                [
+                  [null, t.speedStandard],
+                  ["fast", t.speedFast],
+                  ["ultrafast", t.speedUltrafast],
+                ] as const
+              ).map(([tier, label]) => (
+                <button
+                  key={tier ?? "standard"}
+                  type="button"
+                  disabled={disabled}
+                  aria-pressed={activeTier === tier}
+                  className={tier ? "tier-" + tier : ""}
+                  onClick={() => void onServiceTier(tier)}
+                >
+                  {tier && <Zap size={11} fill="currentColor" />}
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {modelsOpen && (
+            <div className="effort-models-drawer">
+              <div className="agent-model-options">
+                {[null, ...options].map((value) => (
+                  <button
+                    type="button"
+                    key={value ?? "default"}
+                    aria-pressed={value === selectedId}
+                    onClick={() =>
+                      select(
+                        catalog.models.find(
+                          (m) => m.id === value || m.label === value,
+                        )?.id ?? value,
+                      )
+                    }
+                  >
+                    <span>
+                      {catalog.models.find(
+                        (m) => m.id === value || m.label === value,
+                      )?.label ??
+                        value ??
+                        t.defaultModel}
+                    </span>
+                    {value === selectedId && <Check size={13} />}
+                  </button>
+                ))}
+              </div>
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (custom.trim()) select(custom.trim());
+                }}
+              >
+                <input
+                  value={custom}
+                  onChange={(event) => setCustom(event.target.value)}
+                  placeholder={t.customModelPlaceholder}
+                  aria-label={t.customModelPlaceholder}
+                />
+                <button type="submit" disabled={!custom.trim() || disabled}>
+                  {t.applyModel}
+                </button>
+              </form>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -416,6 +776,36 @@ function readAttachment(file: File): Promise<string> {
   });
 }
 
+function extractLikelyFilePath(raw: string): string | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^['"`(（\[]+|['"`.,;:)）\]]+$/g, "")
+    .trim();
+  if (!cleaned || cleaned.length > 512 || /[\r\n]/.test(cleaned)) return null;
+  if (/^https?:\/\/|^codex:\/\//i.test(cleaned)) return null;
+  if (cleaned.startsWith("file://") || cleaned.startsWith("~/")) return cleaned;
+  if (cleaned.startsWith("/") && cleaned.length > 2) return cleaned;
+  if (/\s/.test(cleaned)) return null;
+  if (
+    cleaned.startsWith("./") ||
+    cleaned.startsWith("../") ||
+    (/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.@-]+)+(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?$/.test(
+      cleaned,
+    ) &&
+      !cleaned.startsWith("//"))
+  ) {
+    return cleaned;
+  }
+  if (
+    /^[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|rs|kt|kts|java|py|go|swift|c|cc|cpp|h|hpp|css|scss|html|json|toml|yaml|yml|md|txt|sh|zsh|xml|gradle|properties|sql|vue|svelte|rb|php|proto|lock)(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?$/i.test(
+      cleaned,
+    )
+  ) {
+    return cleaned;
+  }
+  return null;
+}
+
 function AttachmentChip({
   attachment,
   onRemove,
@@ -426,7 +816,11 @@ function AttachmentChip({
   const t = useTranslations();
   const [previewFailed, setPreviewFailed] = useState(false);
   return (
-    <span className="attachment-chip" title={attachment.path}>
+    <span
+      className="attachment-chip"
+      data-file-path={attachment.path}
+      title={attachment.path}
+    >
       {attachment.preview_url && !previewFailed ? (
         <img
           src={attachment.preview_url}
@@ -452,13 +846,20 @@ function AttachmentChip({
   );
 }
 
-function MessageCard({ message }: { message: Message }) {
+function MessageCard({
+  message,
+  onInsert,
+}: {
+  message: Message;
+  onInsert: (text: string, quote?: boolean) => void;
+}) {
   const t = useTranslations();
   const language = useContext(LanguageContext);
   const provider =
     typeof message.author === "object" ? message.author.agent : null;
   return (
     <article
+      data-message-id={message.id}
       className={
         "message " +
         (provider ?? message.author) +
@@ -498,12 +899,30 @@ function MessageCard({ message }: { message: Message }) {
         {message.latency_ms !== null && (
           <span className="latency">{formatDuration(message.latency_ms)}</span>
         )}
+        {message.content.trim() && (
+          <span className="message-actions">
+            <CopyButton
+              text={message.content}
+              title={t.copyMessage}
+              compact
+            />
+            <button
+              type="button"
+              className="copy compact"
+              title={t.quoteToInput}
+              aria-label={t.quoteToInput}
+              onClick={() => onInsert(message.content, true)}
+            >
+              <Quote size={13} />
+            </button>
+          </span>
+        )}
       </header>
       {message.thinking && (
-        <details className="thinking" open={!message.content.trim()}>
-          <summary>{t.thinking}</summary>
-          <pre>{message.thinking}</pre>
-        </details>
+        <ActivityTrace
+          content={message.thinking}
+          defaultOpen={!message.content.trim()}
+        />
       )}
       {message.content.trim() ? (
         <Markdown content={message.content} />
@@ -576,12 +995,32 @@ function Studio({
   const [activeId, setActiveId] = useState("");
   const [view, setView] = useState<"board" | "pipelines">("board");
   const [inspector, setInspector] = useState(true);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem("agentdance:inspector-width"));
+      if (Number.isFinite(saved) && saved >= 300 && saved <= 1100) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 420;
+  });
   const [settings, setSettings] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [runningSessions, setRunningSessions] = useState<
     Record<string, Operation>
   >({});
   const runningRef = useRef<Record<string, Operation>>({});
+  const [pendingSteers, setPendingSteers] = useState<
+    Record<string, PendingSteer[]>
+  >({});
+  const [steerMenuId, setSteerMenuId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    selection: string;
+    messageText: string | null;
+    filePath: string | null;
+  } | null>(null);
   const [error, setError] = useState("");
   const [streams, setStreams] = useState<Record<string, Stream[]>>({});
   const [progress, setProgress] = useState<Record<string, Progress>>({});
@@ -609,11 +1048,16 @@ function Studio({
   const config = bootstrap?.config;
   const [projectOpen, setProjectOpen] = useState(false);
   const [renamingProject, setRenamingProject] = useState<string | null>(null);
+  const [deletingProject, setDeletingProject] = useState<string | null>(null);
   const [projectName, setProjectName] = useState("");
   const [syncingProjects, setSyncingProjects] = useState(false);
   const projectSwitcher = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!projectOpen) return;
+    if (!projectOpen) {
+      setDeletingProject(null);
+      setRenamingProject(null);
+      return;
+    }
     function dismiss(event: PointerEvent) {
       if (
         event.target instanceof Node &&
@@ -650,7 +1094,112 @@ function Studio({
         (runningByProject[session.workspace_path] ?? 0) + 1;
   }
   const activeStreams = streams[activeId];
+  const activePendingSteers = pendingSteers[activeId] ?? [];
   const activeProgress = progress[activeId];
+
+  useEffect(() => {
+    if (!steerMenuId) return;
+    const dismiss = () => setSteerMenuId(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSteerMenuId(null);
+    };
+    window.addEventListener("pointerdown", dismiss);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [steerMenuId]);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const dismiss = () => setContextMenu(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("pointerdown", dismiss);
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      window.removeEventListener("pointerdown", dismiss);
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [contextMenu]);
+
+  function startInspectorResize(event: React.PointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = inspectorWidth;
+    document.body.classList.add("resizing-inspector");
+    const onMove = (moveEvent: PointerEvent) => {
+      const max = Math.max(460, Math.floor(window.innerWidth * 0.72));
+      const next = Math.max(300, Math.min(max, startWidth + (startX - moveEvent.clientX)));
+      setInspectorWidth(next);
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      document.body.classList.remove("resizing-inspector");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const max = Math.max(460, Math.floor(window.innerWidth * 0.72));
+      const finalWidth = Math.max(
+        300,
+        Math.min(max, startWidth + (startX - upEvent.clientX)),
+      );
+      try {
+        localStorage.setItem("agentdance:inspector-width", String(finalWidth));
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function resetInspectorWidth() {
+    setInspectorWidth(420);
+    try {
+      localStorage.setItem("agentdance:inspector-width", "420");
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function insertIntoComposer(text: string, quote = false) {
+    if (!active) return;
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    const formatted = quote
+      ? cleaned
+          .split(/\r?\n/)
+          .map((line) => `> ${line}`)
+          .join("\n") + "\n\n"
+      : text;
+    const field = composer.current;
+    setDraftsBySession((current) => {
+      const existing = current[active.id] ?? "";
+      if (field && document.activeElement === field) {
+        const start = field.selectionStart;
+        const end = field.selectionEnd;
+        return {
+          ...current,
+          [active.id]: existing.slice(0, start) + formatted + existing.slice(end),
+        };
+      }
+      const sep = existing && !existing.endsWith("\n") && !existing.endsWith(" ") ? "\n" : "";
+      return {
+        ...current,
+        [active.id]: existing + sep + formatted,
+      };
+    });
+    requestAnimationFrame(() => {
+      const el = composer.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    });
+  }
   const [now, setNow] = useState(Date.now);
   const ticking = Boolean(
     activeStreams?.length || activeProgress?.status === "running",
@@ -710,6 +1259,13 @@ function Studio({
                 : session,
             ),
           );
+          return;
+        }
+        if (event.type === "steer_queue_updated") {
+          setPendingSteers((current) => ({
+            ...current,
+            [sessionId]: event.pending,
+          }));
           return;
         }
         if (event.type === "message_added" || event.type === "artifact_added") {
@@ -1053,27 +1609,18 @@ function Studio({
     });
   }
 
-  function send() {
-    const content = draft.trim();
-    if (
-      !active ||
-      (!content && !pendingAttachments.length) ||
-      runningRef.current[active.id] ||
-      attachmentJob.current
-    )
-      return;
-    const sessionId = active.id;
-    follow.current = true;
-    setDraft("");
-    setCaret(null);
-    setAttachmentsBySession((current) => ({ ...current, [sessionId]: [] }));
+  function startBoardTurn(
+    sessionId: string,
+    content: string,
+    attachmentsToSend: PendingAttachment[],
+  ) {
     void runSession({ sessionId }, async () => {
       try {
         putSession(
           await api.postBoardMessage(
             sessionId,
             content,
-            pendingAttachments.map(
+            attachmentsToSend.map(
               ({ preview_url: _preview, ...attachment }) => attachment,
             ),
           ),
@@ -1084,18 +1631,64 @@ function Studio({
           putSession(session);
           const posted = session.messages.some((message) =>
             message.attachments?.some((file) =>
-              pendingAttachments.some(
+              attachmentsToSend.some(
                 (attachment) => attachment.id === file.id,
               ),
             ),
           );
-          if (!posted) addAttachments(sessionId, pendingAttachments);
+          if (!posted) addAttachments(sessionId, attachmentsToSend);
         }
         throw error;
       } finally {
         setStreams((current) => ({ ...current, [sessionId]: [] }));
+        setPendingSteers((current) => ({ ...current, [sessionId]: [] }));
       }
     });
+  }
+
+  function send(interruptNow = false) {
+    const content = draft.trim();
+    if (
+      !active ||
+      (!content && !pendingAttachments.length) ||
+      attachmentJob.current
+    )
+      return;
+    const sessionId = active.id;
+    const attachmentsToSend = pendingAttachments;
+    follow.current = true;
+    setDraft("");
+    setCaret(null);
+    setAttachmentsBySession((current) => ({ ...current, [sessionId]: [] }));
+
+    if (runningRef.current[sessionId]) {
+      void change(async () => {
+        try {
+          const result = await api.steerSessionMessage(
+            sessionId,
+            content,
+            attachmentsToSend.map(
+              ({ preview_url: _preview, ...attachment }) => attachment,
+            ),
+            interruptNow,
+          );
+          if (result.status === "not_running") {
+            startBoardTurn(sessionId, content, attachmentsToSend);
+          }
+        } catch (error) {
+          setDraftsBySession((current) => ({
+            ...current,
+            [sessionId]: current[sessionId] ? current[sessionId] : content,
+          }));
+          if (attachmentsToSend.length)
+            addAttachments(sessionId, attachmentsToSend);
+          throw error;
+        }
+      });
+      return;
+    }
+
+    startBoardTurn(sessionId, content, attachmentsToSend);
   }
 
   function runPipeline() {
@@ -1380,7 +1973,16 @@ function Studio({
           </button>
         </div>
       </header>
-      <div className={"studio " + (inspector ? "with-inspector" : "")}>
+      <div
+        className={"studio " + (inspector ? "with-inspector" : "")}
+        style={
+          inspector
+            ? ({
+                "--inspector-width": `${inspectorWidth}px`,
+              } as React.CSSProperties)
+            : undefined
+        }
+      >
         <aside className="sidebar" aria-label={t.sidebar}>
           {config && (
             <div className="project-switcher" ref={projectSwitcher}>
@@ -1497,20 +2099,73 @@ function Studio({
                           Codex
                         </span>
                       )}
-                      {item && (
-                        <button
-                          className="project-rename-button"
-                          type="button"
-                          title={t.renameProject}
-                          aria-label={t.renameProject}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setRenamingProject(item.id);
-                            setProjectName(item.name);
-                          }}
+                      {item && deletingProject === item.id ? (
+                        <div
+                          className="session-confirm project-confirm"
+                          onClick={(event) => event.stopPropagation()}
                         >
-                          <Pencil size={13} />
-                        </button>
+                          <button
+                            type="button"
+                            className="confirm-delete"
+                            disabled={
+                              config.workspaces.length <= 1 ||
+                              (runningByProject[item.path] ?? 0) > 0
+                            }
+                            onClick={() => {
+                              setDeletingProject(null);
+                              void change(() =>
+                                persistConfig(removeProject(config, item.id)),
+                              );
+                            }}
+                          >
+                            {t.confirmDeleteAction}
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-button"
+                            title={t.cancelDelete}
+                            aria-label={t.cancelDelete}
+                            onClick={() => setDeletingProject(null)}
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      ) : (
+                        item && (
+                          <>
+                            <button
+                              className="project-rename-button"
+                              type="button"
+                              title={t.renameProject}
+                              aria-label={t.renameProject}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setDeletingProject(null);
+                                setRenamingProject(item.id);
+                                setProjectName(item.name);
+                              }}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                            <button
+                              className="project-delete-button"
+                              type="button"
+                              title={t.removeProject}
+                              aria-label={t.removeProject + " · " + item.name}
+                              disabled={
+                                config.workspaces.length <= 1 ||
+                                (runningByProject[item.path] ?? 0) > 0
+                              }
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setRenamingProject(null);
+                                setDeletingProject(item.id);
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </>
+                        )
                       )}
                     </div>
                   ))}
@@ -1620,6 +2275,7 @@ function Studio({
                   </span>
                   <Health health={provider} />
                   <AgentModelSwitcher
+                    provider={provider.provider}
                     disabled={false}
                     model={
                       bootstrap.config.providers[provider.provider]?.model ??
@@ -1634,6 +2290,31 @@ function Studio({
                     effort={
                       bootstrap.config.providers[provider.provider]
                         ?.reasoning_effort ?? null
+                    }
+                    serviceTier={
+                      bootstrap.config.providers[provider.provider]
+                        ?.service_tier ?? null
+                    }
+                    onServiceTier={
+                      provider.provider === "codex"
+                        ? (service_tier) =>
+                            change(async () => {
+                              const config = bootstrap.config;
+                              const current =
+                                config.providers[provider.provider];
+                              if (current)
+                                await persistConfig({
+                                  ...config,
+                                  providers: {
+                                    ...config.providers,
+                                    [provider.provider]: {
+                                      ...current,
+                                      service_tier,
+                                    },
+                                  },
+                                });
+                            })
+                        : undefined
                     }
                     onRefresh={() =>
                       change(async () => {
@@ -1718,6 +2399,81 @@ function Studio({
                   follow.current =
                     pane.scrollHeight - pane.scrollTop - pane.clientHeight < 96;
                 }}
+                onClick={(event) => {
+                  if (!event.metaKey && !event.ctrlKey) return;
+                  const target = event.target as HTMLElement | null;
+                  if (!target) return;
+                  const fileEl = target.closest<HTMLElement>("[data-file-path]");
+                  const directPath = fileEl?.dataset.filePath;
+                  if (directPath) {
+                    event.preventDefault();
+                    void api
+                      .revealInFolder(directPath, active?.workspace_path)
+                      .catch((error) => setError(explain(error)));
+                    return;
+                  }
+                  const codeEl = target.closest<HTMLElement>("code");
+                  const codePath = codeEl?.textContent
+                    ? extractLikelyFilePath(codeEl.textContent)
+                    : null;
+                  if (codePath) {
+                    event.preventDefault();
+                    void api
+                      .revealInFolder(codePath, active?.workspace_path)
+                      .catch((error) => setError(explain(error)));
+                    return;
+                  }
+                  const selPath = extractLikelyFilePath(
+                    window.getSelection()?.toString() ?? "",
+                  );
+                  if (selPath) {
+                    event.preventDefault();
+                    void api
+                      .revealInFolder(selPath, active?.workspace_path)
+                      .catch((error) => setError(explain(error)));
+                  }
+                }}
+                onContextMenu={(event) => {
+                  const selection = window.getSelection()?.toString() ?? "";
+                  const target = event.target as HTMLElement | null;
+                  const article = target?.closest<HTMLElement>(
+                    "article[data-message-id]",
+                  );
+                  const msgId = article?.dataset.messageId;
+                  const msg = active?.messages.find((m) => m.id === msgId);
+                  const messageText = msg?.content.trim() ? msg.content : null;
+                  const fileEl = target?.closest<HTMLElement>(
+                    "[data-file-path]",
+                  );
+                  const codeEl = target?.closest<HTMLElement>("code");
+                  const filePath =
+                    fileEl?.dataset.filePath ??
+                    extractLikelyFilePath(selection) ??
+                    (codeEl?.textContent
+                      ? extractLikelyFilePath(codeEl.textContent)
+                      : null);
+                  if (!selection.trim() && !messageText && !filePath && !active)
+                    return;
+                  event.preventDefault();
+                  setContextMenu({
+                    x: Math.min(event.clientX, window.innerWidth - 220),
+                    y: Math.min(event.clientY, window.innerHeight - 260),
+                    selection,
+                    messageText,
+                    filePath,
+                  });
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    (event.metaKey || event.ctrlKey) &&
+                    event.key.toLowerCase() === "c"
+                  ) {
+                    const selected = window.getSelection()?.toString();
+                    if (selected) {
+                      void copyTextToClipboard(selected);
+                    }
+                  }
+                }}
               >
                 {active?.messages.length || activeStreams?.length ? (
                   <div
@@ -1725,7 +2481,11 @@ function Studio({
                     aria-label={t.conversation}
                   >
                     {active?.messages.map((message) => (
-                      <MessageCard key={message.id} message={message} />
+                      <MessageCard
+                        key={message.id}
+                        message={message}
+                        onInsert={insertIntoComposer}
+                      />
                     ))}
                     {activeStreams?.map((stream) => (
                       <article
@@ -1748,7 +2508,11 @@ function Studio({
                           </span>
                         </header>
                         {stream.thinking.trim() && (
-                          <LiveActivity content={stream.thinking} />
+                          <ActivityTrace
+                            content={stream.thinking}
+                            live
+                            defaultOpen
+                          />
                         )}
                         {stream.text ? (
                           <Markdown content={stream.text} />
@@ -1813,276 +2577,415 @@ function Studio({
                 )}
               </div>
               <div className="composer-wrap">
-                <form
-                  className="composer content-width"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    send();
-                  }}
-                  onDragOver={(event) => {
-                    if (!event.dataTransfer.types.includes("Files")) return;
-                    event.preventDefault();
-                    event.dataTransfer.dropEffect =
-                      active && !attachmentBusy ? "copy" : "none";
-                  }}
-                  onDrop={(event) => {
-                    if (!event.dataTransfer.files.length) return;
-                    event.preventDefault();
-                    attachFiles(Array.from(event.dataTransfer.files));
-                  }}
-                >
-                  {mentionCandidates.length > 0 && (
+                <div className="composer-shell content-width">
+                  {activePendingSteers.length > 0 && (
                     <div
-                      className="mention-popover"
-                      id="composer-mentions"
-                      role="listbox"
-                      aria-label={t.mention}
+                      className="steer-tray"
+                      role="region"
+                      aria-label={t.queuedGuidance}
                     >
-                      {mentionCandidates.map(({ tag, label }, index) => (
-                        <button
-                          className="mention-option"
-                          id={`composer-mention-${tag}`}
-                          key={tag}
-                          role="option"
-                          aria-selected={index === highlightedMention}
-                          type="button"
-                          tabIndex={-1}
-                          onPointerDown={(event) => event.preventDefault()}
-                          onClick={() => mention(tag, true)}
-                        >
-                          {tag === "all" ? (
-                            <span className="provider-mark">
-                              <Users size={15} />
-                            </span>
-                          ) : (
-                            <ProviderMark provider={tag} />
-                          )}
-                          <strong>@{tag}</strong>
-                          <span>{label}</span>
-                        </button>
+                      {activePendingSteers.map((item) => (
+                        <div key={item.id} className="steer-tray-row">
+                          <ListEnd size={14} className="steer-tray-icon" />
+                          <span className="steer-tray-text" title={item.content}>
+                            {item.content ||
+                              `(${item.attachments?.length ?? 0} files)`}
+                          </span>
+                          <div className="steer-tray-actions">
+                            <button
+                              type="button"
+                              className="steer-tray-action"
+                              title={t.steerNowShortcut}
+                              onClick={() => {
+                                setSteerMenuId(null);
+                                if (activeId)
+                                  void api
+                                    .promotePendingSteers(activeId, item.id)
+                                    .catch((error) => setError(explain(error)));
+                              }}
+                            >
+                              <CornerDownRight size={13} /> {t.steerNow}
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-button steer-tray-btn"
+                              title={t.removeQueued}
+                              aria-label={t.removeQueued}
+                              onClick={() => {
+                                setSteerMenuId(null);
+                                if (activeId)
+                                  void api
+                                    .removePendingSteer(activeId, item.id)
+                                    .catch((error) => setError(explain(error)));
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                            <div
+                              className="steer-more-wrap"
+                              onPointerDown={(event) => event.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                className="icon-button steer-tray-btn"
+                                title={t.moreActions}
+                                aria-label={t.moreActions}
+                                aria-expanded={steerMenuId === item.id}
+                                onClick={() =>
+                                  setSteerMenuId((cur) =>
+                                    cur === item.id ? null : item.id,
+                                  )
+                                }
+                              >
+                                <MoreHorizontal size={14} />
+                              </button>
+                              {steerMenuId === item.id && (
+                                <div className="steer-more-menu" role="menu">
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setSteerMenuId(null);
+                                      if (activeId) {
+                                        void api
+                                          .removePendingSteer(activeId, item.id)
+                                          .catch(() => {});
+                                      }
+                                      if (item.content) {
+                                        insertIntoComposer(item.content, false);
+                                      }
+                                    }}
+                                  >
+                                    <Pencil size={13} /> {t.editQueued}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={() => {
+                                      setSteerMenuId(null);
+                                      if (item.content) {
+                                        void copyTextToClipboard(item.content);
+                                      }
+                                    }}
+                                  >
+                                    <Copy size={13} /> {t.copy}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
                       ))}
                     </div>
                   )}
-                  {pendingAttachments.length > 0 && (
-                    <div className="attachment-list composer-attachments">
-                      {pendingAttachments.map((attachment) => (
-                        <AttachmentChip
-                          key={attachment.id}
-                          attachment={attachment}
-                          onRemove={() =>
-                            setAttachmentsBySession((current) => ({
-                              ...current,
-                              [activeId]: (current[activeId] ?? []).filter(
-                                (file) => file.id !== attachment.id,
-                              ),
-                            }))
-                          }
-                        />
-                      ))}
-                    </div>
-                  )}
-                  <textarea
-                    ref={composer}
-                    aria-label={t.boardMessage}
-                    aria-autocomplete="list"
-                    aria-controls={
-                      mentionCandidates.length ? "composer-mentions" : undefined
-                    }
-                    aria-activedescendant={
-                      mentionCandidates.length
-                        ? `composer-mention-${mentionCandidates[highlightedMention].tag}`
-                        : undefined
-                    }
-                    rows={3}
-                    disabled={!active}
-                    value={draft}
-                    placeholder={t.composerPlaceholder}
-                    onBlur={() => setCaret(null)}
-                    onSelect={(event) => {
-                      const { selectionStart, selectionEnd } =
-                        event.currentTarget;
-                      const position =
-                        selectionStart === selectionEnd ? selectionStart : null;
-                      if (caret !== position) {
-                        setCaret(position);
+                  <form
+                    className="composer"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      send(false);
+                    }}
+                    onDragOver={(event) => {
+                      if (!event.dataTransfer.types.includes("Files")) return;
+                      event.preventDefault();
+                      event.dataTransfer.dropEffect =
+                        active && !attachmentBusy ? "copy" : "none";
+                    }}
+                    onDrop={(event) => {
+                      if (!event.dataTransfer.files.length) return;
+                      event.preventDefault();
+                      attachFiles(Array.from(event.dataTransfer.files));
+                    }}
+                  >
+                    {mentionCandidates.length > 0 && (
+                      <div
+                        className="mention-popover"
+                        id="composer-mentions"
+                        role="listbox"
+                        aria-label={t.mention}
+                      >
+                        {mentionCandidates.map(({ tag, label }, index) => (
+                          <button
+                            className="mention-option"
+                            id={`composer-mention-${tag}`}
+                            key={tag}
+                            role="option"
+                            aria-selected={index === highlightedMention}
+                            type="button"
+                            tabIndex={-1}
+                            onPointerDown={(event) => event.preventDefault()}
+                            onClick={() => mention(tag, true)}
+                          >
+                            {tag === "all" ? (
+                              <span className="provider-mark">
+                                <Users size={15} />
+                              </span>
+                            ) : (
+                              <ProviderMark provider={tag} />
+                            )}
+                            <strong>@{tag}</strong>
+                            <span>{label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {pendingAttachments.length > 0 && (
+                      <div className="attachment-list composer-attachments">
+                        {pendingAttachments.map((attachment) => (
+                          <AttachmentChip
+                            key={attachment.id}
+                            attachment={attachment}
+                            onRemove={() =>
+                              setAttachmentsBySession((current) => ({
+                                ...current,
+                                [activeId]: (current[activeId] ?? []).filter(
+                                  (file) => file.id !== attachment.id,
+                                ),
+                              }))
+                            }
+                          />
+                        ))}
+                      </div>
+                    )}
+                    <textarea
+                      ref={composer}
+                      aria-label={t.boardMessage}
+                      aria-autocomplete="list"
+                      aria-controls={
+                        mentionCandidates.length
+                          ? "composer-mentions"
+                          : undefined
+                      }
+                      aria-activedescendant={
+                        mentionCandidates.length
+                          ? `composer-mention-${mentionCandidates[highlightedMention].tag}`
+                          : undefined
+                      }
+                      rows={3}
+                      disabled={!active}
+                      value={draft}
+                      placeholder={
+                        activeRunning
+                          ? t.steerPlaceholder
+                          : t.composerPlaceholder
+                      }
+                      onBlur={() => setCaret(null)}
+                      onSelect={(event) => {
+                        const { selectionStart, selectionEnd } =
+                          event.currentTarget;
+                        const position =
+                          selectionStart === selectionEnd
+                            ? selectionStart
+                            : null;
+                        if (caret !== position) {
+                          setCaret(position);
+                          setDismissedMention(false);
+                          setMentionIndex(0);
+                        }
+                      }}
+                      onChange={(event) => {
+                        setDraft(event.target.value);
+                        setCaret(event.target.selectionStart);
                         setDismissedMention(false);
                         setMentionIndex(0);
-                      }
-                    }}
-                    onChange={(event) => {
-                      setDraft(event.target.value);
-                      setCaret(event.target.selectionStart);
-                      setDismissedMention(false);
-                      setMentionIndex(0);
-                    }}
-                    onPaste={(event) => {
-                      const files = Array.from(event.clipboardData.files);
-                      if (!files.length) {
-                        for (const item of event.clipboardData.items) {
-                          if (
-                            item.kind !== "file" ||
-                            !item.type.startsWith("image/")
-                          )
-                            continue;
-                          const file = item.getAsFile();
-                          if (file) files.push(file);
-                        }
-                      }
-                      if (!files.length) return;
-                      event.preventDefault();
-                      attachFiles(files);
-                    }}
-                    onKeyDown={(event) => {
-                      if (
-                        event.nativeEvent.isComposing ||
-                        event.keyCode === 229
-                      )
-                        return;
-                      const plain =
-                        !event.shiftKey &&
-                        !event.ctrlKey &&
-                        !event.metaKey &&
-                        !event.altKey;
-                      if (mentionCandidates.length && plain) {
-                        switch (event.key) {
-                          case "ArrowDown":
-                          case "ArrowUp": {
-                            event.preventDefault();
-                            const count = mentionCandidates.length;
-                            setMentionIndex(
-                              (highlightedMention +
-                                (event.key === "ArrowDown" ? 1 : count - 1)) %
-                                count,
-                            );
-                            return;
+                      }}
+                      onPaste={(event) => {
+                        const files = Array.from(event.clipboardData.files);
+                        if (!files.length) {
+                          for (const item of event.clipboardData.items) {
+                            if (
+                              item.kind !== "file" ||
+                              !item.type.startsWith("image/")
+                            )
+                              continue;
+                            const file = item.getAsFile();
+                            if (file) files.push(file);
                           }
-                          case "Enter":
-                          case "Tab":
-                            event.preventDefault();
-                            mention(
-                              mentionCandidates[highlightedMention].tag,
-                              true,
-                            );
-                            return;
-                          case "Escape":
-                            event.preventDefault();
-                            setDismissedMention(true);
-                            return;
                         }
-                      }
-                      if (event.key === "Enter" && plain) {
+                        if (!files.length) return;
                         event.preventDefault();
-                        send();
-                      }
-                    }}
-                  />
-                  <div className="composer-toolbar">
-                    <div className="mentions" aria-label={t.mention}>
-                      <select
-                        aria-label={language === "zh" ? "主控" : "Lead"}
-                        value={effectiveLead ?? ""}
-                        onChange={(event) => {
-                          if (bootstrap)
-                            void saveConfig({
-                              ...bootstrap.config,
-                              lead_provider: event.target.value as Provider,
-                            });
-                        }}
-                      >
-                        {enabledProviders.map((p) => (
-                          <option key={p} value={p}>
-                            {language === "zh" ? "主控" : "Lead"}: {names[p]}
-                          </option>
-                        ))}
-                      </select>
-                      {[
-                        ...enabledProviders,
-                        ...(enabledProviders.length >= 2 ? ["all"] : []),
-                      ].map((tag) => (
-                        <button
-                          type="button"
-                          className={tag}
-                          key={tag}
-                          disabled={!active}
-                          onClick={() => mention(tag)}
+                        attachFiles(files);
+                      }}
+                      onKeyDown={(event) => {
+                        if (
+                          event.nativeEvent.isComposing ||
+                          event.keyCode === 229
+                        )
+                          return;
+                        const plain =
+                          !event.shiftKey &&
+                          !event.ctrlKey &&
+                          !event.metaKey &&
+                          !event.altKey;
+                        if (mentionCandidates.length && plain) {
+                          switch (event.key) {
+                            case "ArrowDown":
+                            case "ArrowUp": {
+                              event.preventDefault();
+                              const count = mentionCandidates.length;
+                              setMentionIndex(
+                                (highlightedMention +
+                                  (event.key === "ArrowDown" ? 1 : count - 1)) %
+                                  count,
+                              );
+                              return;
+                            }
+                            case "Enter":
+                            case "Tab":
+                              event.preventDefault();
+                              mention(
+                                mentionCandidates[highlightedMention].tag,
+                                true,
+                              );
+                              return;
+                            case "Escape":
+                              event.preventDefault();
+                              setDismissedMention(true);
+                              return;
+                          }
+                        }
+                        if (event.key === "Enter" && plain) {
+                          event.preventDefault();
+                          send(false);
+                          return;
+                        }
+                        if (
+                          event.key === "Enter" &&
+                          (event.metaKey || event.ctrlKey) &&
+                          !event.shiftKey &&
+                          !event.altKey
+                        ) {
+                          event.preventDefault();
+                          send(activeRunning);
+                        }
+                      }}
+                    />
+                    <div className="composer-toolbar">
+                      <div className="mentions" aria-label={t.mention}>
+                        <select
+                          aria-label={language === "zh" ? "主控" : "Lead"}
+                          value={effectiveLead ?? ""}
+                          onChange={(event) => {
+                            if (bootstrap)
+                              void saveConfig({
+                                ...bootstrap.config,
+                                lead_provider: event.target.value as Provider,
+                              });
+                          }}
                         >
-                          @{tag}
-                        </button>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      className="attach-button"
-                      disabled={!active || attachmentBusy}
-                      title={t.attachFiles}
-                      aria-label={t.attachFiles}
-                      onClick={pickAttachments}
-                    >
-                      <Paperclip size={16} />
-                    </button>
-                    {active && (
+                          {enabledProviders.map((p) => (
+                            <option key={p} value={p}>
+                              {language === "zh" ? "主控" : "Lead"}: {names[p]}
+                            </option>
+                          ))}
+                        </select>
+                        {[
+                          ...enabledProviders,
+                          ...(enabledProviders.length >= 2 ? ["all"] : []),
+                        ].map((tag) => (
+                          <button
+                            type="button"
+                            className={tag}
+                            key={tag}
+                            disabled={!active}
+                            onClick={() => mention(tag)}
+                          >
+                            @{tag}
+                          </button>
+                        ))}
+                      </div>
                       <button
                         type="button"
                         className="attach-button"
-                        disabled={
-                          activeRunning ||
-                          (!active.messages.length &&
-                            !Object.keys(active.provider_threads ?? {}).length)
-                        }
-                        title={
-                          activeRunning ? t.compacting : t.compactContext
-                        }
-                        aria-label={t.compactContext}
-                        onClick={compactActiveSession}
+                        disabled={!active || attachmentBusy}
+                        title={t.attachFiles}
+                        aria-label={t.attachFiles}
+                        onClick={pickAttachments}
                       >
-                        <Minimize2 size={15} />
+                        <Paperclip size={16} />
                       </button>
-                    )}
-                    {active && (
-                      <button
-                        type="button"
-                        className="workspace-chip"
-                        title={active.workspace_path}
-                        aria-label={
-                          t.sessionWorkspace + " · " + active.workspace_path
-                        }
-                        onClick={() => browseSessionWorkspace(active)}
-                      >
-                        <FolderOpen size={15} />{" "}
-                        <span>
-                          {active.workspace_path
-                            .split(/[\\/]+/)
-                            .filter(Boolean)
-                            .pop() ?? active.workspace_path}
-                        </span>
-                      </button>
-                    )}
-                    {activeRunning && (
-                      <button
-                        type="button"
-                        className="stop-button"
-                        title={t.stop}
-                        aria-label={t.stop}
-                        onClick={cancelActiveRun}
-                      >
-                        <Square size={14} fill="currentColor" /> {t.stop}
-                      </button>
-                    )}
-                    <button
-                      className="primary send"
-                      disabled={
-                        !active ||
-                        activeRunning ||
-                        attachmentBusy ||
-                        (!draft.trim() && !pendingAttachments.length)
-                      }
-                      title={t.sendShortcut}
-                      aria-label={t.send}
-                    >
-                      <ArrowUp size={16} /> <kbd>↵</kbd>
-                    </button>
-                  </div>
-                </form>
+                      {active && !activeRunning && (
+                        <button
+                          type="button"
+                          className="attach-button"
+                          disabled={
+                            !active.messages.length &&
+                            !Object.keys(active.provider_threads ?? {}).length
+                          }
+                          title={t.compactContext}
+                          aria-label={t.compactContext}
+                          onClick={compactActiveSession}
+                        >
+                          <Minimize2 size={15} />
+                        </button>
+                      )}
+                      {active && (
+                        <button
+                          type="button"
+                          className="workspace-chip"
+                          title={active.workspace_path}
+                          aria-label={
+                            t.sessionWorkspace + " · " + active.workspace_path
+                          }
+                          onClick={() => browseSessionWorkspace(active)}
+                        >
+                          <FolderOpen size={15} />{" "}
+                          <span>
+                            {active.workspace_path
+                              .split(/[\\/]+/)
+                              .filter(Boolean)
+                              .pop() ?? active.workspace_path}
+                          </span>
+                        </button>
+                      )}
+                      {activeRunning ? (
+                        draft.trim() || pendingAttachments.length > 0 ? (
+                          <>
+                            <button
+                              type="button"
+                              className="stop-icon-button"
+                              title={t.stop}
+                              aria-label={t.stop}
+                              onClick={cancelActiveRun}
+                            >
+                              <Square size={12} fill="currentColor" />
+                            </button>
+                            <button
+                              className="primary send"
+                              disabled={!active || attachmentBusy}
+                              title={t.queueSteerShortcut}
+                              aria-label={t.queueSteer}
+                            >
+                              <ArrowUp size={16} />
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="stop-button"
+                            title={t.stop}
+                            aria-label={t.stop}
+                            onClick={cancelActiveRun}
+                          >
+                            <Square size={12} fill="currentColor" /> {t.stop}
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          className="primary send"
+                          disabled={
+                            !active ||
+                            attachmentBusy ||
+                            (!draft.trim() && !pendingAttachments.length)
+                          }
+                          title={t.sendShortcut}
+                          aria-label={t.send}
+                        >
+                          <ArrowUp size={16} /> <kbd>↵</kbd>
+                        </button>
+                      )}
+                    </div>
+                  </form>
+                </div>
               </div>
             </>
           ) : (
@@ -2127,10 +3030,122 @@ function Studio({
             }
             refreshKey={`${active?.updated_at ?? ""}:${active?.messages.length ?? 0}`}
             bootstrap={bootstrap}
+            onInsertReference={(text) => insertIntoComposer(text, false)}
+            onStartResize={startInspectorResize}
+            onResetWidth={resetInspectorWidth}
             close={() => setInspector(false)}
           />
         )}
       </div>
+      {contextMenu && (
+        <div
+          className="context-menu"
+          role="menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          {contextMenu.selection.trim() && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const text = contextMenu.selection;
+                  setContextMenu(null);
+                  void copyTextToClipboard(text);
+                }}
+              >
+                <Copy size={13} /> {t.copySelection}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const text = contextMenu.selection;
+                  setContextMenu(null);
+                  insertIntoComposer(text, false);
+                }}
+              >
+                <ClipboardPaste size={13} /> {t.pasteToInput}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const text = contextMenu.selection;
+                  setContextMenu(null);
+                  insertIntoComposer(text, true);
+                }}
+              >
+                <Quote size={13} /> {t.quoteToInput}
+              </button>
+            </>
+          )}
+          {contextMenu.messageText && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const text = contextMenu.messageText!;
+                  setContextMenu(null);
+                  void copyTextToClipboard(text);
+                }}
+              >
+                <Copy size={13} /> {t.copyMessage}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const text = contextMenu.messageText!;
+                  setContextMenu(null);
+                  insertIntoComposer(text, true);
+                }}
+              >
+                <Quote size={13} /> {t.quoteToInput}
+              </button>
+            </>
+          )}
+          {(contextMenu.filePath || active?.workspace_path) && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const targetPath =
+                  contextMenu.filePath ?? active?.workspace_path ?? "";
+                setContextMenu(null);
+                if (targetPath) {
+                  void api
+                    .revealInFolder(targetPath, active?.workspace_path)
+                    .catch((error) => setError(explain(error)));
+                }
+              }}
+            >
+              <FolderOpen size={13} />{" "}
+              {contextMenu.filePath
+                ? t.revealInFolder
+                : t.openWorkspaceInFolder}
+            </button>
+          )}
+          {active && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setContextMenu(null);
+                void readTextFromClipboard()
+                  .then((text) => {
+                    if (text) insertIntoComposer(text, false);
+                  })
+                  .catch(() => {});
+              }}
+            >
+              <ClipboardPaste size={13} /> {t.pasteClipboardToInput}
+            </button>
+          )}
+        </div>
+      )}
       {settings && bootstrap && (
         <Settings
           config={bootstrap.config}

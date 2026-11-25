@@ -9,6 +9,7 @@ export function defaultProvider(provider: Provider): ProviderConfig {
         : ["-p", "{prompt}"],
     model: null,
     reasoning_effort: null,
+    service_tier: null,
     enabled: true,
     auto_approve: true,
     timeout_secs: 300,

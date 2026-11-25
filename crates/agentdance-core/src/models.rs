@@ -155,6 +155,22 @@ pub struct ProviderHealth {
     pub status: ProviderStatus,
     pub note: Option<String>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingSteer {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SteerResult {
+    Queued { id: String },
+    NotRunning,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkflowEvent {
@@ -165,6 +181,10 @@ pub enum WorkflowEvent {
     MessageAdded {
         session_id: String,
         message: Message,
+    },
+    SteerQueueUpdated {
+        session_id: String,
+        pending: Vec<PendingSteer>,
     },
     AgentStarted {
         session_id: String,

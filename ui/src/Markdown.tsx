@@ -1,52 +1,116 @@
 import { useTranslations } from "./i18n";
-import { Fragment, useState } from "react";
-import { api } from "./api";
+import { Fragment, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
+import { api, desktop } from "./api";
 import { names, ProviderMark } from "./ProviderMark";
 import { Check, Copy, FileCode2, ExternalLink, Terminal } from "lucide-react";
 
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (desktop) {
+    try {
+      await api.writeClipboardText(text);
+      return true;
+    } catch {
+      /* Fall through to browser clipboard APIs. */
+    }
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* Fall through to execCommand fallback. */
+  }
+  try {
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.style.position = "fixed";
+    field.style.opacity = "0";
+    field.style.pointerEvents = "none";
+    const parent = document.querySelector("dialog[open]") ?? document.body;
+    parent.append(field);
+    field.focus();
+    field.select();
+    try {
+      return document.execCommand("copy");
+    } finally {
+      field.remove();
+    }
+  } catch {
+    return false;
+  }
+}
+
+export async function readTextFromClipboard(): Promise<string> {
+  if (desktop) {
+    try {
+      return await api.readClipboardText();
+    } catch {
+      /* Fall through to browser clipboard API. */
+    }
+  }
+  if (navigator.clipboard?.readText) {
+    return await navigator.clipboard.readText();
+  }
+  return "";
+}
+
 function useCopy(text: string) {
   const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const timer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    };
+  }, []);
 
   async function copy() {
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const field = document.createElement("textarea");
-        field.value = text;
-        field.style.position = "fixed";
-        field.style.opacity = "0";
-        const parent = document.querySelector("dialog[open]") ?? document.body;
-        parent.append(field);
-        field.select();
-        try {
-          if (!document.execCommand("copy"))
-            throw new Error("Clipboard unavailable");
-        } finally {
-          field.remove();
-        }
-      }
-      setStatus("copied");
-    } catch {
-      setStatus("failed");
-    }
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    const ok = await copyTextToClipboard(text);
+    setStatus(ok ? "copied" : "failed");
+    timer.current = window.setTimeout(() => {
+      setStatus("idle");
+      timer.current = null;
+    }, 1800);
   }
 
   return { status, copy };
 }
 
-export function CopyButton({ text }: { text: string }) {
+export function CopyButton({
+  text,
+  title,
+  compact = false,
+}: {
+  text: string;
+  title?: string;
+  compact?: boolean;
+}) {
   const t = useTranslations();
   const { status, copy } = useCopy(text);
+  const label =
+    status === "copied"
+      ? t.copied
+      : status === "failed"
+        ? t.copyFailed
+        : t.copy;
 
   return (
-    <button className="copy" type="button" onClick={copy} aria-live="polite">
+    <button
+      className={"copy" + (compact ? " compact" : "")}
+      type="button"
+      title={title ?? label}
+      aria-label={title ?? label}
+      onClick={(event) => {
+        event.stopPropagation();
+        void copy();
+      }}
+      aria-live="polite"
+    >
       {status === "copied" ? <Check size={13} /> : <Copy size={13} />}
-      {status === "copied"
-        ? t.copied
-        : status === "failed"
-          ? t.copyFailed
-          : t.copy}
+      {(!compact || status !== "idle") && <span>{label}</span>}
     </button>
   );
 }
@@ -100,10 +164,10 @@ function ThreadPill({
   );
 }
 
-function inline(text: string) {
+function inline(text: string, depth = 0): ReactNode {
   return text
     .split(
-      /(`[^`]+`|\[[^\]]+\]\((?:codex:\/\/threads\/|file:\/\/|https?:\/\/|\/)[^\n]*?\)|\*\*[^*]+\*\*)/g,
+      /(`[^`]+`|\[[^\]]+\]\((?:codex:\/\/threads\/|file:\/\/|https?:\/\/|\/)[^\n)]+?\)|\*\*(?:(?!\*\*).)+\*\*)/g,
     )
     .map((part, key) => {
       if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
@@ -111,28 +175,47 @@ function inline(text: string) {
       }
       const link = part.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (link) {
-        const [, label, url] = link;
+        const [, rawLabel, url] = link;
+        const label = rawLabel.replace(/^`([^`]+)`$/, "$1");
         if (url.startsWith("codex:") && url.match(codexThread)?.[0] !== url)
           return <Fragment key={key}>{part}</Fragment>;
         if (url.startsWith("file://") || url.startsWith("/")) {
-          const fragment = url.match(/#L(\d+)(?:-L?(\d+))?$/);
-          const path = url.replace(/^file:\/\//, "").split("#")[0];
-          let decodedPath = path;
+          const hashFragment = url.match(/#L(\d+)(?:-L?(\d+))?$/);
+          const colonFragment = hashFragment
+            ? null
+            : url.match(/:(\d+)(?:-(\d+))?$/);
+          const fragment = hashFragment ?? colonFragment;
+          const rawPath = url
+            .replace(/^file:\/\//, "")
+            .split("#")[0]
+            .replace(/:(\d+)(?:-(\d+))?$/, "");
+          let decodedPath = rawPath;
           try {
-            decodedPath = decodeURIComponent(path);
+            decodedPath = decodeURIComponent(rawPath);
           } catch {
             /* Keep malformed paths readable. */
           }
           const normalizedFileUrl = url.startsWith("/")
-            ? `file://${encodeURI(path).replace(/#/g, "%23")}${fragment?.[0] ?? ""}`
-            : url;
+            ? `file://${encodeURI(rawPath).replace(/#/g, "%23")}${hashFragment?.[0] ?? ""}`
+            : colonFragment
+              ? `file://${rawPath}`
+              : url;
           return (
             <button
               key={key}
               type="button"
               className="md-file-link"
+              data-file-path={decodedPath}
               title={decodedPath}
-              onClick={() => void api.openExternalLink(normalizedFileUrl)}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void api.revealInFolder(decodedPath);
+                  return;
+                }
+                void api.openExternalLink(normalizedFileUrl);
+              }}
             >
               <FileCode2 size={13} />
               <span>{label}</span>
@@ -161,7 +244,12 @@ function inline(text: string) {
         );
       }
       if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-        return <strong key={key}>{part.slice(2, -2)}</strong>;
+        const inner = part.slice(2, -2);
+        return (
+          <strong key={key}>
+            {depth < 4 ? inline(inner, depth + 1) : inner}
+          </strong>
+        );
       }
       return <Fragment key={key}>{part}</Fragment>;
     });

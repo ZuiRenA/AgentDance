@@ -2597,3 +2597,384 @@ async fn fresh_retry_emits_stream_reset_and_preserves_best_partial_on_subsequent
     }
     assert!(saw_reset, "expected AgentStreamReset event on fresh retry");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_and_agy_stream_chain_of_thought_and_tool_activity() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let claude = temp.path().join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-s1"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Step 1: inspect "}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"the diff."}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool_1","name":"Read","input":{"file_path":"src/main.rs"}}}}'
+printf '%s\n' '{"type":"assistant","message":{"id":"msg_1","content":[{"type":"thinking","thinking":"Step 1: inspect the diff."},{"type":"tool_use","id":"tool_1","name":"Read","input":{"file_path":"src/main.rs"}},{"type":"text","text":"All good."}]}}'
+printf '%s\n' '{"type":"result","result":"All good."}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let agy = temp.path().join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"agy-c1"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","text_delta":"Analyzing "}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","text_delta":"architecture"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"thinking","text":"Analyzing architecture"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":2,"step_type":"tool","tool_name":"read_file","state":"ACTIVE","tool_info":{"parameters":{"Path":"README.md"}}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":3,"step_type":"agent_response","text_delta":"Done!"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Done!"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.providers.get_mut(&Claude).unwrap().binary = claude.display().to_string();
+    config.providers.get_mut(&Claude).unwrap().args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Gemini).unwrap().binary = agy.display().to_string();
+    config.providers.get_mut(&Gemini).unwrap().args = vec!["-p".into(), "{prompt}".into()];
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let mut events = engine.subscribe();
+
+    let claude_res = engine
+        .dispatch_single(Claude, "check".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert_eq!(claude_res.content, "All good.");
+    let claude_thinking = claude_res.thinking.as_deref().unwrap_or_default();
+    assert_eq!(
+        claude_thinking.matches("Step 1: inspect the diff.").count(),
+        1,
+        "claude thinking must not duplicate: {claude_thinking:?}"
+    );
+    assert!(
+        claude_thinking.contains("> Read src/main.rs"),
+        "expected tool activity in claude thinking: {claude_thinking:?}"
+    );
+
+    let agy_res = engine
+        .dispatch_single(Gemini, "check".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert_eq!(agy_res.content, "Done!");
+    let agy_thinking = agy_res.thinking.as_deref().unwrap_or_default();
+    assert_eq!(
+        agy_thinking.matches("Analyzing architecture").count(),
+        1,
+        "agy thinking must not duplicate: {agy_thinking:?}"
+    );
+    assert!(
+        agy_thinking.contains("Analyzing architecture\n> read_file README.md"),
+        "expected newline before tool line: {agy_thinking:?}"
+    );
+
+    let mut streamed_claude = String::new();
+    let mut streamed_agy = String::new();
+    while let Ok(event) = events.try_recv() {
+        if let WorkflowEvent::AgentThinking {
+            provider, chunk, ..
+        } = event
+        {
+            match provider {
+                Claude => streamed_claude.push_str(&chunk),
+                Gemini => streamed_agy.push_str(&chunk),
+                _ => {}
+            }
+        }
+    }
+    assert!(streamed_claude.contains("Step 1: inspect the diff."));
+    assert!(streamed_agy.contains("Analyzing architecture"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn steer_session_supports_queue_and_immediate_interrupt_without_error_card() {
+    use agentdance_core::models::{Author, SteerResult};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let started_marker = temp.path().join("started");
+    let count_file = temp.path().join("count");
+    fs::write(
+        &agy,
+        format!(
+            r#"#!/bin/sh
+n=0; [ -f '{count}' ] && n=$(cat '{count}')
+n=$((n + 1)); echo "$n" > '{count}'
+printf '%s\n' '{{"event":"init","conversation_id":"agy-steer-thread"}}'
+if [ "$n" -eq 1 ]; then
+  printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":1,"text_delta":"Working on initial task..."}}}}'
+  touch '{started}'
+  sleep 8
+  printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Working on initial task..."}}}}'
+else
+  # Echo the last prompt argument so the test can verify steering text & thread resume
+  printf '{{"event":"step_update","step_update":{{"step_index":1,"text_delta":"Steered reply: %s"}}}}\n' "$(printf '%s' "$*" | tr '\n"' '  ')"
+  printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS"}}}}'
+fi
+"#,
+            count = count_file.display(),
+            started = started_marker.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = Arc::new(AgentEngine::new(Store::new(temp.path().into()), config));
+    let session = engine
+        .create_session("steer-test", temp.path().into())
+        .unwrap();
+    let mut events = engine.subscribe();
+
+    let engine_bg = Arc::clone(&engine);
+    let sid = session.id.clone();
+    let handle = tokio::spawn(async move {
+        engine_bg
+            .post_message(&sid, "initial long request")
+            .await
+            .unwrap()
+    });
+
+    // Wait until turn 1 has started and emitted partial text
+    for _ in 0..80 {
+        if started_marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(started_marker.exists(), "first turn did not start in time");
+
+    // Queue a steer first, remove it, then send an immediate interrupting steer
+    let SteerResult::Queued { id: drop_id } = engine
+        .steer_session(&session.id, "discard me", Vec::new(), false)
+        .unwrap()
+    else {
+        panic!("expected Queued");
+    };
+    assert!(engine.remove_pending_steer(&session.id, &drop_id));
+
+    let SteerResult::Queued { .. } = engine
+        .steer_session(&session.id, "pivot to rust only", Vec::new(), true)
+        .unwrap()
+    else {
+        panic!("expected Queued on interrupt steer");
+    };
+
+    let replies = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("steered turn should complete promptly after interrupt")
+        .unwrap();
+
+    // Must not emit any System failure card ("failed: ... cancelled")
+    assert!(
+        replies.iter().all(|m| m.author != Author::System),
+        "interrupting for steer should not produce system error messages: {replies:?}"
+    );
+    let saved = engine.get_session(&session.id).unwrap();
+    assert_eq!(
+        saved.provider_threads.get(&Gemini).map(String::as_str),
+        Some("agy-steer-thread")
+    );
+    assert!(saved
+        .messages
+        .iter()
+        .any(|m| m.author == Author::User && m.content == "pivot to rust only"));
+    let final_reply = saved.messages.last().unwrap();
+    assert!(
+        final_reply.content.contains("pivot to rust only")
+            && final_reply.content.contains("agy-steer-thread"),
+        "steered reply should receive new guidance and resume saved thread: {:?}",
+        final_reply.content
+    );
+
+    let mut saw_queue_non_empty = false;
+    let mut saw_queue_cleared = false;
+    while let Ok(event) = events.try_recv() {
+        if let WorkflowEvent::SteerQueueUpdated { pending, .. } = event {
+            if pending.is_empty() {
+                saw_queue_cleared = true;
+            } else {
+                saw_queue_non_empty = true;
+            }
+        }
+    }
+    assert!(saw_queue_non_empty && saw_queue_cleared);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn promote_single_steer_executes_only_selected_item_and_preserves_remaining_queue() {
+    use agentdance_core::models::{Author, SteerResult};
+    use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let started_marker = temp.path().join("started");
+    let count_file = temp.path().join("count");
+    fs::write(
+        &agy,
+        format!(
+            r#"#!/bin/sh
+n=0; [ -f '{count}' ] && n=$(cat '{count}')
+n=$((n + 1)); echo "$n" > '{count}'
+printf '%s\n' '{{"event":"init","conversation_id":"agy-queue-thread"}}'
+if [ "$n" -eq 1 ]; then
+  touch '{started}'
+  sleep 8
+  printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"initial"}}}}'
+else
+  printf '{{"event":"step_update","step_update":{{"step_index":1,"text_delta":"Handled turn %s"}}}}\n' "$n"
+  printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS"}}}}'
+fi
+"#,
+            count = count_file.display(),
+            started = started_marker.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = Arc::new(AgentEngine::new(Store::new(temp.path().into()), config));
+    let session = engine
+        .create_session("promote-single-test", temp.path().into())
+        .unwrap();
+
+    let engine_bg = Arc::clone(&engine);
+    let sid = session.id.clone();
+    let handle = tokio::spawn(async move {
+        engine_bg
+            .post_message(&sid, "initial task")
+            .await
+            .unwrap()
+    });
+
+    for _ in 0..80 {
+        if started_marker.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(started_marker.exists(), "initial task did not start");
+
+    let SteerResult::Queued { .. } = engine
+        .steer_session(&session.id, "task 1", Vec::new(), false)
+        .unwrap()
+    else {
+        panic!("expected Queued for task 1");
+    };
+    let SteerResult::Queued { .. } = engine
+        .steer_session(&session.id, "task 2", Vec::new(), false)
+        .unwrap()
+    else {
+        panic!("expected Queued for task 2");
+    };
+    let SteerResult::Queued { id: task3_id } = engine
+        .steer_session(&session.id, "task 3", Vec::new(), false)
+        .unwrap()
+    else {
+        panic!("expected Queued for task 3");
+    };
+
+    assert!(engine.promote_pending_steers(&session.id, Some(&task3_id)));
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("all queued tasks should finish promptly")
+        .unwrap();
+
+    let saved = engine.get_session(&session.id).unwrap();
+    let user_messages: Vec<&str> = saved
+        .messages
+        .iter()
+        .filter(|m| m.author == Author::User)
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(
+        user_messages,
+        vec!["initial task", "task 3", "task 1", "task 2"],
+        "promoting task 3 must execute only task 3 immediately, then task 1 and task 2 individually"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_service_tier_flags_and_manual_override() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let codex = temp.path().join("codex");
+    fs::write(&codex, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for tier in ["fast", "ultrafast"] {
+        let mut config = fixture_config();
+        let provider = config.providers.get_mut(&Codex).unwrap();
+        provider.binary = codex.display().to_string();
+        provider.args = vec![
+            "exec".into(),
+            "--output-format".into(),
+            "text".into(),
+            "{prompt}".into(),
+        ];
+        provider.service_tier = Some(tier.into());
+        let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+        let reply = engine
+            .dispatch_single(Codex, "hello".into(), temp.path().into(), None)
+            .await
+            .unwrap();
+        assert!(
+            reply.content.contains(&format!("service_tier=\"{tier}\"")),
+            "expected service_tier={tier:?} in codex args: {}",
+            reply.content
+        );
+    }
+
+    // Manual override in args takes precedence without duplication.
+    let mut config = fixture_config();
+    let provider = config.providers.get_mut(&Codex).unwrap();
+    provider.binary = codex.display().to_string();
+    provider.args = vec![
+        "exec".into(),
+        "-c".into(),
+        "service_tier=\"flex\"".into(),
+        "--output-format".into(),
+        "text".into(),
+        "{prompt}".into(),
+    ];
+    provider.service_tier = Some("ultrafast".into());
+    let engine = AgentEngine::new(Store::new(temp.path().into()), config);
+    let reply = engine
+        .dispatch_single(Codex, "hello".into(), temp.path().into(), None)
+        .await
+        .unwrap();
+    assert_eq!(reply.content.matches("service_tier=").count(), 1);
+    assert!(reply.content.contains("service_tier=\"flex\""));
+}

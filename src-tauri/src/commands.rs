@@ -1,6 +1,6 @@
 use agentdance_core::{
     config::{AppConfig, CliPreset, McpSnippets},
-    models::{Attachment, ProviderHealth, ProviderKind, Session},
+    models::{Attachment, ProviderHealth, ProviderKind, Session, SteerResult},
     pipeline::{PipelineDefinition, PipelineRun},
     presets::built_in_presets,
     AgentEngine,
@@ -214,36 +214,143 @@ pub(crate) fn sync_external_projects(
         .map_err(error_text)
 }
 
-#[tauri::command]
-pub(crate) async fn open_external_link(target: String) -> CommandResult<()> {
-    let destination = if let Some(path) = target.strip_prefix("file://") {
-        let raw = path.split('#').next().unwrap_or_default();
+fn decode_percent_utf8(raw: &str) -> Result<String, String> {
+    let mut decoded = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|hex| std::str::from_utf8(hex).ok())
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .ok_or("Invalid percent encoding in file link")?;
+            decoded.push(hex);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).map_err(|_| "File path is not valid UTF-8")?;
+    if path.contains('\0') {
+        return Err("Invalid file path".into());
+    }
+    Ok(path)
+}
+
+fn strip_line_suffix(raw: &str) -> &str {
+    let without_hash = raw.split('#').next().unwrap_or(raw);
+    if let Some((base, tail)) = without_hash.rsplit_once(':') {
+        let valid_line_spec = !tail.is_empty()
+            && tail.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+        if valid_line_spec && !base.is_empty() {
+            return base;
+        }
+    }
+    without_hash
+}
+
+fn resolve_local_path(target: &str, workspace_path: Option<&PathBuf>) -> Result<PathBuf, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Empty file path".into());
+    }
+    let candidate = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let raw = strip_line_suffix(rest);
         let raw = raw.strip_prefix("localhost").unwrap_or(raw);
         if !raw.starts_with('/') {
             return Err("File link must contain a local absolute path".into());
         }
-        let mut decoded = Vec::new();
-        let bytes = raw.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index] == b'%' {
-                let hex = bytes
-                    .get(index + 1..index + 3)
-                    .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-                    .and_then(|hex| std::str::from_utf8(hex).ok())
-                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                    .ok_or("Invalid percent encoding in file link")?;
-                decoded.push(hex);
-                index += 3;
-            } else {
-                decoded.push(bytes[index]);
-                index += 1;
-            }
-        }
-        let path = String::from_utf8(decoded).map_err(|_| "File path is not valid UTF-8")?;
-        if path.contains('\0') {
+        PathBuf::from(decode_percent_utf8(raw)?)
+    } else {
+        let cleaned = strip_line_suffix(trimmed);
+        if cleaned.contains('\0') {
             return Err("Invalid file path".into());
         }
+        if let Some(rel) = cleaned.strip_prefix("~/") {
+            let home = std::env::var_os("HOME").ok_or("HOME directory is unavailable")?;
+            PathBuf::from(home).join(rel)
+        } else if cleaned.starts_with('/') {
+            PathBuf::from(cleaned)
+        } else if let Some(ws) = workspace_path {
+            ws.join(cleaned)
+        } else {
+            return Err("Relative path requires an active workspace".into());
+        }
+    };
+    if candidate.exists() {
+        return Ok(candidate);
+    }
+    if let Some(ws) = workspace_path {
+        if !trimmed.starts_with("file://") && !trimmed.starts_with('/') && !trimmed.starts_with("~/")
+        {
+            let needle = strip_line_suffix(trimmed).trim_start_matches("./");
+            if !needle.is_empty() {
+                if let Ok(output) = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(ws)
+                    .args(["ls-files"])
+                    .output()
+                {
+                    if output.status.success() {
+                        let suffix = format!("/{needle}");
+                        for rel in String::from_utf8_lossy(&output.stdout).lines() {
+                            if rel == needle || rel.ends_with(&suffix) {
+                                let matched = ws.join(rel);
+                                if matched.exists() {
+                                    return Ok(matched);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "File or directory not found: {}",
+        candidate.display()
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn reveal_in_folder(
+    target: String,
+    workspace_path: Option<PathBuf>,
+) -> CommandResult<()> {
+    let path = resolve_local_path(&target, workspace_path.as_ref())?;
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if path.is_dir() {
+            cmd.arg(&path);
+        } else {
+            cmd.arg("-R").arg(&path);
+        }
+        cmd.output()
+    })
+    .await
+    .map_err(error_text)?
+    .map_err(error_text)?;
+    if !output.status.success() {
+        return Err(format!(
+            "Unable to reveal path in folder: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn open_external_link(target: String) -> CommandResult<()> {
+    let destination = if let Some(path) = target.strip_prefix("file://") {
+        let raw = strip_line_suffix(path);
+        let raw = raw.strip_prefix("localhost").unwrap_or(raw);
+        if !raw.starts_with('/') {
+            return Err("File link must contain a local absolute path".into());
+        }
+        let path = decode_percent_utf8(raw)?;
         if !std::path::Path::new(&path).exists() {
             return Err(format!("File or directory not found: {path}"));
         }
@@ -295,6 +402,89 @@ pub(crate) fn rename_session(
 #[tauri::command]
 pub(crate) fn cancel_session_run(engine: Engine<'_>, session_id: String) -> CommandResult<bool> {
     Ok(engine.cancel_session(&session_id))
+}
+
+#[tauri::command]
+pub(crate) fn steer_session_message(
+    engine: Engine<'_>,
+    session_id: String,
+    content: String,
+    attachments: Option<Vec<Attachment>>,
+    interrupt_now: bool,
+) -> CommandResult<SteerResult> {
+    engine
+        .steer_session(
+            &session_id,
+            content,
+            attachments.unwrap_or_default(),
+            interrupt_now,
+        )
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn promote_pending_steers(
+    engine: Engine<'_>,
+    session_id: String,
+    steer_id: Option<String>,
+) -> CommandResult<bool> {
+    Ok(engine.promote_pending_steers(&session_id, steer_id.as_deref()))
+}
+
+#[tauri::command]
+pub(crate) fn remove_pending_steer(
+    engine: Engine<'_>,
+    session_id: String,
+    steer_id: String,
+) -> CommandResult<bool> {
+    Ok(engine.remove_pending_steer(&session_id, &steer_id))
+}
+
+#[tauri::command]
+pub(crate) async fn write_clipboard_text(text: String) -> CommandResult<()> {
+    tauri::async_runtime::spawn_blocking(move || -> CommandResult<()> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .env("LANG", "en_US.UTF-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(error_text)?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).map_err(error_text)?;
+        }
+        let output = child.wait_with_output().map_err(error_text)?;
+        if !output.status.success() {
+            return Err(format!(
+                "pbcopy failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(error_text)?
+}
+
+#[tauri::command]
+pub(crate) async fn read_clipboard_text() -> CommandResult<String> {
+    tauri::async_runtime::spawn_blocking(move || -> CommandResult<String> {
+        let output = std::process::Command::new("/usr/bin/pbpaste")
+            .env("LANG", "en_US.UTF-8")
+            .output()
+            .map_err(error_text)?;
+        if !output.status.success() {
+            return Err(format!(
+                "pbpaste failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    })
+    .await
+    .map_err(error_text)?
 }
 
 #[tauri::command]
