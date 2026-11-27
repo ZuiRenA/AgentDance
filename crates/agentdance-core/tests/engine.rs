@@ -2978,3 +2978,63 @@ async fn codex_service_tier_flags_and_manual_override() {
     assert_eq!(reply.content.matches("service_tier=").count(), 1);
     assert!(reply.content.contains("service_tier=\"flex\""));
 }
+
+#[tokio::test]
+async fn board_workflow_runs_inside_session_conversation_with_stages_and_artifacts() {
+    use agentdance_core::models::Author;
+
+    let temp = tempfile::tempdir().unwrap();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let session = engine
+        .create_session("Session 1", temp.path().into())
+        .unwrap();
+    let attachment = engine
+        .save_attachment(&session.id, "spec.md", b"details", "text/markdown")
+        .unwrap();
+    let mut events = engine.subscribe();
+
+    let run = engine
+        .run_board_workflow(
+            &session.id,
+            "bug-hunt",
+            "Fix race condition",
+            vec![attachment.clone()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.steps.len(), 3);
+
+    let saved = engine.get_session(&session.id).unwrap();
+    assert_eq!(saved.title, "Fix race condition");
+    assert_eq!(saved.messages.len(), 4);
+    assert_eq!(saved.messages[0].author, Author::User);
+    assert_eq!(saved.messages[0].content, "Fix race condition");
+    assert_eq!(saved.messages[0].role.as_deref(), Some("Bug Hunt & Fix"));
+    assert_eq!(saved.messages[0].attachments.len(), 1);
+    assert_eq!(saved.messages[1].author, Author::Agent(Claude));
+    assert_eq!(
+        saved.messages[1].role.as_deref(),
+        Some("Root-Cause Analyst")
+    );
+    assert_eq!(saved.messages[2].author, Author::Agent(Codex));
+    assert_eq!(saved.messages[2].role.as_deref(), Some("Fix Author"));
+    assert_eq!(saved.messages[3].author, Author::Agent(Gemini));
+    assert_eq!(
+        saved.messages[3].role.as_deref(),
+        Some("Verification Checklist")
+    );
+    assert_eq!(saved.artifacts.len(), 3);
+
+    let mut saw_started = false;
+    let mut saw_completed = false;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkflowEvent::PipelineStarted { preset_id, .. } if preset_id == "bug-hunt" => {
+                saw_started = true;
+            }
+            WorkflowEvent::PipelineCompleted { .. } => saw_completed = true,
+            _ => {}
+        }
+    }
+    assert!(saw_started && saw_completed);
+}

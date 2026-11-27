@@ -182,6 +182,28 @@ pub(crate) async fn run_pipeline(
 }
 
 #[tauri::command]
+pub(crate) async fn run_board_workflow(
+    engine: Engine<'_>,
+    session_id: String,
+    preset_id: String,
+    content: String,
+    attachments: Option<Vec<Attachment>>,
+) -> CommandResult<Session> {
+    engine
+        .run_board_workflow(
+            &session_id,
+            &preset_id,
+            content,
+            attachments.unwrap_or_default(),
+        )
+        .await
+        .map_err(error_text)?;
+    let session = engine.get_session(&session_id).map_err(error_text)?;
+    engine.inner().maybe_spawn_auto_compact(session_id);
+    Ok(session)
+}
+
+#[tauri::command]
 pub(crate) fn update_config(engine: Engine<'_>, config: AppConfig) -> CommandResult<AppConfig> {
     engine.update_config(config).map_err(error_text)
 }

@@ -1,6 +1,6 @@
 use crate::{
-    board::{artifact, message},
-    models::{Author, ProviderKind, WorkflowEvent},
+    board::{artifact, board_prompt, message},
+    models::{Attachment, Author, ProviderKind, WorkflowEvent},
     presets::built_in_presets,
     providers::AgentRequest,
     AgentEngine,
@@ -83,6 +83,179 @@ impl AgentEngine {
             .find(|preset| preset.id == preset_id)
             .with_context(|| format!("unknown pipeline preset {preset_id:?}"))?;
         self.run_definition(&preset, goal, cwd, session_id).await
+    }
+
+    pub async fn run_board_workflow(
+        &self,
+        session_id: &str,
+        preset_id: &str,
+        content: impl Into<String>,
+        attachments: Vec<Attachment>,
+    ) -> Result<PipelineRun> {
+        let mut definition = built_in_presets()
+            .into_iter()
+            .find(|preset| preset.id == preset_id)
+            .with_context(|| format!("unknown pipeline preset {preset_id:?}"))?;
+        let config = self.config();
+        for stage in &mut definition.stages {
+            for step in &mut stage.steps {
+                if !config.enabled_providers().contains(&step.provider) {
+                    step.provider = config
+                        .effective_lead()
+                        .context("No providers are enabled")?;
+                }
+            }
+        }
+        self.preempt_auto_compact(session_id);
+        let turn = self.board_turn(session_id);
+        let _turn = turn.lock().await;
+        let (cancel, _active) = self.register_session_run(session_id, false);
+        let _awake = self.keep_awake();
+
+        let goal = content.into();
+        let mut user = message(Author::User, goal.clone());
+        user.attachments = attachments.clone();
+        user.role = Some(definition.name.clone());
+        let session = self.append(session_id, vec![user], vec![])?;
+        let cwd = session.workspace_path.clone();
+        let history = &session.messages[..session.messages.len() - 1];
+        let uncompacted_start = session.compacted_message_count.min(history.len());
+        let tail_start = history.len().saturating_sub(8);
+        let recent = &history[uncompacted_start.max(tail_start)..];
+        let has_prior_context = !recent.is_empty()
+            || session
+                .summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        let id = Uuid::new_v4().to_string();
+        self.emit(WorkflowEvent::PipelineStarted {
+            run_id: id.clone(),
+            preset_id: definition.id.clone(),
+            goal: goal.clone(),
+        });
+
+        let result = async {
+            ensure!(!definition.stages.is_empty(), "pipeline must have a stage");
+            let mut stages = HashMap::new();
+            let mut previous = String::new();
+            let mut steps = Vec::new();
+            for (stage_index, stage) in definition.stages.iter().enumerate() {
+                ensure!(
+                    !stage.steps.is_empty(),
+                    "stage {} must have a step",
+                    stage.id
+                );
+                if *cancel.borrow() {
+                    anyhow::bail!("workflow cancelled");
+                }
+                self.emit(WorkflowEvent::StageStarted {
+                    run_id: id.clone(),
+                    stage_id: stage.id.clone(),
+                    stage_name: stage.name.clone(),
+                });
+                let results = try_join_all(stage.steps.iter().map(|step| {
+                    let base_prompt = interpolate_template(
+                        &step.prompt_template,
+                        &goal,
+                        &previous,
+                        &stages,
+                    );
+                    let prompt = if stage_index == 0 && has_prior_context {
+                        board_prompt(&base_prompt, session.summary.as_deref(), recent, "")
+                    } else {
+                        base_prompt
+                    };
+                    let request = AgentRequest {
+                        prompt,
+                        system_role: Some(step.role.clone()),
+                        cwd: cwd.clone(),
+                        attachments: if stage_index == 0 {
+                            attachments.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    };
+                    let run_id = &id;
+                    async move {
+                        let response = self
+                            .execute(step.provider, request, session_id)
+                            .await
+                            .with_context(|| format!("stage {} step {}", stage.id, step.id))?;
+                        let mut reply =
+                            message(Author::Agent(step.provider), response.content.clone());
+                        reply.role = Some(step.role.clone());
+                        reply.thinking = response.thinking;
+                        reply.latency_ms = Some(response.latency_ms);
+                        let kind = match stage.id.as_str() {
+                            "plan" => "plan",
+                            "code" | "fix" | "polish" => "code",
+                            "review" => "review",
+                            _ => "report",
+                        };
+                        let step_artifact = artifact(
+                            Author::Agent(step.provider),
+                            step.role.clone(),
+                            kind,
+                            response.content.clone(),
+                        );
+                        self.append(session_id, vec![reply], vec![step_artifact])?;
+                        self.emit(WorkflowEvent::StepCompleted {
+                            run_id: run_id.clone(),
+                            stage_id: stage.id.clone(),
+                            step_id: step.id.clone(),
+                            provider: step.provider,
+                            role: step.role.clone(),
+                            output: response.content.clone(),
+                            latency_ms: response.latency_ms,
+                        });
+                        Ok::<_, anyhow::Error>(PipelineStepResult {
+                            stage_id: stage.id.clone(),
+                            step_id: step.id.clone(),
+                            provider: step.provider,
+                            role: step.role.clone(),
+                            output: response.content,
+                            latency_ms: response.latency_ms,
+                        })
+                    }
+                }))
+                .await?;
+                previous = if let [step] = results.as_slice() {
+                    step.output.clone()
+                } else {
+                    results
+                        .iter()
+                        .map(|step| {
+                            format!("### {} ({})\n\n{}", step.role, step.provider, step.output)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                };
+                stages.insert(stage.id.clone(), previous.clone());
+                steps.extend(results);
+            }
+            Ok(PipelineRun {
+                id: id.clone(),
+                preset_id: definition.id.clone(),
+                goal,
+                steps,
+                summary: previous,
+            })
+        }
+        .await;
+
+        self.emit(match &result {
+            Ok(run) => WorkflowEvent::PipelineCompleted {
+                run_id: id,
+                summary: run.summary.clone(),
+            },
+            Err(error) => WorkflowEvent::PipelineFailed {
+                run_id: id,
+                error: format!("{error:#}"),
+            },
+        });
+        result
     }
 
     pub async fn run_definition(

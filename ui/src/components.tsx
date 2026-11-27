@@ -9,7 +9,6 @@ import {
 } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import {
-  Boxes,
   Check,
   ChevronDown,
   ChevronRight,
@@ -22,12 +21,10 @@ import {
   GitBranch,
   Maximize2,
   MessageSquarePlus,
-  Play,
   RefreshCw,
   Rows2,
   Search,
   Sparkles,
-  Workflow,
   WrapText,
   X,
 } from "lucide-react";
@@ -39,7 +36,7 @@ import {
 } from "./Markdown";
 import { DiffModal, DiffViewer } from "./DiffViewer";
 import type { DiffViewMode } from "./DiffViewer";
-import { names, ProviderMark } from "./ProviderMark";
+import { names, PresetIcon, ProviderMark } from "./ProviderMark";
 import { defaultProvider } from "./providerDefaults";
 import { providerKinds } from "./types";
 import type {
@@ -85,173 +82,69 @@ export interface Progress {
   error?: string;
 }
 
-const presetIcons = [Workflow, Boxes, GitBranch];
-
-export function Pipelines({
+export function WorkflowProgressCard({
   now,
-  presets,
   preset,
-  selectPreset,
-  goal,
-  setGoal,
   progress,
-  disabled,
-  run,
 }: {
   now: number;
-  presets: Preset[];
-  preset: Preset | undefined;
-  selectPreset: (id: string) => void;
-  goal: string;
-  setGoal: (goal: string) => void;
-  progress: Progress | undefined;
-  disabled: boolean;
-  run: () => void;
+  preset: Preset;
+  progress: Progress;
 }) {
   const t = useTranslations();
-  const currentStage =
-    preset?.stages.findIndex((stage) => stage.id === progress?.stageId) ?? -1;
+  const labels = presetLabels(t, preset.id, preset.name, preset.description);
+  const currentStage = preset.stages.findIndex(
+    (stage) => stage.id === progress.stageId,
+  );
   return (
-    <div className="scroll-pane">
-      <div className="content-width pipeline-page">
-        <header className="page-heading">
-          <h1>{t.pipelines}</h1>
-          <p>{t.pipelineIntro}</p>
-        </header>
-        <div className="preset-grid" aria-label={t.pipelinePresets}>
-          {presets.map((item, index) => {
-            const labels = presetLabels(
-              t,
-              item.id,
-              item.name,
-              item.description,
-            );
-            const Icon = presetIcons[index % presetIcons.length];
-            return (
-              <button
-                key={item.id}
-                className={
-                  "preset " + (preset?.id === item.id ? "selected" : "")
-                }
-                aria-pressed={preset?.id === item.id}
-                onClick={() => selectPreset(item.id)}
-              >
-                <span className="preset-icon">
-                  <Icon size={19} />
-                </span>
-                <strong>{labels.name}</strong>
-                <span>{labels.description}</span>
-              </button>
-            );
-          })}
-        </div>
-        <form
-          className="pipeline-goal"
-          onSubmit={(event) => {
-            event.preventDefault();
-            run();
-          }}
-        >
-          <label htmlFor="pipeline-goal">{t.goal}</label>
-          <textarea
-            id="pipeline-goal"
-            value={goal}
-            onChange={(event) => setGoal(event.target.value)}
-            placeholder={t.goalHint}
-            rows={3}
-          />
-          <button
-            className="primary"
-            disabled={disabled || !preset || !goal.trim()}
-          >
-            <Play size={15} /> {t.runPipeline}
-          </button>
-        </form>
-        <div className="section-heading">
-          <h2>{t.stages}</h2>
-          <span className={"progress " + (progress?.status ?? "idle")}>
-            {t[progress?.status ?? "idle"]}
-            {progress?.status === "running" && (
-              <span className="duration">
-                {" "}
-                ·{" "}
-                {formatDuration(Math.max(0, now - (progress.startedMs ?? now)))}
+    <section
+      className="workflow-live-card"
+      aria-label={labels.name}
+    >
+      <header className="workflow-live-header">
+        <span className="workflow-live-title">
+          <PresetIcon presetId={preset.id} size={14} />
+          <strong>{labels.name}</strong>
+        </span>
+        <span className={"progress " + progress.status}>
+          {t[progress.status]}
+          {progress.status === "running" && (
+            <span className="duration">
+              {" "}
+              ·{" "}
+              {formatDuration(Math.max(0, now - (progress.startedMs ?? now)))}
+            </span>
+          )}
+        </span>
+      </header>
+      <div className="workflow-live-stages">
+        {preset.stages.map((stage, index) => {
+          const stageDone = stage.steps.every((step) =>
+            Boolean(progress.output[step.id]),
+          );
+          const status = stageDone
+            ? "completed"
+            : index === currentStage
+              ? progress.status
+              : "idle";
+          return (
+            <div key={stage.id} className={"workflow-stage-chip " + status}>
+              <span className="workflow-stage-dot">
+                {stageDone ? <Check size={10} /> : index + 1}
               </span>
-            )}
-          </span>
-        </div>
-        {progress?.error && (
-          <p className="error" role="alert">
-            {progress.error}
-          </p>
-        )}
-        <ol className="pipeline-stages">
-          {preset?.stages.map((stage, index) => {
-            const stageDone = stage.steps.every((step) =>
-              Boolean(progress?.output[step.id]),
-            );
-            const status = stageDone
-              ? "completed"
-              : index === currentStage
-                ? (progress?.status ?? "idle")
-                : "idle";
-            return (
-              <li key={stage.id}>
-                <span className={"stage-node " + status} aria-hidden="true" />
-                <div className="stage-title">
-                  <strong>{pipelineLabel(t, stage.name)}</strong>
-                  <span className={"progress " + status}>
-                    {t[status]}
-                    {status === "running" && (
-                      <span className="duration">
-                        {" "}
-                        ·{" "}
-                        {formatDuration(
-                          Math.max(0, now - (progress?.stageStartedMs ?? now)),
-                        )}
-                      </span>
-                    )}
-                  </span>
-                </div>
-                <div className="parallel-steps">
-                  {stage.steps.map((step) => {
-                    const result = progress?.output[step.id];
-                    const label = (
-                      <>
-                        <ProviderMark provider={step.provider} />
-                        <strong>{pipelineLabel(t, step.role)}</strong>
-                        <small
-                          className={
-                            "progress " + (result ? "completed" : status)
-                          }
-                        >
-                          {t[result ? "completed" : status]}
-                        </small>
-                      </>
-                    );
-                    return result ? (
-                      <details className="step" key={step.id}>
-                        <summary>{label}</summary>
-                        <div className="step-output">
-                          <small className="duration">
-                            {formatDuration(result.latency_ms)}
-                          </small>
-                          <Markdown content={result.output} />
-                        </div>
-                      </details>
-                    ) : (
-                      <div className="step step-placeholder" key={step.id}>
-                        {label}
-                      </div>
-                    );
-                  })}
-                </div>
-              </li>
-            );
-          })}
-        </ol>
+              <span>{pipelineLabel(t, stage.name)}</span>
+              {status === "running" && (
+                <small className="duration">
+                  {formatDuration(
+                    Math.max(0, now - (progress.stageStartedMs ?? now)),
+                  )}
+                </small>
+              )}
+            </div>
+          );
+        })}
       </div>
-    </div>
+    </section>
   );
 }
 

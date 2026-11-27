@@ -54,6 +54,7 @@ pub fn run() {
             commands::save_attachment,
             commands::pick_attachment_files,
             commands::run_pipeline,
+            commands::run_board_workflow,
             commands::update_config,
             commands::sync_external_projects,
         ])

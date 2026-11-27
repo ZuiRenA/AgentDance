@@ -583,25 +583,29 @@ summary {
 .composer-toolbar {
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 7px 9px 9px;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 10px;
 }
-.mentions {
+.composer-left,
+.composer-right {
   display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.composer-left {
   flex-wrap: wrap;
-  gap: 4px;
-  margin-right: auto;
 }
-.mentions button {
-  font: 11px var(--mono);
-  border: 1px solid var(--line);
-  padding: 5px 6px;
-  border-radius: 6px;
-  color: var(--model, var(--accent));
-  background: var(--raised);
+.composer-right {
+  flex: none;
 }
-.mentions button:hover:not(:disabled) {
-  background: var(--hover);
+.toolbar-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 2px;
+  flex: none;
 }
 .switch {
   display: inline-flex;
@@ -1417,18 +1421,132 @@ pre {
   line-height: 1.65;
 }
 .composer-toolbar {
-  flex-wrap: wrap;
-  padding: 8px 12px 12px;
+  padding: 6px 11px 11px;
 }
 .composer textarea {
   padding: 15px 16px 5px;
 }
-.mentions button {
-  border-radius: 999px;
-  background: none;
+.mention-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 0 4px 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--raised) 70%, transparent);
 }
-.mentions button:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--model, var(--accent)) 12%, var(--card));
+.mention-at {
+  color: var(--dim);
+  flex: none;
+  margin-right: 1px;
+}
+.mention-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--model, var(--accent));
+  transition:
+    background 120ms ease,
+    transform 100ms ease;
+}
+.mention-icon-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--model, var(--accent)) 14%, var(--card));
+}
+.mention-icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.mention-icon-btn.all {
+  color: var(--accent);
+}
+.lead-picker {
+  position: relative;
+}
+.lead-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--raised);
+  color: var(--model, var(--accent));
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+.lead-trigger:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--line-strong);
+}
+.lead-crown {
+  color: var(--muted);
+  opacity: 0.8;
+}
+.lead-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  min-width: 162px;
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--card);
+  box-shadow: 0 12px 32px var(--shadow);
+  display: grid;
+  gap: 2px;
+}
+.lead-popover-title {
+  padding: 4px 8px 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--dim);
+  letter-spacing: 0.02em;
+}
+.lead-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  transition: background 110ms ease;
+}
+.lead-option:hover {
+  background: var(--hover);
+}
+.lead-option[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 11%, var(--card));
+  font-weight: 600;
+}
+.lead-option .lead-check {
+  margin-left: auto;
+  color: var(--accent);
+}
+.workspace-icon-btn {
+  position: relative;
+}
+.workspace-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 .workspace-chip {
   display: inline-flex;
@@ -1446,7 +1564,14 @@ pre {
   white-space: nowrap;
 }
 .send {
-  border-radius: 10px;
+  width: 30px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0;
+  border-radius: 9px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
 }
 .pipeline-page {
   padding: 30px 24px;
@@ -1692,8 +1817,8 @@ pre {
   width: 30px;
   height: 30px;
   padding: 0;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
 }
 
 .attachment-chip > button:hover,
@@ -2611,11 +2736,11 @@ p.thinking {
 .stop-icon-button {
   display: inline-grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 1px solid var(--line-strong);
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--raised);
   color: var(--text);
   flex: none;
@@ -2894,6 +3019,296 @@ p.thinking {
 .effort-models-drawer {
   border-top: 1px solid var(--line);
   padding-top: 6px;
+}
+
+/* Integrated Board Workflow Picker, Docked Preview Tray & In-Timeline Progress */
+.workflow-picker {
+  position: relative;
+}
+.workflow-trigger {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--raised);
+  color: var(--muted);
+  transition:
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+.workflow-trigger:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+.workflow-trigger.active {
+  border-color: var(--selection-line);
+  background: color-mix(in srgb, var(--accent) 13%, var(--card));
+  color: var(--accent);
+}
+.workflow-active-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.workflow-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  z-index: 30;
+  width: min(312px, calc(100vw - 32px));
+  padding: 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 13px;
+  background: var(--card);
+  box-shadow: 0 14px 36px var(--shadow);
+  display: grid;
+  gap: 2px;
+}
+.workflow-popover-divider {
+  height: 1px;
+  background: var(--line);
+  margin: 3px 6px;
+}
+.workflow-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  text-align: left;
+  transition: background 110ms ease;
+}
+.workflow-option:hover {
+  background: var(--hover);
+}
+.workflow-option[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 11%, var(--card));
+}
+.workflow-opt-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin-top: 1px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--muted);
+  flex: none;
+}
+.workflow-option[aria-pressed="true"] .workflow-opt-icon {
+  background: color-mix(in srgb, var(--accent) 18%, var(--card));
+  color: var(--accent);
+}
+.workflow-opt-icon.preset-plan-code-review {
+  color: var(--accent);
+}
+.workflow-opt-icon.preset-parallel-second-opinion {
+  color: var(--codex);
+}
+.workflow-opt-icon.preset-investigate-and-fix {
+  color: var(--claude);
+}
+.workflow-opt-body {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.workflow-option-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+.workflow-option-top strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.workflow-option[aria-pressed="true"] .workflow-option-top strong,
+.workflow-option[aria-pressed="true"] .workflow-option-top svg {
+  color: var(--accent);
+}
+.workflow-option-desc {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.workflow-option-stages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+.workflow-mini-stage {
+  font: 10px var(--mono);
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--muted);
+}
+
+.workflow-tray {
+  margin: 0 12px -10px;
+  padding: 7px 10px 17px 13px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-bottom: 0;
+  border-radius: 14px 14px 0 0;
+  background: color-mix(in srgb, var(--accent) 7%, var(--card));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.workflow-tray-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.workflow-tray-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.workflow-tray-chain {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.workflow-tray-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--card);
+  border: 1px solid var(--line);
+}
+.workflow-tray-step-arrow {
+  color: var(--dim);
+  font-size: 10px;
+}
+
+.workflow-live-card {
+  padding: 10px 13px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--card));
+  display: grid;
+  gap: 8px;
+}
+.workflow-live-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.workflow-live-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.workflow-live-title svg {
+  color: var(--accent);
+}
+.workflow-live-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.workflow-stage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px 4px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.workflow-stage-dot {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--raised);
+  font: 600 10px var(--mono);
+  color: var(--muted);
+}
+.workflow-stage-chip.running {
+  border-color: var(--selection-line);
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 10%, var(--card));
+}
+.workflow-stage-chip.running .workflow-stage-dot {
+  background: var(--accent);
+  color: var(--on-primary);
+}
+.workflow-stage-chip.completed {
+  border-color: color-mix(in srgb, var(--success) 35%, var(--line));
+  color: var(--success);
+}
+.workflow-stage-chip.completed .workflow-stage-dot {
+  background: var(--success-bg);
+  color: var(--success);
+}
+.workflow-stage-chip.failed {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--line));
+  color: var(--danger);
+}
+.empty-workflows {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.empty-workflow-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--muted);
+  font-size: 12px;
+}
+.empty-workflow-pill:hover,
+.empty-workflow-pill[aria-pressed="true"] {
+  border-color: var(--selection-line);
+  background: color-mix(in srgb, var(--accent) 9%, var(--card));
+  color: var(--text);
+}
+.empty-workflow-pill svg {
+  color: var(--accent);
 }
 
 /* Resizable Inspector & Enhanced Diff Viewer */

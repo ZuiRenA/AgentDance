@@ -93,6 +93,14 @@ const en = {
   sendShortcut: "Send (Enter)",
   composerPlaceholder:
     "Message, @mention, or paste files… (Enter to send, Shift+Enter for newline)",
+  workflowPlaceholder:
+    "Describe the goal for this workflow… (Enter to run stages, Shift+Enter for newline)",
+  noWorkflow: "No workflow",
+  noWorkflowHint: "Free collaboration & @mentions",
+  workflowMode: "Workflow preset",
+  clearWorkflow: "Switch to no-workflow mode",
+  leadAgent: "Lead agent",
+  leadTitle: "Lead",
   steerPlaceholder:
     "Message to queue or steer… (Enter to queue, ⌘Enter to steer now)",
   queueSteer: "Queue",
@@ -313,6 +321,14 @@ const zh: typeof en = {
   sendShortcut: "发送（Enter）",
   composerPlaceholder:
     "输入消息，@ 提及或粘贴文件…（Enter 发送，Shift+Enter 换行）",
+  workflowPlaceholder:
+    "输入任务目标，将按所选工作流分阶段执行…（Enter 开始运行，Shift+Enter 换行）",
+  noWorkflow: "无工作流",
+  noWorkflowHint: "自由对话与 @ 协作",
+  workflowMode: "工作流预设",
+  clearWorkflow: "切回无工作流模式",
+  leadAgent: "主控智能体",
+  leadTitle: "主控",
   steerPlaceholder:
     "运行中，输入即可加入队列或引导…（Enter 排队，⌘Enter 立即引导）",
   queueSteer: "加入队列",
@@ -472,6 +488,9 @@ export function presetLabels(
 }
 
 const pipelineLabels: Record<string, keyof typeof en> = {
+  "Plan → Code → Review → Polish": "planName",
+  "Parallel Second Opinion": "opinionName",
+  "Bug Hunt & Fix": "bugName",
   Architecture: "architecture",
   Implementation: "implementation",
   Review: "review",

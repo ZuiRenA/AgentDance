@@ -3,10 +3,12 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowUp,
+  AtSign,
   Brain,
   ClipboardPaste,
   Copy,
   CornerDownRight,
+  Crown,
   Square,
   Check,
   ChevronDown,
@@ -36,7 +38,13 @@ import {
   Trash2,
   Workflow,
 } from "lucide-react";
-import { LanguageContext, resolveLanguage, useTranslations } from "./i18n";
+import {
+  LanguageContext,
+  pipelineLabel,
+  presetLabels,
+  resolveLanguage,
+  useTranslations,
+} from "./i18n";
 import {
   addProject,
   projectForPath,
@@ -44,8 +52,18 @@ import {
   shortPath,
 } from "./projects";
 import { api, desktop } from "./api";
-import { Health, Inspector, Pipelines, Settings } from "./components";
-import { names, ProviderMark } from "./ProviderMark";
+import {
+  Health,
+  Inspector,
+  Settings,
+  WorkflowProgressCard,
+} from "./components";
+import {
+  names,
+  PresetIcon,
+  ProviderIcon,
+  ProviderMark,
+} from "./ProviderMark";
 import type { Progress } from "./components";
 import {
   CopyButton,
@@ -59,6 +77,7 @@ import type {
   ProviderModelCatalog,
   PendingAttachment,
   PendingSteer,
+  Preset,
   Bootstrap,
   Message,
   Provider,
@@ -846,6 +865,209 @@ function AttachmentChip({
   );
 }
 
+function LeadPicker({
+  providers,
+  lead,
+  disabled,
+  onSelect,
+}: {
+  providers: Provider[];
+  lead: Provider | undefined;
+  disabled: boolean;
+  onSelect: (provider: Provider) => void;
+}) {
+  const t = useTranslations();
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  if (!lead || providers.length === 0) return null;
+
+  return (
+    <div className="lead-picker" ref={root}>
+      <button
+        type="button"
+        className={"lead-trigger " + lead}
+        disabled={disabled}
+        aria-expanded={open}
+        aria-label={`${t.leadTitle}: ${names[lead]}`}
+        title={`${t.leadTitle}: ${names[lead]}`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Crown size={11} className="lead-crown" />
+        <ProviderIcon provider={lead} size={14} />
+      </button>
+      {open && (
+        <div className="lead-popover" role="group" aria-label={t.leadAgent}>
+          <div className="lead-popover-title">{t.leadAgent}</div>
+          {providers.map((p) => {
+            const active = p === lead;
+            return (
+              <button
+                key={p}
+                type="button"
+                className="lead-option"
+                aria-pressed={active}
+                onClick={() => {
+                  onSelect(p);
+                  setOpen(false);
+                }}
+              >
+                <ProviderMark provider={p} />
+                <span>{names[p]}</span>
+                {active && <Check size={13} className="lead-check" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function WorkflowPicker({
+  presets,
+  selectedId,
+  disabled,
+  onSelect,
+}: {
+  presets: Preset[];
+  selectedId: string | null;
+  disabled: boolean;
+  onSelect: (id: string | null) => void;
+}) {
+  const t = useTranslations();
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const current = presets.find((p) => p.id === selectedId) ?? null;
+  const currentLabel = current
+    ? presetLabels(t, current.id, current.name, current.description).name
+    : t.noWorkflow;
+
+  return (
+    <div className="workflow-picker" ref={root}>
+      <button
+        type="button"
+        className={"workflow-trigger" + (current ? " active" : "")}
+        disabled={disabled}
+        aria-expanded={open}
+        aria-label={`${t.workflowMode}: ${currentLabel}`}
+        title={`${t.workflowMode}: ${currentLabel}`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        {current ? (
+          <PresetIcon presetId={current.id} size={15} />
+        ) : (
+          <Workflow size={15} />
+        )}
+        {current && <i className="workflow-active-dot" aria-hidden="true" />}
+      </button>
+      {open && (
+        <div
+          className="workflow-popover"
+          role="group"
+          aria-label={t.workflowMode}
+        >
+          <button
+            type="button"
+            className="workflow-option"
+            aria-pressed={selectedId === null}
+            onClick={() => {
+              onSelect(null);
+              setOpen(false);
+            }}
+          >
+            <span className="workflow-opt-icon">
+              <MessageSquare size={14} />
+            </span>
+            <span className="workflow-opt-body">
+              <span className="workflow-option-top">
+                <strong>{t.noWorkflow}</strong>
+                {selectedId === null && <Check size={13} />}
+              </span>
+              <span className="workflow-option-desc">{t.noWorkflowHint}</span>
+            </span>
+          </button>
+          <div className="workflow-popover-divider" />
+          {presets.map((item) => {
+            const labels = presetLabels(
+              t,
+              item.id,
+              item.name,
+              item.description,
+            );
+            const selected = selectedId === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className="workflow-option"
+                aria-pressed={selected}
+                onClick={() => {
+                  onSelect(item.id);
+                  setOpen(false);
+                }}
+              >
+                <span className={`workflow-opt-icon preset-${item.id}`}>
+                  <PresetIcon presetId={item.id} size={14} />
+                </span>
+                <span className="workflow-opt-body">
+                  <span className="workflow-option-top">
+                    <strong>{labels.name}</strong>
+                    {selected && <Check size={13} />}
+                  </span>
+                  <span className="workflow-option-desc">
+                    {labels.description}
+                  </span>
+                  <span className="workflow-option-stages">
+                    {item.stages.map((stage) => (
+                      <span key={stage.id} className="workflow-mini-stage">
+                        {pipelineLabel(t, stage.name)}
+                      </span>
+                    ))}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MessageCard({
   message,
   onInsert,
@@ -857,6 +1079,11 @@ function MessageCard({
   const language = useContext(LanguageContext);
   const provider =
     typeof message.author === "object" ? message.author.agent : null;
+  const localizedRole = message.role
+    ? message.role === "Lead" && language === "zh"
+      ? "主控"
+      : pipelineLabel(t, message.role)
+    : null;
   return (
     <article
       data-message-id={message.id}
@@ -881,16 +1108,14 @@ function MessageCard({
               ? t.you
               : t.pipeline}
         </strong>
-        {message.role && (
+        {localizedRole && (
           <span className="role-badge">
             {message.delegated_by
               ? (language === "zh" ? "↳ 由 " : "↳ Delegated by ") +
                 names[message.delegated_by] +
                 " · "
               : ""}
-            {message.role === "Lead" && language === "zh"
-              ? "主控"
-              : message.role}
+            {localizedRole}
           </span>
         )}
         <time dateTime={message.created_at}>
@@ -993,7 +1218,6 @@ function Studio({
   const language = useContext(LanguageContext);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeId, setActiveId] = useState("");
-  const [view, setView] = useState<"board" | "pipelines">("board");
   const [inspector, setInspector] = useState(true);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
@@ -1038,8 +1262,12 @@ function Studio({
   const [caret, setCaret] = useState<number | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
   const [dismissedMention, setDismissedMention] = useState(false);
-  const [goal, setGoal] = useState("");
-  const [presetId, setPresetId] = useState("");
+  const [presetsBySession, setPresetsBySession] = useState<
+    Record<string, string | null>
+  >({});
+  const selectedPresetId = presetsBySession[activeId] ?? null;
+  const setSelectedPresetId = (id: string | null) =>
+    setPresetsBySession((current) => ({ ...current, [activeId]: id }));
 
   const timeline = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
@@ -1210,9 +1438,6 @@ function Studio({
     const timer = setInterval(() => setNow(Date.now()), 100);
     return () => clearInterval(timer);
   }, [ticking]);
-  const preset =
-    bootstrap?.presets.find((item) => item.id === presetId) ??
-    bootstrap?.presets[0];
 
   function putSession(session: Session) {
     setSessions((current) => {
@@ -1390,7 +1615,6 @@ function Studio({
             (session) => !project || session.workspace_path === project.path,
           )?.id ?? "",
         );
-        setPresetId(state.presets[0]?.id ?? "");
         void api
           .refreshProviderModels()
           .then((provider_models) => {
@@ -1419,7 +1643,7 @@ function Studio({
         top: timeline.current.scrollHeight,
         behavior: "smooth",
       });
-  }, [activeId, active?.messages, activeStreams, view]);
+  }, [activeId, active?.messages, activeStreams, activeProgress]);
 
   async function refresh() {
     if (refreshing) return;
@@ -1472,9 +1696,7 @@ function Studio({
     setActiveId(id);
     setCaret(null);
     setDismissedMention(true);
-    setGoal("");
     setError("");
-    if (progress[id]) setPresetId(progress[id].presetId);
     // Running sessions already receive live events; a snapshot can lag behind them.
     if (id && !runningRef.current[id])
       void api
@@ -1485,7 +1707,10 @@ function Studio({
         .catch((error) => setError(explain(error)));
   }
 
-  function createSession(initialDraft = "") {
+  function createSession(
+    initialDraft = "",
+    initialPresetId: string | null = null,
+  ) {
     if (!bootstrap) return;
     void change(async () => {
       const titles = new Set(sessions.map((session) => session.title));
@@ -1501,8 +1726,14 @@ function Studio({
         ...current,
         [session.id]: initialDraft,
       }));
-      setView("board");
-      if (initialDraft) requestAnimationFrame(() => composer.current?.focus());
+      if (initialPresetId) {
+        setPresetsBySession((current) => ({
+          ...current,
+          [session.id]: initialPresetId,
+        }));
+      }
+      if (initialDraft || initialPresetId)
+        requestAnimationFrame(() => composer.current?.focus());
     });
   }
 
@@ -1646,6 +1877,68 @@ function Studio({
     });
   }
 
+  function startBoardWorkflow(
+    sessionId: string,
+    presetId: string,
+    content: string,
+    attachmentsToSend: PendingAttachment[],
+  ) {
+    void runSession(
+      { sessionId, presetId, goal: content },
+      async () => {
+        setProgress((current) => ({
+          ...current,
+          [sessionId]: {
+            presetId,
+            status: "running",
+            startedMs: Date.now(),
+            stageStartedMs: Date.now(),
+            output: {},
+          },
+        }));
+        try {
+          putSession(
+            await api.runBoardWorkflow(
+              sessionId,
+              presetId,
+              content,
+              attachmentsToSend.map(
+                ({ preview_url: _preview, ...attachment }) => attachment,
+              ),
+            ),
+          );
+          setProgress((current) => {
+            const next = { ...current };
+            delete next[sessionId];
+            return next;
+          });
+        } catch (error) {
+          const session = await api.getSession(sessionId).catch(() => undefined);
+          if (session) {
+            putSession(session);
+            const posted = session.messages.some((message) =>
+              message.attachments?.some((file) =>
+                attachmentsToSend.some(
+                  (attachment) => attachment.id === file.id,
+                ),
+              ),
+            );
+            if (!posted) addAttachments(sessionId, attachmentsToSend);
+          }
+          setProgress((current) => {
+            const next = { ...current };
+            delete next[sessionId];
+            return next;
+          });
+          throw error;
+        } finally {
+          setStreams((current) => ({ ...current, [sessionId]: [] }));
+          setPendingSteers((current) => ({ ...current, [sessionId]: [] }));
+        }
+      },
+    );
+  }
+
   function send(interruptNow = false) {
     const content = draft.trim();
     if (
@@ -1656,6 +1949,7 @@ function Studio({
       return;
     const sessionId = active.id;
     const attachmentsToSend = pendingAttachments;
+    const presetToRun = presetsBySession[sessionId] ?? null;
     follow.current = true;
     setDraft("");
     setCaret(null);
@@ -1673,7 +1967,20 @@ function Studio({
             interruptNow,
           );
           if (result.status === "not_running") {
-            startBoardTurn(sessionId, content, attachmentsToSend);
+            if (presetToRun) {
+              setPresetsBySession((current) => ({
+                ...current,
+                [sessionId]: null,
+              }));
+              startBoardWorkflow(
+                sessionId,
+                presetToRun,
+                content,
+                attachmentsToSend,
+              );
+            } else {
+              startBoardTurn(sessionId, content, attachmentsToSend);
+            }
           }
         } catch (error) {
           setDraftsBySession((current) => ({
@@ -1688,62 +1995,13 @@ function Studio({
       return;
     }
 
-    startBoardTurn(sessionId, content, attachmentsToSend);
-  }
-
-  function runPipeline() {
-    if (!active || !preset || !goal.trim() || runningRef.current[active.id])
+    if (presetToRun) {
+      setPresetsBySession((current) => ({ ...current, [sessionId]: null }));
+      startBoardWorkflow(sessionId, presetToRun, content, attachmentsToSend);
       return;
-    const session = active;
-    const presetId = preset.id;
-    const runGoal = goal.trim();
-    void runSession(
-      { sessionId: session.id, presetId, goal: runGoal },
-      async () => {
-        setProgress((current) => ({
-          ...current,
-          [session.id]: {
-            presetId,
-            status: "running",
-            startedMs: Date.now(),
-            stageStartedMs: Date.now(),
-            output: {},
-          },
-        }));
-        try {
-          const run = await api.runPipeline(
-            presetId,
-            runGoal,
-            session.id,
-            session.workspace_path,
-          );
-          setProgress((current) => ({
-            ...current,
-            [session.id]: {
-              presetId,
-              runId: run.id,
-              status: "completed",
-              output: Object.fromEntries(
-                run.steps.map((step) => [step.step_id, step]),
-              ),
-            },
-          }));
-        } catch (error) {
-          setProgress((current) => ({
-            ...current,
-            [session.id]: {
-              ...current[session.id],
-              status: "failed",
-              error: explain(error),
-            },
-          }));
-          return;
-        } finally {
-          setStreams((current) => ({ ...current, [session.id]: [] }));
-        }
-        putSession(await api.getSession(session.id));
-      },
-    );
+    }
+
+    startBoardTurn(sessionId, content, attachmentsToSend);
   }
 
   function compactActiveSession() {
@@ -1899,6 +2157,24 @@ function Studio({
   const effectiveLead =
     enabledProviders.find((p) => p === bootstrap?.config.lead_provider) ??
     enabledProviders[0];
+  const effectivePresets = (bootstrap?.presets ?? []).map((p) => ({
+    ...p,
+    stages: p.stages.map((s) => ({
+      ...s,
+      steps: s.steps.map((step) => ({
+        ...step,
+        provider: enabledProviders.includes(step.provider)
+          ? step.provider
+          : (effectiveLead ?? step.provider),
+      })),
+    })),
+  }));
+  const activePreset =
+    effectivePresets.find((p) => p.id === selectedPresetId) ?? null;
+  const runningWorkflowPreset =
+    activeProgress?.status === "running"
+      ? (effectivePresets.find((p) => p.id === activeProgress.presetId) ?? null)
+      : null;
   const quickPrompts =
     language === "zh"
       ? [
@@ -1921,20 +2197,6 @@ function Studio({
         <span className="brand" data-tauri-drag-region>
           <GitFork size={16} /> AgentDance
         </span>
-        <nav className="segmented" aria-label={t.workspaceView}>
-          <button
-            aria-pressed={view === "board"}
-            onClick={() => setView("board")}
-          >
-            <MessageSquare size={15} /> {t.boardTab}
-          </button>
-          <button
-            aria-pressed={view === "pipelines"}
-            onClick={() => setView("pipelines")}
-          >
-            <Workflow size={16} /> {t.pipelinesTab}
-          </button>
-        </nav>
         <div className="titlebar-actions">
           <button
             className="icon-button"
@@ -2389,11 +2651,9 @@ function Studio({
               </button>
             </div>
           )}
-          {view === "board" ? (
-            <>
-              <div
-                ref={timeline}
-                className="scroll-pane timeline"
+          <div
+            ref={timeline}
+            className="scroll-pane timeline"
                 onScroll={(event) => {
                   const pane = event.currentTarget;
                   follow.current =
@@ -2475,7 +2735,9 @@ function Studio({
                   }
                 }}
               >
-                {active?.messages.length || activeStreams?.length ? (
+                {active?.messages.length ||
+                activeStreams?.length ||
+                runningWorkflowPreset ? (
                   <div
                     className="content-width message-list"
                     aria-label={t.conversation}
@@ -2487,6 +2749,13 @@ function Studio({
                         onInsert={insertIntoComposer}
                       />
                     ))}
+                    {runningWorkflowPreset && activeProgress && (
+                      <WorkflowProgressCard
+                        now={now}
+                        preset={runningWorkflowPreset}
+                        progress={activeProgress}
+                      />
+                    )}
                     {activeStreams?.map((stream) => (
                       <article
                         key={stream.provider}
@@ -2556,6 +2825,7 @@ function Studio({
                                   createSession(prompt);
                                   return;
                                 }
+                                setSelectedPresetId(null);
                                 setDraft(prompt);
                                 composer.current?.focus();
                               }}
@@ -2563,6 +2833,42 @@ function Studio({
                               {prompt}
                             </button>
                           ))}
+                      </div>
+                    )}
+                    {effectivePresets.length > 0 && (
+                      <div
+                        className="empty-workflows"
+                        aria-label={t.pipelinePresets}
+                      >
+                        {effectivePresets.map((item) => {
+                          const labels = presetLabels(
+                            t,
+                            item.id,
+                            item.name,
+                            item.description,
+                          );
+                          const selected = selectedPresetId === item.id;
+                          return (
+                            <button
+                              key={item.id}
+                              type="button"
+                              className="empty-workflow-pill"
+                              aria-pressed={selected}
+                              title={labels.description}
+                              onClick={() => {
+                                if (!active) {
+                                  createSession("", item.id);
+                                  return;
+                                }
+                                setSelectedPresetId(selected ? null : item.id);
+                                composer.current?.focus();
+                              }}
+                            >
+                              <PresetIcon presetId={item.id} size={13} />{" "}
+                              {labels.name}
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                     {!active && bootstrap && (
@@ -2578,6 +2884,52 @@ function Studio({
               </div>
               <div className="composer-wrap">
                 <div className="composer-shell content-width">
+                  {activePreset &&
+                    !activeRunning &&
+                    activePendingSteers.length === 0 && (
+                      <div
+                        className="workflow-tray"
+                        role="region"
+                        aria-label={t.workflowMode}
+                      >
+                        <div className="workflow-tray-main">
+                          <span className="workflow-tray-name">
+                            <PresetIcon presetId={activePreset.id} size={13} />
+                            {
+                              presetLabels(
+                                t,
+                                activePreset.id,
+                                activePreset.name,
+                                activePreset.description,
+                              ).name
+                            }
+                          </span>
+                          <span className="workflow-tray-chain">
+                            {activePreset.stages.map((stage, idx) => (
+                              <span key={stage.id} className="workflow-tray-chain">
+                                {idx > 0 && (
+                                  <span className="workflow-tray-step-arrow">
+                                    →
+                                  </span>
+                                )}
+                                <span className="workflow-tray-step">
+                                  {pipelineLabel(t, stage.name)}
+                                </span>
+                              </span>
+                            ))}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="icon-button steer-tray-btn"
+                          title={t.clearWorkflow}
+                          aria-label={t.clearWorkflow}
+                          onClick={() => setSelectedPresetId(null)}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                    )}
                   {activePendingSteers.length > 0 && (
                     <div
                       className="steer-tray"
@@ -2766,7 +3118,9 @@ function Studio({
                       placeholder={
                         activeRunning
                           ? t.steerPlaceholder
-                          : t.composerPlaceholder
+                          : activePreset
+                            ? t.workflowPlaceholder
+                            : t.composerPlaceholder
                       }
                       onBlur={() => setCaret(null)}
                       onSelect={(event) => {
@@ -2860,86 +3214,139 @@ function Studio({
                       }}
                     />
                     <div className="composer-toolbar">
-                      <div className="mentions" aria-label={t.mention}>
-                        <select
-                          aria-label={language === "zh" ? "主控" : "Lead"}
-                          value={effectiveLead ?? ""}
-                          onChange={(event) => {
-                            if (bootstrap)
-                              void saveConfig({
-                                ...bootstrap.config,
-                                lead_provider: event.target.value as Provider,
-                              });
-                          }}
-                        >
-                          {enabledProviders.map((p) => (
-                            <option key={p} value={p}>
-                              {language === "zh" ? "主控" : "Lead"}: {names[p]}
-                            </option>
-                          ))}
-                        </select>
-                        {[
-                          ...enabledProviders,
-                          ...(enabledProviders.length >= 2 ? ["all"] : []),
-                        ].map((tag) => (
-                          <button
-                            type="button"
-                            className={tag}
-                            key={tag}
-                            disabled={!active}
-                            onClick={() => mention(tag)}
-                          >
-                            @{tag}
-                          </button>
-                        ))}
+                      <div className="composer-left">
+                        <WorkflowPicker
+                          presets={effectivePresets}
+                          selectedId={selectedPresetId}
+                          disabled={!active || activeRunning}
+                          onSelect={setSelectedPresetId}
+                        />
+                        {!activePreset && (
+                          <>
+                            <LeadPicker
+                              providers={enabledProviders}
+                              lead={effectiveLead}
+                              disabled={!active || activeRunning}
+                              onSelect={(provider) => {
+                                if (bootstrap)
+                                  void saveConfig({
+                                    ...bootstrap.config,
+                                    lead_provider: provider,
+                                  });
+                              }}
+                            />
+                            <span
+                              className="toolbar-sep"
+                              aria-hidden="true"
+                            />
+                            <div
+                              className="mention-group"
+                              role="group"
+                              aria-label={t.mention}
+                            >
+                              <AtSign
+                                size={12}
+                                className="mention-at"
+                                aria-hidden="true"
+                              />
+                              {enabledProviders.map((provider) => (
+                                <button
+                                  type="button"
+                                  className={"mention-icon-btn " + provider}
+                                  key={provider}
+                                  disabled={!active}
+                                  title={`@${provider} · ${names[provider]}`}
+                                  aria-label={`@${provider}`}
+                                  onClick={() => mention(provider)}
+                                >
+                                  <ProviderIcon provider={provider} size={14} />
+                                </button>
+                              ))}
+                              {enabledProviders.length >= 2 && (
+                                <button
+                                  type="button"
+                                  className="mention-icon-btn all"
+                                  key="all"
+                                  disabled={!active}
+                                  title={`@all · ${t.allAgents}`}
+                                  aria-label="@all"
+                                  onClick={() => mention("all")}
+                                >
+                                  <Users size={14} />
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        className="attach-button"
-                        disabled={!active || attachmentBusy}
-                        title={t.attachFiles}
-                        aria-label={t.attachFiles}
-                        onClick={pickAttachments}
-                      >
-                        <Paperclip size={16} />
-                      </button>
-                      {active && !activeRunning && (
+                      <div className="composer-right">
                         <button
                           type="button"
                           className="attach-button"
-                          disabled={
-                            !active.messages.length &&
-                            !Object.keys(active.provider_threads ?? {}).length
-                          }
-                          title={t.compactContext}
-                          aria-label={t.compactContext}
-                          onClick={compactActiveSession}
+                          disabled={!active || attachmentBusy}
+                          title={t.attachFiles}
+                          aria-label={t.attachFiles}
+                          onClick={pickAttachments}
                         >
-                          <Minimize2 size={15} />
+                          <Paperclip size={15} />
                         </button>
-                      )}
-                      {active && (
-                        <button
-                          type="button"
-                          className="workspace-chip"
-                          title={active.workspace_path}
-                          aria-label={
-                            t.sessionWorkspace + " · " + active.workspace_path
-                          }
-                          onClick={() => browseSessionWorkspace(active)}
-                        >
-                          <FolderOpen size={15} />{" "}
-                          <span>
-                            {active.workspace_path
-                              .split(/[\\/]+/)
-                              .filter(Boolean)
-                              .pop() ?? active.workspace_path}
-                          </span>
-                        </button>
-                      )}
-                      {activeRunning ? (
-                        draft.trim() || pendingAttachments.length > 0 ? (
-                          <>
+                        {active && !activeRunning && (
+                          <button
+                            type="button"
+                            className="attach-button"
+                            disabled={
+                              !active.messages.length &&
+                              !Object.keys(active.provider_threads ?? {}).length
+                            }
+                            title={t.compactContext}
+                            aria-label={t.compactContext}
+                            onClick={compactActiveSession}
+                          >
+                            <Minimize2 size={15} />
+                          </button>
+                        )}
+                        {active && (
+                          <button
+                            type="button"
+                            className="attach-button workspace-icon-btn"
+                            title={`${t.sessionWorkspace} · ${active.workspace_path}`}
+                            aria-label={
+                              t.sessionWorkspace + " · " + active.workspace_path
+                            }
+                            onClick={() => browseSessionWorkspace(active)}
+                          >
+                            <FolderOpen size={15} />
+                            {project?.path &&
+                              active.workspace_path !== project.path && (
+                                <i
+                                  className="workspace-dot"
+                                  aria-hidden="true"
+                                />
+                              )}
+                          </button>
+                        )}
+                        {activeRunning ? (
+                          draft.trim() || pendingAttachments.length > 0 ? (
+                            <>
+                              <button
+                                type="button"
+                                className="stop-icon-button"
+                                title={t.stop}
+                                aria-label={t.stop}
+                                onClick={cancelActiveRun}
+                              >
+                                <Square size={12} fill="currentColor" />
+                              </button>
+                              <button
+                                className="primary send"
+                                disabled={!active || attachmentBusy}
+                                title={t.queueSteerShortcut}
+                                aria-label={t.queueSteer}
+                              >
+                                <ArrowUp size={16} />
+                              </button>
+                            </>
+                          ) : (
                             <button
                               type="button"
                               className="stop-icon-button"
@@ -2949,75 +3356,26 @@ function Studio({
                             >
                               <Square size={12} fill="currentColor" />
                             </button>
-                            <button
-                              className="primary send"
-                              disabled={!active || attachmentBusy}
-                              title={t.queueSteerShortcut}
-                              aria-label={t.queueSteer}
-                            >
-                              <ArrowUp size={16} />
-                            </button>
-                          </>
+                          )
                         ) : (
                           <button
-                            type="button"
-                            className="stop-button"
-                            title={t.stop}
-                            aria-label={t.stop}
-                            onClick={cancelActiveRun}
+                            className="primary send"
+                            disabled={
+                              !active ||
+                              attachmentBusy ||
+                              (!draft.trim() && !pendingAttachments.length)
+                            }
+                            title={t.sendShortcut}
+                            aria-label={t.send}
                           >
-                            <Square size={12} fill="currentColor" /> {t.stop}
+                            <ArrowUp size={16} />
                           </button>
-                        )
-                      ) : (
-                        <button
-                          className="primary send"
-                          disabled={
-                            !active ||
-                            attachmentBusy ||
-                            (!draft.trim() && !pendingAttachments.length)
-                          }
-                          title={t.sendShortcut}
-                          aria-label={t.send}
-                        >
-                          <ArrowUp size={16} /> <kbd>↵</kbd>
-                        </button>
-                      )}
+                        )}
+                      </div>
                     </div>
                   </form>
                 </div>
               </div>
-            </>
-          ) : (
-            <>
-              <Pipelines
-                now={now}
-                presets={(bootstrap?.presets ?? []).map((p) => ({
-                  ...p,
-                  stages: p.stages.map((s) => ({
-                    ...s,
-                    steps: s.steps.map((step) => ({
-                      ...step,
-                      provider: enabledProviders.includes(step.provider)
-                        ? step.provider
-                        : (effectiveLead ?? step.provider),
-                    })),
-                  })),
-                }))}
-                preset={preset}
-                selectPreset={setPresetId}
-                goal={goal}
-                setGoal={setGoal}
-                progress={
-                  activeProgress?.presetId === preset?.id
-                    ? activeProgress
-                    : undefined
-                }
-                disabled={!active || activeRunning}
-                run={runPipeline}
-              />
-            </>
-          )}
         </main>
         {inspector && (
           <Inspector

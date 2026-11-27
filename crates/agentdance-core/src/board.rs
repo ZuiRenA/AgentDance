@@ -87,7 +87,7 @@ pub struct AgentEngine {
     board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     sleep_inhibitor: SleepInhibitor,
 }
-struct ActiveTurn<'a> {
+pub(crate) struct ActiveTurn<'a> {
     engine: &'a AgentEngine,
     session_id: &'a str,
 }
@@ -122,12 +122,40 @@ impl Drop for ActiveBgCompact<'_> {
     }
 }
 impl AgentEngine {
-    fn preempt_auto_compact(&self, session_id: &str) -> bool {
+    pub(crate) fn preempt_auto_compact(&self, session_id: &str) -> bool {
         self.bg_compact_cancels
             .lock()
             .expect("bg compact lock poisoned")
             .get(session_id)
             .is_some_and(|sender| sender.send(true).is_ok())
+    }
+    pub(crate) fn register_session_run<'a>(
+        &'a self,
+        session_id: &'a str,
+        accepts_steers: bool,
+    ) -> (watch::Receiver<bool>, ActiveTurn<'a>) {
+        let (cancel_tx, cancel) = watch::channel(false);
+        self.active_runs
+            .lock()
+            .expect("run lock poisoned")
+            .insert(
+                session_id.into(),
+                SessionRunControl {
+                    cancel_tx,
+                    accepts_steers,
+                    stop_requested: false,
+                    interrupt_for_steer: false,
+                    promoted_steer_id: None,
+                    pending_steers: Vec::new(),
+                },
+            );
+        (
+            cancel,
+            ActiveTurn {
+                engine: self,
+                session_id,
+            },
+        )
     }
     pub fn cancel_session(&self, session_id: &str) -> bool {
         let (fg, cleared_pending) = {
@@ -489,7 +517,7 @@ impl AgentEngine {
             .await
     }
 
-    fn board_turn(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn board_turn(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         {
             let mut turns = self.board_turns.lock().expect("board turn lock poisoned");
             turns.retain(|_, turn| turn.strong_count() > 0);
@@ -1398,7 +1426,7 @@ fn supports_native_compact(provider: ProviderKind, config: &AppConfig) -> bool {
     }
 }
 
-fn board_prompt(
+pub(crate) fn board_prompt(
     latest: &str,
     summary: Option<&str>,
     history: &[Message],

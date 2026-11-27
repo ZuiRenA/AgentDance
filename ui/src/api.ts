@@ -100,6 +100,18 @@ export const api = {
       sessionId,
       cwd,
     }),
+  runBoardWorkflow: (
+    sessionId: string,
+    presetId: string,
+    content: string,
+    attachments: Attachment[],
+  ) =>
+    invoke<Session>("run_board_workflow", {
+      sessionId,
+      presetId,
+      content,
+      attachments,
+    }),
   updateConfig: (config: AppConfig) =>
     invoke<AppConfig>("update_config", { config }),
   onEvent: (onEvent: (event: WorkflowEvent) => void) =>
