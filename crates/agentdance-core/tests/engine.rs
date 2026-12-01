@@ -3214,3 +3214,67 @@ fn delegation_parser_repairs_control_chars_invalid_escapes_unescaped_quotes_and_
     assert_eq!(parsed.len(), 1);
     assert!(parsed[0].task.contains("Finish WP-3"));
 }
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumed_thread_inactivity_timeout_evicts_wedged_thread_for_next_turn() {
+    use agentdance_core::models::Author;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    // Turn 1 returns a conversation_id. Any resumed call with --conversation hangs (> 1s).
+    // Fresh calls without --conversation succeed immediately.
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--conversation" ]; then
+    sleep 5
+    exit 0
+  fi
+done
+printf '%s\n' '{"event":"init","conversation_id":"agy-wedged-1"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","text_delta":"Fresh turn succeeded"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Fresh turn succeeded"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    gemini.timeout_secs = 1;
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let store = Store::new(temp.path().join("state"));
+    let engine = AgentEngine::new(store.clone(), config);
+    let session = engine.create_session("wedged-thread", temp.path().into()).unwrap();
+
+    // Turn 1 succeeds and stores agy-wedged-1.
+    let turn1 = engine.post_message(&session.id, "first").await.unwrap();
+    assert_eq!(turn1[0].content, "Fresh turn succeeded");
+    assert_eq!(
+        store.load_session(&session.id).unwrap().provider_threads.get(&Gemini).map(String::as_str),
+        Some("agy-wedged-1")
+    );
+
+    // Turn 2 resumes agy-wedged-1, times out with no partial output, and must evict agy-wedged-1.
+    let turn2 = engine.post_message(&session.id, "second").await.unwrap();
+    assert_eq!(turn2[0].author, Author::System);
+    assert!(turn2[0].content.contains("timed out after"));
+    assert!(
+        !store.load_session(&session.id).unwrap().provider_threads.contains_key(&Gemini),
+        "wedged thread should be evicted after empty inactivity timeout"
+    );
+
+    // Turn 3 starts fresh (without --conversation) and succeeds immediately!
+    let turn3 = engine.post_message(&session.id, "third").await.unwrap();
+    assert_eq!(turn3[0].author, Author::Agent(Gemini));
+    assert_eq!(turn3[0].content, "Fresh turn succeeded");
+}

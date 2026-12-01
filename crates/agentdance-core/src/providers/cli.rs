@@ -153,6 +153,7 @@ pub async fn run(
                 &chunk,
                 &on_thinking,
                 &tool_active,
+                &activity,
                 &mut output
             ),
             read_plain(stderr, &|_| {}, &mut stderr_output),
@@ -592,12 +593,98 @@ fn concise(text: &str) -> String {
     short
 }
 
+fn agy_transcript_path(conversation_id: &str) -> Option<PathBuf> {
+    if conversation_id.is_empty()
+        || !conversation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(conversation_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+}
+
+fn drain_agy_transcript(
+    path: &std::path::Path,
+    offset: &mut u64,
+    seen_steps: &mut HashSet<u64>,
+    saw_stdout_thinking: bool,
+    on_thinking: &impl Fn(String),
+    activity: &watch::Sender<Instant>,
+    output: &mut StreamOutput,
+) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let len = meta.len();
+    if len <= *offset {
+        return;
+    }
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity((len - *offset).min(256 * 1024) as usize);
+    if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return;
+    }
+    let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+        return;
+    };
+    *offset += (last_nl + 1) as u64;
+    activity.send_replace(Instant::now());
+    let text = String::from_utf8_lossy(&buf[..=last_nl]);
+    for line in text.lines() {
+        let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if row["type"].as_str() != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let step_index = row["step_index"].as_u64();
+        if let Some(idx) = step_index {
+            if !seen_steps.insert(idx) {
+                continue;
+            }
+        }
+        if saw_stdout_thinking {
+            continue;
+        }
+        if let Some(thought) = row["thinking"].as_str().map(str::trim) {
+            if !thought.is_empty() {
+                let mut block = String::new();
+                if needs_leading_newline(&output.thinking, &block) {
+                    block.push('\n');
+                }
+                block.push_str(thought);
+                block.push('\n');
+                on_thinking(block.clone());
+                output.thinking.get_or_insert_default().push_str(&block);
+            }
+        }
+    }
+}
+
 async fn read_stdout(
     reader: impl AsyncRead + Unpin,
     mode: StreamMode,
     chunk: &impl Fn(String),
     on_thinking: &impl Fn(String),
     tool_active: &watch::Sender<bool>,
+    activity_tx: &watch::Sender<Instant>,
     output: &mut StreamOutput,
 ) -> std::io::Result<()> {
     if matches!(mode, StreamMode::Plain) {
@@ -613,7 +700,38 @@ async fn read_stdout(
     let mut claude_message = "claude".to_owned();
     let mut claude_blocks = HashMap::<u64, String>::new();
     let mut claude_tool_ids = HashSet::<String>::new();
-    while let Some(line) = lines.next_line().await? {
+    let mut transcript_path: Option<PathBuf> = None;
+    let mut transcript_offset: u64 = 0;
+    let mut transcript_seen_steps = HashSet::<u64>::new();
+    let mut saw_stdout_thinking = false;
+    let mut transcript_poll = tokio::time::interval(Duration::from_millis(600));
+    transcript_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let next_line = if matches!(mode, StreamMode::Agy) && transcript_path.is_some() {
+            tokio::select! {
+                biased;
+                res = lines.next_line() => res?,
+                _ = transcript_poll.tick() => {
+                    if let Some(path) = transcript_path.as_deref() {
+                        drain_agy_transcript(
+                            path,
+                            &mut transcript_offset,
+                            &mut transcript_seen_steps,
+                            saw_stdout_thinking,
+                            on_thinking,
+                            activity_tx,
+                            output,
+                        );
+                    }
+                    continue;
+                }
+            }
+        } else {
+            lines.next_line().await?
+        };
+        let Some(line) = next_line else {
+            break;
+        };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             let line = line.trim();
             if matches!(mode, StreamMode::Agy)
@@ -640,8 +758,16 @@ async fn read_stdout(
             StreamMode::Agy => match value["event"].as_str().unwrap_or_default() {
                 "init" => {
                     output.thread_id = value["conversation_id"].as_str().map(str::to_owned);
+                    if let Some(cid) = output.thread_id.as_deref() {
+                        if let Some(path) = agy_transcript_path(cid) {
+                            transcript_offset =
+                                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                            transcript_path = Some(path);
+                        }
+                    }
                 }
                 "thinking" | "thought" | "reasoning" => {
+                    saw_stdout_thinking = true;
                     let t_delta = first_text(
                         &value,
                         &["thinking_delta", "thought_delta", "reasoning_delta", "delta"],
@@ -698,6 +824,7 @@ async fn read_stdout(
                         t_delta = step["text_delta"].as_str().unwrap_or_default().into();
                     }
                     if !t_delta.is_empty() {
+                        saw_stdout_thinking = true;
                         let prev = reasoning.entry(id.clone()).or_default();
                         let is_new = prev.is_empty();
                         prev.push_str(&t_delta);
@@ -708,6 +835,7 @@ async fn read_stdout(
                     } else {
                         let full_thinking = agy_thinking_text(step, is_thinking_step);
                         if !full_thinking.is_empty() {
+                            saw_stdout_thinking = true;
                             let prev = reasoning.entry(id.clone()).or_default();
                             let is_new = prev.is_empty();
                             let piece = append_delta(prev, full_thinking);
@@ -1125,6 +1253,19 @@ async fn read_stdout(
                     .or_default()
                     .push_str(&delta);
             }
+        }
+    }
+    if matches!(mode, StreamMode::Agy) {
+        if let Some(path) = transcript_path.as_deref() {
+            drain_agy_transcript(
+                path,
+                &mut transcript_offset,
+                &mut transcript_seen_steps,
+                saw_stdout_thinking,
+                on_thinking,
+                activity_tx,
+                output,
+            );
         }
     }
     Ok(())

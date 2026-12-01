@@ -497,6 +497,16 @@ impl AgentEngine {
         }
         Ok(session)
     }
+
+    fn clear_provider_thread(&self, id: &str, provider: ProviderKind) -> Result<()> {
+        let _guard = self.store.lock_sessions()?;
+        let mut session = self.get_session(id)?;
+        if session.provider_threads.remove(&provider).is_some() {
+            session.updated_at = Utc::now();
+            self.store.save_session(&session)?;
+        }
+        Ok(())
+    }
     pub fn save_attachment(
         &self,
         session_id: &str,
@@ -1233,14 +1243,31 @@ impl AgentEngine {
                                     error.as_deref().unwrap_or("(none)"),
                                 )
                             });
+                            let evict_wedged_thread = error
+                                .as_deref()
+                                .is_some_and(|detail| {
+                                    detail.contains("timed out after")
+                                        && partial.trim().is_empty()
+                                        && thread_id.is_some()
+                                });
+                            if evict_wedged_thread {
+                                self.clear_provider_thread(&session.id, task.agent)?;
+                                *thread = None;
+                            }
                             self.append_with_thread(
                                 &session.id,
                                 vec![reply.clone()],
                                 extract_artifacts(&reply),
-                                captured_thread.clone().map(|id| (task.agent, id)),
+                                if evict_wedged_thread {
+                                    None
+                                } else {
+                                    captured_thread.clone().map(|id| (task.agent, id))
+                                },
                             )?;
-                            if let Some(id) = captured_thread {
-                                *thread = Some(id);
+                            if !evict_wedged_thread {
+                                if let Some(id) = captured_thread {
+                                    *thread = Some(id);
+                                }
                             }
                             Ok::<_, anyhow::Error>((Some(reply), observation))
                         }

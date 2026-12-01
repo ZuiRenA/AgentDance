@@ -118,6 +118,8 @@ const FRESH_PRECONDITION_NOTICE: &str =
     "\n↻ Existing thread failed with FAILED_PRECONDITION; retrying once on a fresh conversation…\n";
 const INACTIVITY_RESUME_NOTICE: &str =
     "\n↻ Stream stalled (inactivity timeout); resuming conversation…\n";
+const INACTIVITY_FRESH_NOTICE: &str =
+    "\n↻ Resumed thread stalled (inactivity timeout); switching to a fresh conversation…\n";
 
 fn is_startup_eligibility_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
@@ -378,22 +380,33 @@ impl ProviderRegistry {
                                 && is_inactivity_timeout_error(&detail)
                             {
                                 inactivity_retried = true;
+                                let was_resumed_thread = attempt_req.thread_id.is_some();
+                                let attempt_had_text = error
+                                    .downcast_ref::<CliFailure>()
+                                    .is_some_and(|failure| !failure.content.trim().is_empty());
+                                let switch_to_fresh = was_resumed_thread && !attempt_had_text;
                                 if let Some(failure) = error.downcast_mut::<CliFailure>() {
-                                    prior.thread_id = failure
-                                        .thread_id
-                                        .clone()
-                                        .or_else(|| attempt_req.thread_id.clone());
+                                    prior.thread_id = if switch_to_fresh {
+                                        None
+                                    } else {
+                                        failure
+                                            .thread_id
+                                            .clone()
+                                            .or_else(|| attempt_req.thread_id.clone())
+                                    };
                                     if let Some(text) = &failure.thinking {
                                         prior.thinking.get_or_insert_default().push_str(text);
                                     }
                                     prepend_content(&mut failure.content, &prior.content);
                                     prior.content = std::mem::take(&mut failure.content);
                                 }
-                                thinking(INACTIVITY_RESUME_NOTICE.into());
-                                prior
-                                    .thinking
-                                    .get_or_insert_default()
-                                    .push_str(INACTIVITY_RESUME_NOTICE);
+                                let notice = if switch_to_fresh {
+                                    INACTIVITY_FRESH_NOTICE
+                                } else {
+                                    INACTIVITY_RESUME_NOTICE
+                                };
+                                thinking(notice.into());
+                                prior.thinking.get_or_insert_default().push_str(notice);
                                 let cancelled = async {
                                     if let Some(rx) = cancel.as_mut() {
                                         loop {
@@ -412,7 +425,7 @@ impl ProviderRegistry {
                                     }
                                     () = tokio::time::sleep(Duration::from_secs(2)) => {}
                                 }
-                                if prior.thread_id.is_some() {
+                                if !switch_to_fresh && prior.thread_id.is_some() {
                                     attempt_req.thread_id = prior.thread_id.clone();
                                     attempt_req.prompt = INACTIVITY_CONTINUATION_PROMPT.into();
                                 } else {
@@ -422,6 +435,7 @@ impl ProviderRegistry {
                                         best_prior_content.clone_from(&prior.content);
                                     }
                                     prior.content.clear();
+                                    prior.thread_id = None;
                                     reset_stream();
                                 }
                                 continue;
