@@ -950,6 +950,11 @@ impl AgentEngine {
                     session.workspace_path.display()
                 ));
             }
+            reminder.push_str(
+                "\nWhen asking the user to choose between concrete options, append a fenced ```choices \
+                 JSON block at the end of your reply (do not duplicate the options as plain bullets): \
+                 {\"question\":\"...\",\"multi_select\":false,\"options\":[{\"label\":\"...\",\"detail\":\"...\",\"recommended\":true}]}.",
+            );
             let latest_prompt = if from_interrupt {
                 format!(
                     "The user interrupted the previous in-progress step to steer the conversation. \
@@ -1195,11 +1200,32 @@ impl AgentEngine {
                             }
                             let (mut reply, captured_thread, error, partial) = match result {
                                 Ok(response) => {
+                                    let (clean_content, fence_questions) =
+                                        extract_choice_questions(&response.content);
+                                    let mut questions = response.questions;
+                                    for q in fence_questions {
+                                        if !questions.iter().any(|existing| existing == &q) {
+                                            questions.push(q);
+                                        }
+                                    }
+                                    let display_content = if clean_content.trim().is_empty()
+                                        && !questions.is_empty()
+                                    {
+                                        questions
+                                            .iter()
+                                            .map(|q| q.question.trim())
+                                            .filter(|s| !s.is_empty())
+                                            .collect::<Vec<_>>()
+                                            .join("\n\n")
+                                    } else {
+                                        clean_content
+                                    };
                                     let mut reply = message(
                                         Author::Agent(response.provider),
-                                        response.content,
+                                        display_content,
                                     );
                                     reply.thinking = response.thinking;
+                                    reply.questions = questions;
                                     reply.latency_ms = Some(response.latency_ms);
                                     (reply, response.thread_id, None, "")
                                 }
@@ -1504,6 +1530,7 @@ pub(crate) fn message(author: Author, content: String) -> Message {
         mentions: parse_mentions(&content),
         content,
         thinking: None,
+        questions: Vec::new(),
         latency_ms: None,
         created_at: Utc::now(),
     }
@@ -1524,6 +1551,12 @@ static FENCE: LazyLock<Regex> = LazyLock::new(|| {
 static DELEGATE_FENCE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ms)^[ \t]*```([ \t]*(?:(?i:json)[ \t]+)?(?i:delegate)[ \t]*)\r?\n(.*?)(^[ \t]*```[^\r\n]*$|\z)",
+    )
+    .unwrap()
+});
+static CHOICES_FENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?ms)^[ \t]*```([ \t]*(?:(?i:json)[ \t]+)?(?i:choices)[ \t]*)\r?\n(.*?)(^[ \t]*```[^\r\n]*$|\z)",
     )
     .unwrap()
 });
@@ -1560,13 +1593,55 @@ fn is_delegation_label(label: &str) -> bool {
     }
 }
 
+fn is_choices_label(label: &str) -> bool {
+    let mut words = label.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some(tag), None, None) => tag.eq_ignore_ascii_case("choices"),
+        (Some(format), Some(tag), None) => {
+            format.eq_ignore_ascii_case("json") && tag.eq_ignore_ascii_case("choices")
+        }
+        _ => false,
+    }
+}
+
+pub fn extract_choice_questions(content: &str) -> (String, Vec<ChoiceQuestion>) {
+    let mut questions = Vec::new();
+    let cleaned = CHOICES_FENCE.replace_all(content, |capture: &regex::Captures<'_>| {
+        let raw = capture[2].trim();
+        let parsed_val = serde_json::from_str::<serde_json::Value>(raw).or_else(|_| {
+            let p1 = repair_delegation_json_pass1(raw);
+            serde_json::from_str::<serde_json::Value>(&p1).or_else(|_| {
+                let p2 = repair_delegation_json_pass2(&p1);
+                serde_json::from_str::<serde_json::Value>(&p2)
+            })
+        });
+        if let Ok(val) = parsed_val {
+            let parsed = crate::providers::parse_native_questions(&val);
+            if !parsed.is_empty() {
+                for q in parsed {
+                    if !questions.iter().any(|existing| existing == &q) {
+                        questions.push(q);
+                    }
+                }
+                return String::new();
+            }
+        }
+        capture[0].to_owned()
+    });
+    (cleaned.trim().to_owned(), questions)
+}
+
 fn extract_artifacts(reply: &Message) -> Vec<Artifact> {
     if !matches!(reply.author, Author::Agent(_)) {
         return Vec::new();
     }
     let mut artifacts = FENCE
         .captures_iter(&reply.content)
-        .filter(|captures| !captures[3].is_empty() && !is_delegation_label(&captures[1]))
+        .filter(|captures| {
+            !captures[3].is_empty()
+                && !is_delegation_label(&captures[1])
+                && !is_choices_label(&captures[1])
+        })
         .map(|captures| {
             let label = captures[1].trim();
             let kind = match label {
@@ -1588,7 +1663,7 @@ fn extract_artifacts(reply: &Message) -> Vec<Artifact> {
         .collect::<Vec<_>>();
     let without_delegations =
         FENCE.replace_all(&reply.content, |captures: &regex::Captures<'_>| {
-            if is_delegation_label(&captures[1]) {
+            if is_delegation_label(&captures[1]) || is_choices_label(&captures[1]) {
                 String::new()
             } else {
                 captures[0].to_owned()

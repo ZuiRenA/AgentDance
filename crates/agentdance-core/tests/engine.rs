@@ -3278,3 +3278,78 @@ printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Fresh 
     assert_eq!(turn3[0].author, Author::Agent(Gemini));
     assert_eq!(turn3[0].content, "Fresh turn succeeded");
 }
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn structured_questions_captured_from_native_tools_and_choices_block() {
+    use agentdance_core::board::extract_choice_questions;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // 1. Unified ```choices protocol extraction + stripping + artifact exclusion
+    let text = "请选择本次分工：\n```choices\n{\"question\":\"本次实现分工方式\",\"multi_select\":false,\"options\":[{\"label\":\"并行实现\",\"detail\":\"后端/Web/App并行并交叉验收\",\"recommended\":true},{\"label\":\"Codex 单独实现\"}]}\n```";
+    let (clean, qs) = extract_choice_questions(text);
+    assert_eq!(clean, "请选择本次分工：");
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].options.len(), 2);
+    assert!(qs[0].options[0].recommended);
+    assert_eq!(qs[0].options[0].label, "并行实现");
+
+    // 2. AGY native ask_question with JSON-encoded questions string
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"agy-q-1"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","state":"DONE","tool_name":"ask_question","tool_info":{"parameters":{"questions":"[{\"is_multi_select\":false,\"options\":[\"(Recommended) 测试环境 test：https://ac-test.example.com\",\"本机后端 local\"],\"question\":\"请问连接哪个环境？\"}]"}}}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":""}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Claude native AskUserQuestion with input_json_delta
+    let claude = temp.path().join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-q-1"}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_1","name":"AskUserQuestion","input":{}}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"questions\":[{\"question\":\"Pick scopes\",\"multiSelect\":true,\"options\":[{\"label\":\"Backend\",\"description\":\"Java API\"},{\"label\":\"Web\",\"description\":\"React UI\"}]}]}"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+printf '%s\n' '{"type":"result","result":"Pick scopes"}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini_cfg = config.providers.get_mut(&Gemini).unwrap();
+    gemini_cfg.binary = agy.display().to_string();
+    gemini_cfg.args = vec!["-p".into(), "{prompt}".into()];
+    let claude_cfg = config.providers.get_mut(&Claude).unwrap();
+    claude_cfg.enabled = true;
+    claude_cfg.binary = claude.display().to_string();
+    claude_cfg.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine.create_session("questions", temp.path().into()).unwrap();
+
+    let r1 = engine.post_message(&session.id, "@gemini deploy").await.unwrap();
+    assert_eq!(r1[0].questions.len(), 1);
+    assert_eq!(r1[0].questions[0].question, "请问连接哪个环境？");
+    assert_eq!(r1[0].questions[0].options.len(), 2);
+    assert!(r1[0].questions[0].options[0].recommended);
+    assert_eq!(r1[0].questions[0].options[0].label, "测试环境 test");
+
+    let r2 = engine.post_message(&session.id, "@claude scope").await.unwrap();
+    assert_eq!(r2[0].questions.len(), 1);
+    assert!(r2[0].questions[0].multi_select);
+    assert_eq!(r2[0].questions[0].options.len(), 2);
+    assert_eq!(r2[0].questions[0].options[0].label, "Backend");
+    assert_eq!(r2[0].questions[0].options[0].detail.as_deref(), Some("Java API"));
+}

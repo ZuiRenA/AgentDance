@@ -1,5 +1,9 @@
 use super::AgentRequest;
-use crate::{config::ProviderConfig, discovery::normalized_path, models::ProviderKind};
+use crate::{
+    config::ProviderConfig,
+    discovery::normalized_path,
+    models::{ChoiceQuestion, ProviderKind, QuestionOption},
+};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::{HashMap, HashSet},
@@ -20,6 +24,7 @@ pub(super) struct StreamOutput {
     pub content: String,
     pub thinking: Option<String>,
     pub thread_id: Option<String>,
+    pub questions: Vec<ChoiceQuestion>,
     errors: String,
     failed: bool,
     fatal_failed: bool,
@@ -35,6 +40,7 @@ pub(crate) struct CliFailure {
     pub content: String,
     pub thinking: Option<String>,
     pub thread_id: Option<String>,
+    pub questions: Vec<ChoiceQuestion>,
 }
 
 impl std::fmt::Display for CliFailure {
@@ -178,9 +184,22 @@ pub async fn run(
             output.content = output.fallback.clone();
             chunk(output.content.clone());
         }
+        if output.content.trim().is_empty() && !output.questions.is_empty() {
+            let fallback_q = output
+                .questions
+                .iter()
+                .map(|q| q.question.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !fallback_q.is_empty() {
+                output.content = fallback_q;
+                chunk(output.content.clone());
+            }
+        }
         if output.failed
             && !output.fatal_failed
-            && !output.content.trim().is_empty()
+            && (!output.content.trim().is_empty() || !output.questions.is_empty())
             && (output.result_succeeded || output.recovered_after_error)
         {
             output.failed = false;
@@ -191,7 +210,9 @@ pub async fn run(
             output.errors.trim()
         );
         ensure!(
-            req.prompt == "/compact" || !output.content.trim().is_empty(),
+            req.prompt == "/compact"
+                || !output.content.trim().is_empty()
+                || !output.questions.is_empty(),
             "{provider} completed its tool steps without producing a final text reply. {} {}",
             diagnostics.trim(),
             output.result_diagnostic
@@ -272,6 +293,7 @@ pub async fn run(
             content: output.content,
             thinking: output.thinking,
             thread_id: output.thread_id,
+            questions: output.questions,
         }
         .into()),
     }
@@ -607,6 +629,167 @@ fn concise(text: &str) -> String {
     short
 }
 
+fn parse_option_entry(raw: &serde_json::Value) -> Option<QuestionOption> {
+    if let Some(text) = raw.as_str() {
+        return parse_option_string(text, None, false);
+    }
+    let obj = raw.as_object()?;
+    let label = obj
+        .get("label")
+        .or_else(|| obj.get("title"))
+        .or_else(|| obj.get("text"))
+        .or_else(|| obj.get("value"))
+        .and_then(serde_json::Value::as_str)?;
+    let detail = obj
+        .get("detail")
+        .or_else(|| obj.get("description"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let recommended = obj
+        .get("recommended")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    parse_option_string(label, detail, recommended)
+}
+
+fn parse_option_string(
+    raw: &str,
+    explicit_detail: Option<String>,
+    explicit_recommended: bool,
+) -> Option<QuestionOption> {
+    let mut text = raw.trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    let mut recommended = explicit_recommended;
+    for prefix in ["(Recommended)", "（推荐）", "[推荐]", "Recommended:", "推荐：", "推荐:"] {
+        if let Some(rest) = text
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| text[prefix.len()..].trim().to_owned())
+        {
+            recommended = true;
+            text = rest;
+            break;
+        }
+    }
+    for suffix in ["(Recommended)", "（推荐）", "[推荐]"] {
+        if text.len() >= suffix.len() {
+            let split_at = text.len() - suffix.len();
+            if text.is_char_boundary(split_at)
+                && text[split_at..].eq_ignore_ascii_case(suffix)
+            {
+                recommended = true;
+                text = text[..split_at].trim().to_owned();
+                break;
+            }
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(detail) = explicit_detail {
+        return Some(QuestionOption {
+            label: text,
+            detail: Some(detail),
+            recommended,
+        });
+    }
+    if let Some((lead, rest)) = text
+        .split_once('：')
+        .or_else(|| text.split_once(" — "))
+        .or_else(|| text.split_once(" - "))
+    {
+        let lead = lead.trim();
+        let rest = rest.trim();
+        if lead.chars().count() >= 2 && lead.chars().count() <= 42 && rest.chars().count() >= 3 {
+            return Some(QuestionOption {
+                label: lead.to_owned(),
+                detail: Some(rest.to_owned()),
+                recommended,
+            });
+        }
+    }
+    Some(QuestionOption {
+        label: text,
+        detail: None,
+        recommended,
+    })
+}
+
+fn parse_single_question_value(value: &serde_json::Value) -> Option<ChoiceQuestion> {
+    let options_val = value.get("options").and_then(|v| {
+        v.as_array().cloned().or_else(|| {
+            v.as_str()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|parsed| parsed.as_array().cloned())
+        })
+    })?;
+    let options: Vec<QuestionOption> = options_val.iter().filter_map(parse_option_entry).collect();
+    if options.len() < 2 {
+        return None;
+    }
+    let question = value
+        .get("question")
+        .or_else(|| value.get("prompt"))
+        .or_else(|| value.get("title"))
+        .or_else(|| value.get("header"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let multi_select = value
+        .get("multi_select")
+        .or_else(|| value.get("is_multi_select"))
+        .or_else(|| value.get("multiSelect"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(ChoiceQuestion {
+        question,
+        multi_select,
+        options,
+    })
+}
+
+pub(crate) fn parse_native_questions(params: &serde_json::Value) -> Vec<ChoiceQuestion> {
+    let root = if let Some(raw_str) = params.as_str() {
+        match serde_json::from_str::<serde_json::Value>(raw_str) {
+            Ok(val) => val,
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        params.clone()
+    };
+    if let Some(arr) = root.as_array() {
+        return arr.iter().filter_map(parse_single_question_value).collect();
+    }
+    if let Some(questions_field) = root.get("questions") {
+        let parsed_arr = questions_field.as_array().cloned().or_else(|| {
+            questions_field
+                .as_str()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.as_array().cloned())
+        });
+        if let Some(arr) = parsed_arr {
+            let parsed: Vec<_> = arr.iter().filter_map(parse_single_question_value).collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    parse_single_question_value(&root).into_iter().collect()
+}
+
+fn push_unique_questions(target: &mut Vec<ChoiceQuestion>, incoming: Vec<ChoiceQuestion>) {
+    for q in incoming {
+        if !target.iter().any(|existing| existing == &q) {
+            target.push(q);
+        }
+    }
+}
+
 fn agy_transcript_path(conversation_id: &str) -> Option<PathBuf> {
     if conversation_id.is_empty()
         || !conversation_id
@@ -721,6 +904,7 @@ async fn read_stdout(
     let mut completed_tools = HashSet::new();
     let mut claude_message = "claude".to_owned();
     let mut claude_blocks = HashMap::<u64, String>::new();
+    let mut claude_ask_blocks = HashMap::<u64, String>::new();
     let mut claude_tool_ids = HashSet::<String>::new();
     let mut transcript_path: Option<PathBuf> = None;
     let mut transcript_offset: u64 = 0;
@@ -895,7 +1079,25 @@ async fn read_stdout(
                                 "content",
                             ],
                         );
-                        if matches!(name, "finish" | "ask_question" | "ask_permission")
+                        if name == "ask_question" {
+                            let parsed = parse_native_questions(parameters);
+                            if !parsed.is_empty() {
+                                if output.fallback.trim().is_empty() {
+                                    let q_text = parsed
+                                        .iter()
+                                        .map(|q| q.question.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join("\n\n");
+                                    if !q_text.is_empty() {
+                                        output.fallback = q_text;
+                                    }
+                                }
+                                push_unique_questions(&mut output.questions, parsed);
+                            } else if !summary.trim().is_empty() {
+                                output.fallback.clone_from(&summary);
+                            }
+                        } else if matches!(name, "finish" | "ask_permission")
                             && !summary.trim().is_empty()
                         {
                             output.fallback.clone_from(&summary);
@@ -1092,6 +1294,24 @@ async fn read_stdout(
                             }
                         }
                         _ => {
+                            let tool_name = item["name"]
+                                .as_str()
+                                .or_else(|| item["tool_name"].as_str())
+                                .unwrap_or_default();
+                            if matches!(
+                                tool_name,
+                                "request_user_input" | "request_user_input_async"
+                            ) {
+                                let params = item
+                                    .get("arguments")
+                                    .or_else(|| item.get("input"))
+                                    .or_else(|| item.get("parameters"))
+                                    .unwrap_or(&serde_json::Value::Null);
+                                let parsed = parse_native_questions(params);
+                                if !parsed.is_empty() {
+                                    push_unique_questions(&mut output.questions, parsed);
+                                }
+                            }
                             if kind == "item.started" {
                                 in_flight_tools.insert(id.to_owned());
                                 tool_active.send_replace(true);
@@ -1128,6 +1348,7 @@ async fn read_stdout(
                             .to_owned();
                         emitted.remove(&claude_message);
                         claude_blocks.clear();
+                        claude_ask_blocks.clear();
                     } else if ev_type == "content_block_start" {
                         let idx = ev["index"].as_u64().unwrap_or(0);
                         let block = &ev["content_block"];
@@ -1136,6 +1357,14 @@ async fn read_stdout(
                         if block_type == "tool_use" {
                             tool_active.send_replace(true);
                             let name = block["name"].as_str().unwrap_or("tool");
+                            if name == "AskUserQuestion" {
+                                let parsed = parse_native_questions(&block["input"]);
+                                if !parsed.is_empty() {
+                                    push_unique_questions(&mut output.questions, parsed);
+                                } else {
+                                    claude_ask_blocks.insert(idx, String::new());
+                                }
+                            }
                             let tool_id = block["id"].as_str().unwrap_or_default();
                             if tool_id.is_empty() || claude_tool_ids.insert(tool_id.to_owned()) {
                                 if needs_leading_newline(&output.thinking, &activity) {
@@ -1163,8 +1392,23 @@ async fn read_stdout(
                                 }
                             }
                         }
+                    } else if ev_type == "content_block_delta" {
+                        let idx = ev["index"].as_u64().unwrap_or(0);
+                        if let Some(buf) = claude_ask_blocks.get_mut(&idx) {
+                            if let Some(partial) = ev["delta"]["partial_json"].as_str() {
+                                buf.push_str(partial);
+                            }
+                        }
                     } else if ev_type == "content_block_stop" {
                         let idx = ev["index"].as_u64().unwrap_or(0);
+                        if let Some(raw_json) = claude_ask_blocks.remove(&idx) {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                                let parsed = parse_native_questions(&val);
+                                if !parsed.is_empty() {
+                                    push_unique_questions(&mut output.questions, parsed);
+                                }
+                            }
+                        }
                         if claude_blocks
                             .get(&idx)
                             .is_some_and(|block_type| block_type == "thinking")
@@ -1211,6 +1455,14 @@ async fn read_stdout(
                     }
                     if let Some(items) = value["message"]["content"].as_array() {
                         for item in items {
+                            if item["type"].as_str() == Some("tool_use")
+                                && item["name"].as_str() == Some("AskUserQuestion")
+                            {
+                                let parsed = parse_native_questions(&item["input"]);
+                                if !parsed.is_empty() {
+                                    push_unique_questions(&mut output.questions, parsed);
+                                }
+                            }
                             if item["type"].as_str() == Some("tool_use") {
                                 let name = item["name"].as_str().unwrap_or("tool");
                                 let tool_id = item["id"].as_str().unwrap_or_default();

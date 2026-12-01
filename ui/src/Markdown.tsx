@@ -2,6 +2,7 @@ import { useTranslations } from "./i18n";
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api, desktop } from "./api";
+import { parseChoicesJson } from "./choices";
 import { names, ProviderMark } from "./ProviderMark";
 import {
   AlertCircle,
@@ -435,12 +436,38 @@ export function Markdown({
       const label = opening[1].trim();
       const isDelegation =
         allowDelegation && /^(?:json\s+)?delegate$/i.test(label);
-      const closingFence = isDelegation ? /^\s*```/ : /^\s*```\s*$/;
+      const isChoices = /^(?:json\s+)?choices$/i.test(label);
+      const closingFence =
+        isDelegation || isChoices ? /^\s*```/ : /^\s*```\s*$/;
       const code = [];
       while (index < lines.length && !closingFence.test(lines[index]))
         code.push(lines[index++]);
       if (index < lines.length) index++;
       const text = code.join("\n");
+      if (isChoices) {
+        const preview = parseChoicesJson(text);
+        if (preview.length > 0) {
+          blocks.push(
+            <div className="quick-choices readonly" key={key}>
+              {preview.map((q, qi) => (
+                <div className="quick-choice-group" key={qi}>
+                  {q.question && (
+                    <div className="quick-choice-question">{q.question}</div>
+                  )}
+                  <div className="quick-choice-chips">
+                    {q.options.map((opt, oi) => (
+                      <span className="quick-choice-chip" key={oi}>
+                        {opt.label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>,
+          );
+        }
+        continue;
+      }
       blocks.push(
         isDelegation ? (
           <DelegationBlock key={key} text={text} label={label} />

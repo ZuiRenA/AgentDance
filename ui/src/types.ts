@@ -14,6 +14,18 @@ export interface PendingAttachment extends Attachment {
   preview_url?: string | null;
 }
 
+export interface QuestionOption {
+  label: string;
+  detail?: string | null;
+  recommended?: boolean;
+}
+
+export interface ChoiceQuestion {
+  question: string;
+  multi_select?: boolean;
+  options: QuestionOption[];
+}
+
 export interface Message {
   attachments?: Attachment[];
   role?: string | null;
@@ -22,6 +34,7 @@ export interface Message {
   author: Author;
   content: string;
   thinking: string | null;
+  questions?: ChoiceQuestion[];
   mentions: Provider[];
   latency_ms: number | null;
   created_at: string;

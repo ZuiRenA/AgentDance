@@ -38,9 +38,11 @@ import {
   Pencil,
   RefreshCw,
   Settings2,
+  Sparkles,
   Trash2,
   Workflow,
 } from "lucide-react";
+import { formatOptionReply } from "./choices";
 import {
   LanguageContext,
   pipelineLabel,
@@ -77,6 +79,7 @@ import {
 import { providerKinds } from "./types";
 import type {
   AppConfig,
+  ChoiceQuestion,
   ProviderModelCatalog,
   PendingAttachment,
   PendingSteer,
@@ -1138,19 +1141,240 @@ function WorkflowPicker({
   );
 }
 
+function ChoiceQuestionPanel({
+  questions,
+  interactive,
+  onInsert,
+  onSubmit,
+}: {
+  questions: ChoiceQuestion[];
+  interactive: boolean;
+  onInsert: (text: string, quote?: boolean) => void;
+  onSubmit: (text: string) => void;
+}) {
+  const t = useTranslations();
+  const [selected, setSelected] = useState<Record<number, number[]>>({});
+
+  if (!questions.length) return null;
+
+  const isSingleInstant =
+    questions.length === 1 && !questions[0].multi_select;
+
+  function toggleOption(qIdx: number, optIdx: number, multi: boolean) {
+    setSelected((prev) => {
+      const current = prev[qIdx] ?? [];
+      if (multi) {
+        const next = current.includes(optIdx)
+          ? current.filter((i) => i !== optIdx)
+          : [...current, optIdx].sort((a, b) => a - b);
+        return { ...prev, [qIdx]: next };
+      }
+      return { ...prev, [qIdx]: current[0] === optIdx ? [] : [optIdx] };
+    });
+  }
+
+  function buildCombinedReply(): string {
+    const parts: string[] = [];
+    questions.forEach((q, qIdx) => {
+      const indices = selected[qIdx] ?? [];
+      if (!indices.length) return;
+      const chosen = indices
+        .map((idx) => q.options[idx])
+        .filter(Boolean)
+        .map(formatOptionReply);
+      if (!chosen.length) return;
+      if (questions.length > 1 && q.question) {
+        parts.push(`${q.question}\n- ${chosen.join("\n- ")}`);
+      } else {
+        parts.push(chosen.join("；"));
+      }
+    });
+    return parts.join("\n\n");
+  }
+
+  const totalSelected = Object.values(selected).reduce(
+    (sum, list) => sum + list.length,
+    0,
+  );
+
+  if (!interactive) {
+    return (
+      <div className="quick-choices readonly">
+        {questions.map((q, qIdx) => (
+          <div className="quick-choice-group" key={qIdx}>
+            {q.question && (
+              <div className="quick-choice-question">{q.question}</div>
+            )}
+            <div className="quick-choice-chips">
+              {q.options.map((opt, oIdx) => (
+                <span className="quick-choice-chip" key={oIdx}>
+                  {opt.label}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="quick-choices"
+      role="group"
+      aria-label={t.quickReplyOption}
+    >
+      {questions.map((q, qIdx) => {
+        const multi = Boolean(q.multi_select);
+        const picked = selected[qIdx] ?? [];
+        return (
+          <div className="quick-choice-group" key={qIdx}>
+            {q.question && (
+              <div className="quick-choice-question">{q.question}</div>
+            )}
+            {q.options.map((opt, oIdx) => {
+              const isPicked = picked.includes(oIdx);
+              const replyValue = formatOptionReply(opt);
+              return (
+                <div
+                  key={`${qIdx}-${oIdx}`}
+                  className={
+                    "quick-choice-row" +
+                    (opt.recommended ? " recommended" : "") +
+                    (isPicked ? " selected" : "")
+                  }
+                  role={multi ? "checkbox" : "button"}
+                  aria-checked={multi ? isPicked : undefined}
+                  aria-pressed={!multi && !isSingleInstant ? isPicked : undefined}
+                  tabIndex={0}
+                  title={t.quickReplyOption}
+                  onClick={() => {
+                    if (isSingleInstant) {
+                      onSubmit(replyValue);
+                    } else {
+                      toggleOption(qIdx, oIdx, multi);
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      if (isSingleInstant) {
+                        onSubmit(replyValue);
+                      } else {
+                        toggleOption(qIdx, oIdx, multi);
+                      }
+                    }
+                  }}
+                >
+                  <span
+                    className={
+                      "quick-choice-num" + (multi ? " checkbox" : "")
+                    }
+                  >
+                    {multi ? (
+                      isPicked ? (
+                        <Check size={12} />
+                      ) : null
+                    ) : isPicked ? (
+                      <Check size={12} />
+                    ) : (
+                      oIdx + 1
+                    )}
+                  </span>
+                  <span className="quick-choice-body">
+                    <span className="quick-choice-title">
+                      <strong>{opt.label}</strong>
+                      {opt.recommended && (
+                        <span
+                          className="quick-choice-rec"
+                          title={t.recommended}
+                          aria-label={t.recommended}
+                        >
+                          <Sparkles size={11} />
+                        </span>
+                      )}
+                    </span>
+                    {opt.detail && <small>{opt.detail}</small>}
+                  </span>
+                  <span className="quick-choice-actions">
+                    <button
+                      type="button"
+                      className="icon-button quick-choice-edit"
+                      title={t.editOptionInInput}
+                      aria-label={t.editOptionInInput}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onInsert(replyValue, false);
+                      }}
+                    >
+                      <Pencil size={12} />
+                    </button>
+                    {isSingleInstant && (
+                      <span className="quick-choice-send" aria-hidden="true">
+                        <ArrowUp size={13} />
+                      </span>
+                    )}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+      {!isSingleInstant && totalSelected > 0 && (
+        <div className="quick-choices-footer">
+          <button
+            type="button"
+            className="icon-button"
+            title={t.editOptionInInput}
+            aria-label={t.editOptionInInput}
+            onClick={() => {
+              const text = buildCombinedReply();
+              if (text) onInsert(text, false);
+            }}
+          >
+            <Pencil size={13} />
+          </button>
+          <button
+            type="button"
+            className="primary quick-choices-submit"
+            title={t.send}
+            aria-label={t.send}
+            onClick={() => {
+              const text = buildCombinedReply();
+              if (text) {
+                setSelected({});
+                onSubmit(text);
+              }
+            }}
+          >
+            <span>{totalSelected}</span>
+            <ArrowUp size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MessageCard({
   message,
+  isLatest = false,
   onInsert,
   onOpenCli,
+  onSelectChoice,
 }: {
   message: Message;
+  isLatest?: boolean;
   onInsert: (text: string, quote?: boolean) => void;
   onOpenCli?: (provider: Provider) => void;
+  onSelectChoice?: (value: string) => void;
 }) {
   const t = useTranslations();
   const language = useContext(LanguageContext);
   const provider =
     typeof message.author === "object" ? message.author.agent : null;
+  const structuredQuestions = message.questions ?? [];
   const localizedRole = message.role
     ? message.role === "Lead" && language === "zh"
       ? "主控"
@@ -1262,6 +1486,14 @@ function MessageCard({
             <AttachmentChip key={attachment.id} attachment={attachment} />
           ))}
         </div>
+      )}
+      {structuredQuestions.length > 0 && onSelectChoice && (
+        <ChoiceQuestionPanel
+          questions={structuredQuestions}
+          interactive={Boolean(isLatest)}
+          onInsert={onInsert}
+          onSubmit={onSelectChoice}
+        />
       )}
     </article>
   );
@@ -2106,6 +2338,28 @@ function Studio({
     startBoardTurn(sessionId, content, attachmentsToSend);
   }
 
+  function sendQuickReply(replyText: string) {
+    const content = replyText.trim();
+    if (!active || !content) return;
+    const sessionId = active.id;
+    follow.current = true;
+    if (runningRef.current[sessionId]) {
+      void change(async () => {
+        const result = await api.steerSessionMessage(
+          sessionId,
+          content,
+          [],
+          false,
+        );
+        if (result.status === "not_running") {
+          startBoardTurn(sessionId, content, []);
+        }
+      });
+      return;
+    }
+    startBoardTurn(sessionId, content, []);
+  }
+
   function compactActiveSession() {
     if (!active || activeRunning) return;
     const session = active;
@@ -2860,11 +3114,13 @@ function Studio({
                     className="content-width message-list"
                     aria-label={t.conversation}
                   >
-                    {active?.messages.map((message) => (
+                    {active?.messages.map((message, index) => (
                       <MessageCard
                         key={message.id}
                         message={message}
+                        isLatest={index === active.messages.length - 1}
                         onInsert={insertIntoComposer}
+                        onSelectChoice={sendQuickReply}
                         onOpenCli={(provider) => {
                           if (!activeId) return;
                           void api

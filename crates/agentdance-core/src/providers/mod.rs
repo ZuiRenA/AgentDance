@@ -1,7 +1,7 @@
 mod cli;
 pub mod live_cli;
 
-pub(crate) use cli::{execution_path, CliFailure};
+pub(crate) use cli::{execution_path, parse_native_questions, CliFailure};
 
 use crate::{config::AppConfig, models::*, store::Store};
 use anyhow::{ensure, Context, Result};
@@ -154,12 +154,20 @@ fn merge_partial(error: &mut anyhow::Error, prior: &cli::StreamOutput) {
         if failure.thread_id.is_none() {
             failure.thread_id = prior.thread_id.clone();
         }
-    } else if !prior.content.is_empty() || prior.thinking.is_some() || prior.thread_id.is_some() {
+        if failure.questions.is_empty() && !prior.questions.is_empty() {
+            failure.questions.clone_from(&prior.questions);
+        }
+    } else if !prior.content.is_empty()
+        || prior.thinking.is_some()
+        || prior.thread_id.is_some()
+        || !prior.questions.is_empty()
+    {
         *error = CliFailure {
             cause: std::mem::replace(error, anyhow::anyhow!("retry failed")),
             content: prior.content.clone(),
             thinking: prior.thinking.clone(),
             thread_id: prior.thread_id.clone(),
+            questions: prior.questions.clone(),
         }
         .into();
     }
@@ -186,6 +194,8 @@ pub struct AgentResponse {
     #[serde(default)]
     pub thread_id: Option<String>,
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ChoiceQuestion>,
     pub latency_ms: u64,
 }
 
@@ -312,6 +322,9 @@ impl ProviderRegistry {
                             output.thinking.get_or_insert_default().insert_str(0, text);
                         }
                         output.thread_id = output.thread_id.or(prior.thread_id);
+                        if output.questions.is_empty() && !prior.questions.is_empty() {
+                            output.questions = prior.questions;
+                        }
                         return Ok(output);
                     }
                     Err(mut error) => {
@@ -575,6 +588,7 @@ impl ProviderRegistry {
             content: output.content,
             thinking: output.thinking,
             thread_id: output.thread_id,
+            questions: output.questions,
             latency_ms,
         })
     }

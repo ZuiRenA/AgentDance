@@ -98,6 +98,24 @@ impl Attachment {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub recommended: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChoiceQuestion {
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub multi_select: bool,
+    pub options: Vec<QuestionOption>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     #[serde(default)]
@@ -110,6 +128,8 @@ pub struct Message {
     pub author: Author,
     pub content: String,
     pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ChoiceQuestion>,
     pub mentions: Vec<ProviderKind>,
     pub latency_ms: Option<u64>,
     pub created_at: DateTime<Utc>,
