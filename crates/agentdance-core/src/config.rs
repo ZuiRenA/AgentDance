@@ -117,7 +117,7 @@ impl Default for AppConfig {
                         model: None,
                         reasoning_effort: None,
                         service_tier: None,
-                        timeout_secs: 600,
+                        timeout_secs: 900,
                         enabled: true,
                         auto_approve: true,
                     },

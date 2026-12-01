@@ -1249,6 +1249,8 @@ impl AgentEngine {
                                     detail.contains("timed out after")
                                         && partial.trim().is_empty()
                                         && thread_id.is_some()
+                                        && (captured_thread.is_none()
+                                            || captured_thread == thread_id)
                                 });
                             if evict_wedged_thread {
                                 self.clear_provider_thread(&session.id, task.agent)?;

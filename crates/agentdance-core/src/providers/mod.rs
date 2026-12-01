@@ -282,7 +282,8 @@ impl ProviderRegistry {
             let mut best_prior_content = String::new();
             let mut cancel = cancel;
             let mut fresh_precondition_retried = false;
-            let mut inactivity_retried = false;
+            let mut switched_from_wedged_thread = false;
+            let mut resumed_after_inactivity = false;
             let mut startup_eof_retries = 0usize;
             let mut retries = 0usize;
             let restore_best = |error: &mut anyhow::Error, prior: &mut cli::StreamOutput, best: &str| {
@@ -375,70 +376,78 @@ impl ProviderRegistry {
                                 reset_stream();
                                 continue;
                             }
-                            if !inactivity_retried
-                                && config.timeout_secs >= 30
-                                && is_inactivity_timeout_error(&detail)
-                            {
-                                inactivity_retried = true;
+                            if config.timeout_secs >= 30 && is_inactivity_timeout_error(&detail) {
                                 let was_resumed_thread = attempt_req.thread_id.is_some();
                                 let attempt_had_text = error
                                     .downcast_ref::<CliFailure>()
                                     .is_some_and(|failure| !failure.content.trim().is_empty());
                                 let switch_to_fresh = was_resumed_thread && !attempt_had_text;
-                                if let Some(failure) = error.downcast_mut::<CliFailure>() {
-                                    prior.thread_id = if switch_to_fresh {
-                                        None
+                                let can_recover = if switch_to_fresh {
+                                    !switched_from_wedged_thread
+                                } else {
+                                    !resumed_after_inactivity
+                                };
+                                if can_recover {
+                                    if switch_to_fresh {
+                                        switched_from_wedged_thread = true;
                                     } else {
-                                        failure
-                                            .thread_id
-                                            .clone()
-                                            .or_else(|| attempt_req.thread_id.clone())
-                                    };
-                                    if let Some(text) = &failure.thinking {
-                                        prior.thinking.get_or_insert_default().push_str(text);
+                                        resumed_after_inactivity = true;
                                     }
-                                    prepend_content(&mut failure.content, &prior.content);
-                                    prior.content = std::mem::take(&mut failure.content);
-                                }
-                                let notice = if switch_to_fresh {
-                                    INACTIVITY_FRESH_NOTICE
-                                } else {
-                                    INACTIVITY_RESUME_NOTICE
-                                };
-                                thinking(notice.into());
-                                prior.thinking.get_or_insert_default().push_str(notice);
-                                let cancelled = async {
-                                    if let Some(rx) = cancel.as_mut() {
-                                        loop {
-                                            if *rx.borrow_and_update() { return; }
-                                            if rx.changed().await.is_err() { break; }
+                                    if let Some(failure) = error.downcast_mut::<CliFailure>() {
+                                        prior.thread_id = if switch_to_fresh {
+                                            None
+                                        } else {
+                                            failure
+                                                .thread_id
+                                                .clone()
+                                                .or_else(|| attempt_req.thread_id.clone())
+                                        };
+                                        if let Some(text) = &failure.thinking {
+                                            prior.thinking.get_or_insert_default().push_str(text);
                                         }
+                                        prepend_content(&mut failure.content, &prior.content);
+                                        prior.content = std::mem::take(&mut failure.content);
                                     }
-                                    std::future::pending::<()>().await;
-                                };
-                                tokio::select! {
-                                    biased;
-                                    () = cancelled => {
-                                        let mut error = anyhow::anyhow!("{provider} cancelled");
-                                        restore_best(&mut error, &mut prior, &best_prior_content);
-                                        return Err(error);
+                                    let notice = if switch_to_fresh {
+                                        INACTIVITY_FRESH_NOTICE
+                                    } else {
+                                        INACTIVITY_RESUME_NOTICE
+                                    };
+                                    thinking(notice.into());
+                                    prior.thinking.get_or_insert_default().push_str(notice);
+                                    let cancelled = async {
+                                        if let Some(rx) = cancel.as_mut() {
+                                            loop {
+                                                if *rx.borrow_and_update() { return; }
+                                                if rx.changed().await.is_err() { break; }
+                                            }
+                                        }
+                                        std::future::pending::<()>().await;
+                                    };
+                                    tokio::select! {
+                                        biased;
+                                        () = cancelled => {
+                                            let mut error = anyhow::anyhow!("{provider} cancelled");
+                                            restore_best(&mut error, &mut prior, &best_prior_content);
+                                            return Err(error);
+                                        }
+                                        () = tokio::time::sleep(Duration::from_secs(2)) => {}
                                     }
-                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                    if !switch_to_fresh && prior.thread_id.is_some() {
+                                        attempt_req.thread_id = prior.thread_id.clone();
+                                        attempt_req.prompt = INACTIVITY_CONTINUATION_PROMPT.into();
+                                    } else {
+                                        attempt_req.thread_id = None;
+                                        attempt_req.prompt.clone_from(&original_prompt);
+                                        if prior.content.len() > best_prior_content.len() {
+                                            best_prior_content.clone_from(&prior.content);
+                                        }
+                                        prior.content.clear();
+                                        prior.thread_id = None;
+                                        reset_stream();
+                                    }
+                                    continue;
                                 }
-                                if !switch_to_fresh && prior.thread_id.is_some() {
-                                    attempt_req.thread_id = prior.thread_id.clone();
-                                    attempt_req.prompt = INACTIVITY_CONTINUATION_PROMPT.into();
-                                } else {
-                                    attempt_req.thread_id = None;
-                                    attempt_req.prompt.clone_from(&original_prompt);
-                                    if prior.content.len() > best_prior_content.len() {
-                                        best_prior_content.clone_from(&prior.content);
-                                    }
-                                    prior.content.clear();
-                                    prior.thread_id = None;
-                                    reset_stream();
-                                }
-                                continue;
                             }
                             restore_best(&mut error, &mut prior, &best_prior_content);
                             return Err(error);

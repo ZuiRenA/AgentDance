@@ -122,6 +122,12 @@ pub async fn run(
     let mut stderr_output = String::new();
     let (activity, mut activity_rx) = watch::channel(Instant::now());
     let (tool_active, mut tool_active_rx) = watch::channel(false);
+    let (multi_step, mut multi_step_rx) = watch::channel(false);
+    let signals = WatchdogSignals {
+        tool_active: tool_active.clone(),
+        multi_step: multi_step.clone(),
+        activity: activity.clone(),
+    };
     let execution = async {
         let mut child = command
             .spawn()
@@ -152,8 +158,7 @@ pub async fn run(
                 mode,
                 &chunk,
                 &on_thinking,
-                &tool_active,
-                &activity,
+                &signals,
                 &mut output
             ),
             read_plain(stderr, &|_| {}, &mut stderr_output),
@@ -199,12 +204,18 @@ pub async fn run(
         }
         loop {
             let active_tool = *tool_active_rx.borrow_and_update();
+            let in_multi_step = *multi_step_rx.borrow_and_update();
             let limit_secs = if active_tool {
                 if config.timeout_secs >= 30 {
                     config.timeout_secs.saturating_mul(6).max(1_800)
                 } else {
                     config.timeout_secs.saturating_mul(3)
                 }
+            } else if in_multi_step && config.timeout_secs >= 30 {
+                // Large single-turn tool calls (e.g., generating a multi-thousand-line
+                // HTML file via write_file) are buffered silently by stream-json until
+                // the full argument payload finishes generating.
+                config.timeout_secs.max(900)
             } else {
                 config.timeout_secs
             };
@@ -215,6 +226,9 @@ pub async fn run(
                     if changed.is_err() { std::future::pending::<()>().await; }
                 }
                 changed = tool_active_rx.changed() => {
+                    if changed.is_err() { std::future::pending::<()>().await; }
+                }
+                changed = multi_step_rx.changed() => {
                     if changed.is_err() { std::future::pending::<()>().await; }
                 }
                 () = sleep_until(deadline) => break (limit_secs, active_tool),
@@ -678,15 +692,23 @@ fn drain_agy_transcript(
     }
 }
 
+struct WatchdogSignals {
+    tool_active: watch::Sender<bool>,
+    multi_step: watch::Sender<bool>,
+    activity: watch::Sender<Instant>,
+}
+
 async fn read_stdout(
     reader: impl AsyncRead + Unpin,
     mode: StreamMode,
     chunk: &impl Fn(String),
     on_thinking: &impl Fn(String),
-    tool_active: &watch::Sender<bool>,
-    activity_tx: &watch::Sender<Instant>,
+    signals: &WatchdogSignals,
     output: &mut StreamOutput,
 ) -> std::io::Result<()> {
+    let tool_active = &signals.tool_active;
+    let multi_step = &signals.multi_step;
+    let activity_tx = &signals.activity;
     if matches!(mode, StreamMode::Plain) {
         return read_plain(reader, chunk, &mut output.content).await;
     }
@@ -1238,6 +1260,7 @@ async fn read_stdout(
             StreamMode::Plain => unreachable!(),
         }
         if !activity.is_empty() {
+            multi_step.send_replace(true);
             on_thinking(activity.clone());
             output
                 .thinking
