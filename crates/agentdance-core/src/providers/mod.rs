@@ -1,4 +1,5 @@
 mod cli;
+pub mod live_cli;
 
 pub(crate) use cli::{execution_path, CliFailure};
 
@@ -18,7 +19,9 @@ use tokio::{
 };
 
 const MAX_TRANSIENT_RETRIES: usize = 2;
+const MAX_STARTUP_EOF_RETRIES: usize = 4;
 const CONTINUATION_PROMPT: &str = "The previous network stream disconnected due to a transient network error (EOF). Continue from where you left off and finish the response without repeating completed tool work.";
+const INACTIVITY_CONTINUATION_PROMPT: &str = "The previous response stream stalled (inactivity timeout). Continue directly from where you left off and complete your response without repeating completed tool work.";
 
 pub fn is_transient_network_error(detail: &str) -> bool {
     let detail = detail.to_ascii_lowercase();
@@ -69,6 +72,10 @@ pub fn is_transient_network_error(detail: &str) -> bool {
             "temporary failure in name resolution",
             "dns error",
             "\"status\":\"unavailable\"",
+            "goaway",
+            "http2",
+            "stream error",
+            "deadline exceeded",
         ]
         .iter()
         .any(|marker| detail.contains(marker))
@@ -109,6 +116,18 @@ const FRESH_RETRY_NOTICE: &str =
     "\n↻ Repeated EOF on existing thread; retrying on a fresh conversation…\n";
 const FRESH_PRECONDITION_NOTICE: &str =
     "\n↻ Existing thread failed with FAILED_PRECONDITION; retrying once on a fresh conversation…\n";
+const INACTIVITY_RESUME_NOTICE: &str =
+    "\n↻ Stream stalled (inactivity timeout); resuming conversation…\n";
+
+fn is_startup_eligibility_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("eligibility check failed") || lower.contains("loadcodeassist")
+}
+
+fn is_inactivity_timeout_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("timed out after") && lower.contains("seconds of inactivity")
+}
 
 fn prepend_content(content: &mut String, prior: &str) {
     if !prior.is_empty()
@@ -198,7 +217,23 @@ impl ProviderRegistry {
         cancel: Option<watch::Receiver<bool>>,
     ) -> Result<AgentResponse> {
         let started = Instant::now();
-        let chunk = |chunk| {
+        let settings_snapshot = self.config();
+        let binary_name = settings_snapshot
+            .providers
+            .get(&provider)
+            .map(|c| c.binary.as_str())
+            .unwrap_or("");
+        let live_log = live_cli::LiveCliLog::start(
+            session_id,
+            provider,
+            binary_name,
+            &req.cwd,
+            req.thread_id.clone(),
+        );
+        let chunk = |chunk: String| {
+            if let Some(log) = &live_log {
+                log.write_output(&chunk);
+            }
             let _ = event_tx.send(WorkflowEvent::AgentChunk {
                 session_id: session_id.into(),
                 provider,
@@ -210,7 +245,10 @@ impl ProviderRegistry {
             provider,
             role: req.system_role.clone(),
         });
-        let thinking = |chunk| {
+        let thinking = |chunk: String| {
+            if let Some(log) = &live_log {
+                log.write_thinking(&chunk);
+            }
             let _ = event_tx.send(WorkflowEvent::AgentThinking {
                 session_id: session_id.into(),
                 provider,
@@ -242,6 +280,9 @@ impl ProviderRegistry {
             let mut best_prior_content = String::new();
             let mut cancel = cancel;
             let mut fresh_precondition_retried = false;
+            let mut inactivity_retried = false;
+            let mut startup_eof_retries = 0usize;
+            let mut retries = 0usize;
             let restore_best = |error: &mut anyhow::Error, prior: &mut cli::StreamOutput, best: &str| {
                 let err_empty = error
                     .downcast_ref::<CliFailure>()
@@ -252,12 +293,15 @@ impl ProviderRegistry {
                 merge_partial(error, prior);
             };
             let reset_stream = || {
+                if let Some(log) = &live_log {
+                    log.write_reset();
+                }
                 let _ = event_tx.send(WorkflowEvent::AgentStreamReset {
                     session_id: session_id.into(),
                     provider,
                 });
             };
-            for retries in 0..=MAX_TRANSIENT_RETRIES {
+            loop {
                 match cli::run(provider, &settings, &attempt_req, path.clone(), &chunk, &thinking, cancel.clone()).await {
                     Ok(mut output) => {
                         prepend_content(&mut output.content, &prior.content);
@@ -329,11 +373,102 @@ impl ProviderRegistry {
                                 reset_stream();
                                 continue;
                             }
+                            if !inactivity_retried
+                                && config.timeout_secs >= 30
+                                && is_inactivity_timeout_error(&detail)
+                            {
+                                inactivity_retried = true;
+                                if let Some(failure) = error.downcast_mut::<CliFailure>() {
+                                    prior.thread_id = failure
+                                        .thread_id
+                                        .clone()
+                                        .or_else(|| attempt_req.thread_id.clone());
+                                    if let Some(text) = &failure.thinking {
+                                        prior.thinking.get_or_insert_default().push_str(text);
+                                    }
+                                    prepend_content(&mut failure.content, &prior.content);
+                                    prior.content = std::mem::take(&mut failure.content);
+                                }
+                                thinking(INACTIVITY_RESUME_NOTICE.into());
+                                prior
+                                    .thinking
+                                    .get_or_insert_default()
+                                    .push_str(INACTIVITY_RESUME_NOTICE);
+                                let cancelled = async {
+                                    if let Some(rx) = cancel.as_mut() {
+                                        loop {
+                                            if *rx.borrow_and_update() { return; }
+                                            if rx.changed().await.is_err() { break; }
+                                        }
+                                    }
+                                    std::future::pending::<()>().await;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    () = cancelled => {
+                                        let mut error = anyhow::anyhow!("{provider} cancelled");
+                                        restore_best(&mut error, &mut prior, &best_prior_content);
+                                        return Err(error);
+                                    }
+                                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                }
+                                if prior.thread_id.is_some() {
+                                    attempt_req.thread_id = prior.thread_id.clone();
+                                    attempt_req.prompt = INACTIVITY_CONTINUATION_PROMPT.into();
+                                } else {
+                                    attempt_req.thread_id = None;
+                                    attempt_req.prompt.clone_from(&original_prompt);
+                                    if prior.content.len() > best_prior_content.len() {
+                                        best_prior_content.clone_from(&prior.content);
+                                    }
+                                    prior.content.clear();
+                                    reset_stream();
+                                }
+                                continue;
+                            }
                             restore_best(&mut error, &mut prior, &best_prior_content);
                             return Err(error);
                         }
+                        let is_clean_startup_eof = is_startup_eligibility_error(&detail)
+                            && prior.content.is_empty()
+                            && prior.thinking.is_none()
+                            && error
+                                .downcast_ref::<CliFailure>()
+                                .is_none_or(|failure| {
+                                    failure.content.is_empty() && failure.thinking.is_none()
+                                });
+                        if is_clean_startup_eof {
+                            if startup_eof_retries >= MAX_STARTUP_EOF_RETRIES {
+                                restore_best(&mut error, &mut prior, &best_prior_content);
+                                return Err(error);
+                            }
+                            startup_eof_retries += 1;
+                            let notice = format!(
+                                "\n↻ Startup eligibility network error, retrying ({startup_eof_retries}/{MAX_STARTUP_EOF_RETRIES})…\n"
+                            );
+                            thinking(notice.clone());
+                            let cancelled = async {
+                                if let Some(rx) = cancel.as_mut() {
+                                    loop {
+                                        if *rx.borrow_and_update() { return; }
+                                        if rx.changed().await.is_err() { break; }
+                                    }
+                                }
+                                std::future::pending::<()>().await;
+                            };
+                            tokio::select! {
+                                biased;
+                                () = cancelled => {
+                                    let mut error = anyhow::anyhow!("{provider} cancelled");
+                                    restore_best(&mut error, &mut prior, &best_prior_content);
+                                    return Err(error);
+                                }
+                                () = tokio::time::sleep(Duration::from_millis(1500 * startup_eof_retries as u64)) => {}
+                            }
+                            continue;
+                        }
                         let failure = error.downcast_mut::<CliFailure>();
-                        if retries == MAX_TRANSIENT_RETRIES {
+                        if retries >= MAX_TRANSIENT_RETRIES {
                             restore_best(&mut error, &mut prior, &best_prior_content);
                             return Err(error);
                         }
@@ -376,6 +511,7 @@ impl ProviderRegistry {
                             }
                             () = tokio::time::sleep(Duration::from_millis(1500 * (retries as u64 + 1))) => {}
                         }
+                        retries += 1;
                         attempt_req.thread_id = resumed_thread;
                         if fresh_retry {
                             attempt_req.prompt.clone_from(&original_prompt);
@@ -391,10 +527,20 @@ impl ProviderRegistry {
                     }
                 }
             }
-            unreachable!("retry loop always returns")
         }
         .await;
         let latency_ms = started.elapsed().as_millis() as u64;
+        if let Some(log) = &live_log {
+            match &result {
+                Ok(output) => log.finish(output.thread_id.as_deref(), latency_ms, None),
+                Err(err) => {
+                    let failed_thread = err
+                        .downcast_ref::<CliFailure>()
+                        .and_then(|f| f.thread_id.as_deref());
+                    log.finish(failed_thread, latency_ms, Some(&format!("{err:#}")));
+                }
+            }
+        }
         let _ = event_tx.send(WorkflowEvent::AgentFinished {
             session_id: session_id.into(),
             provider,

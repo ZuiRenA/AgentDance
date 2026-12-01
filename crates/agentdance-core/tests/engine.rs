@@ -3038,3 +3038,179 @@ async fn board_workflow_runs_inside_session_conversation_with_stages_and_artifac
     }
     assert!(saw_started && saw_completed);
 }
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_mid_turn_and_trailing_error_message_with_success_result_does_not_fail_reply() {
+    use agentdance_core::models::Author;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let cases = [
+        // Mid-turn transient error_message at step 1, then AGY recovers and finishes cleanly.
+        (
+            r#"{"event":"init","conversation_id":"agy-err-recover-1"}
+{"event":"step_update","step_update":{"step_index":1,"step_type":"error_message","state":"DONE"}}
+{"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"Recovered final answer"}}
+{"event":"result","result":{"status":"SUCCESS","response":"Recovered final answer"}}"#,
+            "Recovered final answer",
+            false,
+        ),
+        // Trailing benign error_message after complete response, with SUCCESS result.
+        (
+            r#"{"event":"init","conversation_id":"agy-err-recover-2"}
+{"event":"step_update","step_update":{"step_index":51,"step_type":"agent_response","text_delta":"Complete deliverable"}}
+{"event":"step_update","step_update":{"step_index":52,"step_type":"error_message","state":"DONE"}}
+{"event":"result","result":{"status":"SUCCESS","response":"Complete deliverable"}}"#,
+            "Complete deliverable",
+            false,
+        ),
+        // Fatal error_message with ERROR result still fails cleanly.
+        (
+            r#"{"event":"init","conversation_id":"agy-err-fatal"}
+{"event":"step_update","step_update":{"step_index":1,"step_type":"error_message","state":"DONE"}}
+{"event":"result","result":{"status":"ERROR","finished_reason":"error"}}"#,
+            "reported an error",
+            true,
+        ),
+    ];
+
+    for (payload, expected, should_fail) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let agy = temp.path().join("agy");
+        fs::write(
+            &agy,
+            format!("#!/bin/sh\ncat <<'EOF'\n{payload}\nEOF\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut config = fixture_config();
+        config.lead_provider = Some(Gemini);
+        let gemini = config.providers.get_mut(&Gemini).unwrap();
+        gemini.binary = agy.display().to_string();
+        gemini.args = vec!["-p".into(), "{prompt}".into()];
+        config.providers.get_mut(&Codex).unwrap().enabled = false;
+        config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+        let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+        let session = engine.create_session("agy-err", temp.path().into()).unwrap();
+        let replies = engine.post_message(&session.id, "check").await.unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].author == Author::System, should_fail, "{}", replies[0].content);
+        assert!(replies[0].content.contains(expected), "{}", replies[0].content);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agy_active_non_tool_step_extends_inactivity_timeout() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"agy-think-1"}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"planner_thought","state":"ACTIVE","thinking_delta":"Deep planning..."}}'
+sleep 2
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":1,"step_type":"planner_thought","state":"DONE"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"Plan complete"}}'
+printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Plan complete"}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    gemini.timeout_secs = 1; // 1s idle timeout, 3s while ACTIVE step is running
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine.create_session("active-step", temp.path().into()).unwrap();
+    let replies = engine.post_message(&session.id, "plan").await.unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "Plan complete");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_eligibility_eof_retries_past_normal_limit() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let count_file = temp.path().join("count");
+    // Fail 3 times (> MAX_TRANSIENT_RETRIES=2) with startup Eligibility EOF, succeed on 4th.
+    fs::write(
+        &agy,
+        format!(
+            "#!/bin/sh\n\
+             n=0; [ -f '{}' ] && n=$(cat '{}')\n\
+             n=$((n + 1)); echo \"$n\" > '{}'\n\
+             if [ \"$n\" -le 3 ]; then\n\
+               echo 'error: Eligibility check failed: Get \"https://www.googleapis.com/oauth2/v2/userinfo\": EOF' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '{{\"event\":\"init\",\"conversation_id\":\"agy-ok-4\"}}\\n'\n\
+             printf '{{\"event\":\"step_update\",\"step_update\":{{\"step_index\":1,\"step_type\":\"agent_response\",\"text_delta\":\"Connected after startup blips\"}}}}\\n'\n\
+             printf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"Connected after startup blips\"}}}}\\n'\n",
+            count_file.display(),
+            count_file.display(),
+            count_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine.create_session("startup-eof", temp.path().into()).unwrap();
+    let replies = engine.post_message(&session.id, "hello").await.unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "Connected after startup blips");
+}
+
+#[test]
+fn delegation_parser_repairs_control_chars_invalid_escapes_unescaped_quotes_and_missing_fence() {
+    use agentdance_core::board::parse_delegations;
+
+    // 1. Literal unescaped newlines inside JSON string
+    let raw_newlines = "```delegate\n{\"agent\":\"codex\",\"role\":\"Analyst\",\"task\":\"Line 1\n\nLine 2\"}\n```";
+    let parsed = parse_delegations(raw_newlines);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].agent, Codex);
+    assert!(parsed[0].task.contains("Line 1\n\nLine 2"));
+
+    // 2. Invalid JSON backslash escapes (regex / shell escapes)
+    let bad_escape = "```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"Match \\d+ and a\\|b with \\$HOME\"}\n```";
+    let parsed = parse_delegations(bad_escape);
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].task.contains("\\d+"));
+
+    // 3. Unescaped interior double quotes inside task text
+    let unescaped_quotes = "```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"Set mode to \"fast\" and check \"ok\", then report\"}\n```";
+    let parsed = parse_delegations(unescaped_quotes);
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].task.contains("\"fast\""));
+    assert!(parsed[0].task.contains("\"ok\""));
+
+    // 4. Missing closing fence with raw newline inside string
+    let missing_fence = "```delegate\n{\"agent\":\"codex\",\"role\":\"Implementer\",\"task\":\"Finish WP-3\nwith tests\"}";
+    let parsed = parse_delegations(missing_fence);
+    assert_eq!(parsed.len(), 1);
+    assert!(parsed[0].task.contains("Finish WP-3"));
+}

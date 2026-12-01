@@ -3,7 +3,14 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api, desktop } from "./api";
 import { names, ProviderMark } from "./ProviderMark";
-import { Check, Copy, FileCode2, ExternalLink, Terminal } from "lucide-react";
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  FileCode2,
+  ExternalLink,
+  Terminal,
+} from "lucide-react";
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (desktop) {
@@ -99,18 +106,27 @@ export function CopyButton({
 
   return (
     <button
-      className={"copy" + (compact ? " compact" : "")}
+      className={
+        "copy icon-only" +
+        (compact ? " compact" : "") +
+        (status !== "idle" ? " copy-" + status : "")
+      }
       type="button"
-      title={title ?? label}
-      aria-label={title ?? label}
+      title={status === "idle" ? (title ?? label) : label}
+      aria-label={status === "idle" ? (title ?? label) : label}
       onClick={(event) => {
         event.stopPropagation();
         void copy();
       }}
       aria-live="polite"
     >
-      {status === "copied" ? <Check size={13} /> : <Copy size={13} />}
-      {(!compact || status !== "idle") && <span>{label}</span>}
+      {status === "copied" ? (
+        <Check size={13} />
+      ) : status === "failed" ? (
+        <AlertCircle size={13} />
+      ) : (
+        <Copy size={13} />
+      )}
     </button>
   );
 }

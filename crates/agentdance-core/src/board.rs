@@ -1636,8 +1636,154 @@ pub fn extract_codex_thread_id(text: &str) -> Option<String> {
     THREAD.captures(text).map(|capture| capture[1].into())
 }
 
+fn repair_delegation_json_pass1(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut in_string = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+                out.push(ch);
+            } else if ch == ',' {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < chars.len() && matches!(chars[j], '}' | ']') {
+                    // Drop trailing comma before closing delimiter.
+                } else {
+                    out.push(ch);
+                }
+            } else {
+                out.push(ch);
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = false;
+                out.push(ch);
+                i += 1;
+            }
+            '\\' => {
+                if let Some(&next) = chars.get(i + 1) {
+                    let valid_u = next == 'u'
+                        && chars
+                            .get(i + 2..i + 6)
+                            .is_some_and(|hex| hex.iter().all(char::is_ascii_hexdigit));
+                    if matches!(next, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') || valid_u {
+                        out.push('\\');
+                        out.push(next);
+                    } else {
+                        out.push_str("\\\\");
+                        match next {
+                            '\n' => out.push_str("\\n"),
+                            '\r' => out.push_str("\\r"),
+                            '\t' => out.push_str("\\t"),
+                            c if (c as u32) < 0x20 => out.push(' '),
+                            c => out.push(c),
+                        }
+                    }
+                    i += 2;
+                } else {
+                    out.push_str("\\\\");
+                    i += 1;
+                }
+            }
+            '\n' => {
+                out.push_str("\\n");
+                i += 1;
+            }
+            '\r' => {
+                out.push_str("\\r");
+                i += 1;
+            }
+            '\t' => {
+                out.push_str("\\t");
+                i += 1;
+            }
+            c if (c as u32) < 0x20 => {
+                out.push(' ');
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn repair_delegation_json_pass2(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len() + 16);
+    let mut in_string = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            out.push('\\');
+            if let Some(&next) = chars.get(i + 1) {
+                out.push(next);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '"' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let closes_value = if j >= chars.len() || matches!(chars[j], ':' | '}' | ']') {
+                true
+            } else if chars[j] == ',' {
+                let mut k = j + 1;
+                while k < chars.len() && chars[k].is_whitespace() {
+                    k += 1;
+                }
+                k >= chars.len() || matches!(chars[k], '"' | '{' | '}' | ']')
+            } else {
+                false
+            };
+            if closes_value {
+                in_string = false;
+                out.push('"');
+            } else {
+                out.push_str("\\\"");
+            }
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
 fn parse_delegation_json(json: &str) -> Vec<Result<DelegationTask>> {
-    let entries = match serde_json::from_str(json) {
+    let parsed_value = serde_json::from_str::<serde_json::Value>(json).or_else(|first_err| {
+        let pass1 = repair_delegation_json_pass1(json);
+        serde_json::from_str::<serde_json::Value>(&pass1).or_else(|_| {
+            let pass2 = repair_delegation_json_pass2(&pass1);
+            serde_json::from_str::<serde_json::Value>(&pass2).map_err(|_| first_err)
+        })
+    });
+    let entries = match parsed_value {
         Ok(serde_json::Value::Array(items)) => items,
         Ok(item) => vec![item],
         Err(error) => return vec![Err(error.into())],

@@ -1,7 +1,6 @@
 import { formatDuration } from "./duration";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   ArrowUp,
   AtSign,
   Brain,
@@ -9,6 +8,9 @@ import {
   Copy,
   CornerDownRight,
   Crown,
+  FolderPlus,
+  Gauge,
+  Languages,
   Square,
   Check,
   ChevronDown,
@@ -25,6 +27,7 @@ import {
   Paperclip,
   Quote,
   Terminal,
+  User,
   Users,
   X,
   Zap,
@@ -188,20 +191,24 @@ function ActivityTrace({
 
   return (
     <details className={"thinking" + (live ? " live" : "")} open={defaultOpen}>
-      <summary>
+      <summary aria-label={live ? t.liveActivity : t.thinking}>
         <span className="thinking-summary-main">
-          {parsed.hasThought ? (
-            <Brain size={13} className="thinking-icon" />
-          ) : (
-            <Terminal size={13} className="thinking-icon" />
-          )}
-          <span>{live ? t.liveActivity : t.thinking}</span>
-          {parsed.hasThought && (
-            <span className="thinking-pill">{t.chainOfThought}</span>
+          {live && <i className="live-dot" aria-hidden="true" />}
+          {(parsed.hasThought || parsed.toolCount === 0) && (
+            <span
+              className="thinking-badge"
+              title={parsed.hasThought ? t.chainOfThought : t.thinking}
+            >
+              <Brain size={12} />
+            </span>
           )}
           {parsed.toolCount > 0 && (
-            <span className="thinking-pill">
-              {t.toolActivity} · {parsed.toolCount}
+            <span
+              className="thinking-badge"
+              title={`${t.toolActivity} · ${parsed.toolCount}`}
+            >
+              <Terminal size={12} />
+              <span>{parsed.toolCount}</span>
             </span>
           )}
         </span>
@@ -340,11 +347,13 @@ function SessionRow({
       {confirming ? (
         <div className="session-confirm">
           <button
-            className="confirm-delete"
+            className="icon-button confirm-delete-icon"
+            title={t.confirmDeleteAction}
+            aria-label={t.confirmDeleteAction}
             disabled={running}
             onClick={remove}
           >
-            {t.confirmDeleteAction}
+            <Check size={13} />
           </button>
           <button
             className="icon-button"
@@ -352,7 +361,7 @@ function SessionRow({
             aria-label={t.cancelDelete}
             onClick={() => setConfirming(false)}
           >
-            <X size={14} />
+            <X size={13} />
           </button>
         </div>
       ) : (
@@ -405,6 +414,53 @@ function effortLabel(
     default:
       return level;
   }
+}
+
+function effortBarsCount(level: string | null): number {
+  switch (level) {
+    case "low":
+      return 1;
+    case "medium":
+      return 2;
+    case "high":
+      return 3;
+    case "xhigh":
+    case "max":
+    case "ultra":
+      return 4;
+    default:
+      return 0;
+  }
+}
+
+function EffortBars({ level }: { level: string | null }) {
+  const filled = effortBarsCount(level);
+  if (filled === 0) return null;
+  return (
+    <svg
+      className="effort-bars"
+      width="12"
+      height="10"
+      viewBox="0 0 12 10"
+      aria-hidden="true"
+    >
+      {[0, 1, 2, 3].map((i) => {
+        const h = 3 + i * 2;
+        return (
+          <rect
+            key={i}
+            x={i * 3}
+            y={10 - h}
+            width="2"
+            height={h}
+            rx="0.7"
+            fill="currentColor"
+            opacity={i < filled ? 1 : 0.22}
+          />
+        );
+      })}
+    </svg>
+  );
 }
 
 function speedTierLabel(
@@ -553,9 +609,7 @@ function AgentModelSwitcher({
           />
         )}
         <span>{selectedLabel}</span>
-        {effort && (
-          <small className="agent-effort-tag">· {effortLabel(t, effort)}</small>
-        )}
+        {effort && <EffortBars level={effort} />}
         <ChevronDown size={11} />
       </button>
       {open && (
@@ -724,12 +778,22 @@ function AgentModelSwitcher({
                   key={tier ?? "standard"}
                   type="button"
                   disabled={disabled}
+                  title={label}
+                  aria-label={label}
                   aria-pressed={activeTier === tier}
                   className={tier ? "tier-" + tier : ""}
                   onClick={() => void onServiceTier(tier)}
                 >
-                  {tier && <Zap size={11} fill="currentColor" />}
-                  {label}
+                  {tier === null ? (
+                    <Gauge size={13} />
+                  ) : tier === "fast" ? (
+                    <Zap size={13} fill="currentColor" />
+                  ) : (
+                    <span className="double-bolt" aria-hidden="true">
+                      <Zap size={12} fill="currentColor" />
+                      <Zap size={12} fill="currentColor" />
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -774,8 +838,14 @@ function AgentModelSwitcher({
                   placeholder={t.customModelPlaceholder}
                   aria-label={t.customModelPlaceholder}
                 />
-                <button type="submit" disabled={!custom.trim() || disabled}>
-                  {t.applyModel}
+                <button
+                  type="submit"
+                  className="icon-button"
+                  title={t.applyModel}
+                  aria-label={t.applyModel}
+                  disabled={!custom.trim() || disabled}
+                >
+                  <Check size={13} />
                 </button>
               </form>
             </div>
@@ -1071,9 +1141,11 @@ function WorkflowPicker({
 function MessageCard({
   message,
   onInsert,
+  onOpenCli,
 }: {
   message: Message;
   onInsert: (text: string, quote?: boolean) => void;
+  onOpenCli?: (provider: Provider) => void;
 }) {
   const t = useTranslations();
   const language = useContext(LanguageContext);
@@ -1095,27 +1167,42 @@ function MessageCard({
     >
       <header>
         {provider ? (
-          <ProviderMark provider={provider} />
+          <span
+            className="message-avatar-wrap"
+            title={names[provider]}
+            aria-label={names[provider]}
+          >
+            <ProviderMark provider={provider} />
+          </span>
         ) : (
-          <span className="provider-mark">
-            {message.author === "user" ? "Y" : <Workflow size={15} />}
+          <span
+            className="provider-mark"
+            title={message.author === "user" ? t.you : t.pipeline}
+            aria-label={message.author === "user" ? t.you : t.pipeline}
+          >
+            {message.author === "user" ? (
+              <User size={14} />
+            ) : (
+              <Workflow size={15} />
+            )}
           </span>
         )}
-        <strong>
-          {provider
-            ? names[provider]
-            : message.author === "user"
-              ? t.you
-              : t.pipeline}
-        </strong>
         {localizedRole && (
-          <span className="role-badge">
-            {message.delegated_by
-              ? (language === "zh" ? "↳ 由 " : "↳ Delegated by ") +
-                names[message.delegated_by] +
-                " · "
-              : ""}
-            {localizedRole}
+          <span
+            className="role-badge"
+            title={
+              message.delegated_by
+                ? `${names[message.delegated_by]} → ${localizedRole}`
+                : localizedRole
+            }
+          >
+            {message.delegated_by && (
+              <>
+                <ProviderIcon provider={message.delegated_by} size={11} />
+                <CornerDownRight size={10} />
+              </>
+            )}
+            <span>{localizedRole}</span>
           </span>
         )}
         <time dateTime={message.created_at}>
@@ -1124,22 +1211,37 @@ function MessageCard({
         {message.latency_ms !== null && (
           <span className="latency">{formatDuration(message.latency_ms)}</span>
         )}
-        {message.content.trim() && (
+        {(message.content.trim() || (provider && onOpenCli)) && (
           <span className="message-actions">
-            <CopyButton
-              text={message.content}
-              title={t.copyMessage}
-              compact
-            />
-            <button
-              type="button"
-              className="copy compact"
-              title={t.quoteToInput}
-              aria-label={t.quoteToInput}
-              onClick={() => onInsert(message.content, true)}
-            >
-              <Quote size={13} />
-            </button>
+            {provider && onOpenCli && (
+              <button
+                type="button"
+                className="copy icon-only compact"
+                title={`${t.openCli} · ${names[provider]}`}
+                aria-label={`${t.openCli} · ${names[provider]}`}
+                onClick={() => onOpenCli(provider)}
+              >
+                <Terminal size={13} />
+              </button>
+            )}
+            {message.content.trim() && (
+              <>
+                <CopyButton
+                  text={message.content}
+                  title={t.copyMessage}
+                  compact
+                />
+                <button
+                  type="button"
+                  className="copy icon-only compact"
+                  title={t.quoteToInput}
+                  aria-label={t.quoteToInput}
+                  onClick={() => onInsert(message.content, true)}
+                >
+                  <Quote size={13} />
+                </button>
+              </>
+            )}
           </span>
         )}
       </header>
@@ -2175,18 +2277,6 @@ function Studio({
     activeProgress?.status === "running"
       ? (effectivePresets.find((p) => p.id === activeProgress.presetId) ?? null)
       : null;
-  const quickPrompts =
-    language === "zh"
-      ? [
-          "@all 审查工作区架构",
-          "@gemini 制定计划，@codex 实现",
-          "@claude 排查潜在问题",
-        ]
-      : [
-          "@all Review this workspace architecture",
-          "@gemini Design a plan, @codex implement",
-          "@claude Audit potential bugs",
-        ];
 
   return (
     <div
@@ -2208,9 +2298,9 @@ function Studio({
             <ThemeIcon size={16} />
           </button>
           <button
-            className="language-pill"
-            title={t.language}
-            aria-label={t.language}
+            className="icon-button"
+            title={`${t.language} · ${language === "zh" ? "中文" : "English"}`}
+            aria-label={`${t.language} · ${language === "zh" ? "中文" : "English"}`}
             disabled={!config || settings}
             onClick={() => {
               if (config)
@@ -2222,7 +2312,7 @@ function Studio({
                 );
             }}
           >
-            {language === "zh" ? "中" : "EN"}
+            <Languages size={15} />
           </button>
           <button
             className="icon-button inspector-toggle"
@@ -2349,16 +2439,21 @@ function Studio({
                         </span>
                       )}
                       {item?.agy_project_id && (
-                        <span className="project-link-pill" title={t.agyLinked}>
-                          AGY
+                        <span
+                          className="project-link-icon gemini"
+                          title={t.agyLinked}
+                          aria-label={t.agyLinked}
+                        >
+                          <ProviderIcon provider="gemini" size={11} />
                         </span>
                       )}
                       {item?.codex_project_id && (
                         <span
-                          className="project-link-pill"
+                          className="project-link-icon codex"
                           title={t.codexLinked}
+                          aria-label={t.codexLinked}
                         >
-                          Codex
+                          <ProviderIcon provider="codex" size={11} />
                         </span>
                       )}
                       {item && deletingProject === item.id ? (
@@ -2368,7 +2463,9 @@ function Studio({
                         >
                           <button
                             type="button"
-                            className="confirm-delete"
+                            className="icon-button confirm-delete-icon"
+                            title={t.confirmDeleteAction}
+                            aria-label={t.confirmDeleteAction}
                             disabled={
                               config.workspaces.length <= 1 ||
                               (runningByProject[item.path] ?? 0) > 0
@@ -2380,7 +2477,7 @@ function Studio({
                               );
                             }}
                           >
-                            {t.confirmDeleteAction}
+                            <Check size={13} />
                           </button>
                           <button
                             type="button"
@@ -2434,15 +2531,23 @@ function Studio({
                   <div className="project-popover-footer">
                     <button
                       type="button"
+                      className="icon-button"
+                      title={t.addProject}
+                      aria-label={t.addProject}
                       onClick={() => {
                         setProjectOpen(false);
                         browseProject();
                       }}
                     >
-                      <Plus size={15} /> {t.addProject}
+                      <FolderPlus size={15} />
                     </button>
                     <button
                       type="button"
+                      className="icon-button"
+                      title={
+                        syncingProjects ? t.syncingProjects : t.syncProjects
+                      }
+                      aria-label={t.syncProjects}
                       disabled={syncingProjects}
                       onClick={() =>
                         void change(async () => {
@@ -2461,26 +2566,33 @@ function Studio({
                         })
                       }
                     >
-                      <RefreshCw size={15} />{" "}
-                      {syncingProjects ? t.syncingProjects : t.syncProjects}
+                      <RefreshCw
+                        size={14}
+                        className={syncingProjects ? "spinning" : ""}
+                      />
                     </button>
                   </div>
                 </div>
               )}
             </div>
           )}
-          <button
-            className="new-session"
-            disabled={!bootstrap}
-            onClick={() => createSession()}
-          >
-            <Plus size={17} /> {t.newSession}
-          </button>
           <div className="sidebar-section session-section">
-            <h2>
-              {t.sessions}{" "}
-              <span className="session-count">{visibleSessions.length}</span>
-            </h2>
+            <div className="section-heading session-heading">
+              <span className="session-heading-icon" title={t.sessions}>
+                <MessageSquare size={13} />
+                <span className="session-count">{visibleSessions.length}</span>
+              </span>
+              <button
+                type="button"
+                className="icon-button new-session-icon"
+                title={t.newSession}
+                aria-label={t.newSession}
+                disabled={!bootstrap}
+                onClick={() => createSession()}
+              >
+                <Plus size={15} />
+              </button>
+            </div>
             {visibleSessions.length ? (
               visibleSessions.map((session) => (
                 <SessionRow
@@ -2521,22 +2633,25 @@ function Studio({
               </p>
             )}
           </div>
-          <div className="sidebar-section providers">
-            <div className="section-heading">
-              <h2>{t.providers}</h2>
-            </div>
+          <div className="sidebar-section providers" aria-label={t.providers}>
             {bootstrap?.providers
               .filter((p) => enabledProviders.includes(p.provider))
-              .map((provider) => (
-                <div className="provider-row" key={provider.provider}>
-                  <ProviderMark provider={provider.provider} />
-                  <span>
-                    {provider.provider === "gemini" && provider.binary === "agy"
-                      ? "Antigravity"
-                      : names[provider.provider]}
-                  </span>
-                  <Health health={provider} />
-                  <AgentModelSwitcher
+              .map((provider) => {
+                const displayName =
+                  provider.provider === "gemini" && provider.binary === "agy"
+                    ? "Antigravity"
+                    : names[provider.provider];
+                return (
+                  <div className="provider-row" key={provider.provider}>
+                    <span
+                      className="provider-avatar-badge"
+                      title={`${displayName} · ${t[provider.status]}`}
+                      aria-label={`${displayName} · ${t[provider.status]}`}
+                    >
+                      <ProviderMark provider={provider.provider} />
+                      <Health health={provider} />
+                    </span>
+                    <AgentModelSwitcher
                     provider={provider.provider}
                     disabled={false}
                     model={
@@ -2621,7 +2736,8 @@ function Studio({
                     }
                   />
                 </div>
-              ))}
+                );
+              })}
           </div>
           <footer className="sidebar-footer">
             <button
@@ -2634,11 +2750,13 @@ function Studio({
               <RefreshCw size={14} />
             </button>
             <button
-              className="settings-button"
+              className="icon-button"
+              title={t.settings}
+              aria-label={t.settings}
               disabled={!bootstrap || refreshing}
               onClick={() => setSettings(true)}
             >
-              <Settings2 size={16} /> {t.settings}
+              <Settings2 size={15} />
             </button>
           </footer>
         </aside>
@@ -2747,6 +2865,12 @@ function Studio({
                         key={message.id}
                         message={message}
                         onInsert={insertIntoComposer}
+                        onOpenCli={(provider) => {
+                          if (!activeId) return;
+                          void api
+                            .openProviderCli(activeId, provider)
+                            .catch((error) => setError(explain(error)));
+                        }}
                       />
                     ))}
                     {runningWorkflowPreset && activeProgress && (
@@ -2762,19 +2886,42 @@ function Studio({
                         className={"message streaming " + stream.provider}
                       >
                         <header>
-                          <ProviderMark provider={stream.provider} />
-                          <strong>{names[stream.provider]}</strong>
+                          <span
+                            className="message-avatar-wrap"
+                            title={names[stream.provider]}
+                            aria-label={names[stream.provider]}
+                          >
+                            <ProviderMark provider={stream.provider} />
+                          </span>
                           <time dateTime={stream.started}>
                             {time(stream.started, language)}
                           </time>
-                          <span className="mode">
-                            <i /> {t.streaming} ·{" "}
+                          <span
+                            className="mode"
+                            title={t.streaming}
+                            aria-label={t.streaming}
+                          >
+                            <i />
                             <span className="duration">
                               {formatDuration(
                                 Math.max(0, now - stream.startedMs),
                               )}
                             </span>
                           </span>
+                          <button
+                            type="button"
+                            className="icon-button live-cli-btn"
+                            title={`${t.openCliLive} · ${names[stream.provider]}`}
+                            aria-label={`${t.openCliLive} · ${names[stream.provider]}`}
+                            onClick={() => {
+                              if (!activeId) return;
+                              void api
+                                .openProviderCli(activeId, stream.provider)
+                                .catch((error) => setError(explain(error)));
+                            }}
+                          >
+                            <Terminal size={13} />
+                          </button>
                         </header>
                         {stream.thinking.trim() && (
                           <ActivityTrace
@@ -2787,10 +2934,15 @@ function Studio({
                           <Markdown content={stream.text} />
                         ) : (
                           !stream.thinking.trim() && (
-                            <p className="thinking">
-                              {t.waitingFirstToken}
-                              <span className="typing-cursor" />
-                            </p>
+                            <div
+                              className="thinking-dots"
+                              title={t.waitingFirstToken}
+                              aria-label={t.waitingFirstToken}
+                            >
+                              <i />
+                              <i />
+                              <i />
+                            </div>
                           )
                         )}
                       </article>
@@ -2798,43 +2950,9 @@ function Studio({
                   </div>
                 ) : (
                   <div className="board-empty">
-                    <span className="empty-mark">
-                      <Activity size={30} strokeWidth={1.5} />
+                    <span className="empty-mark" aria-hidden="true">
+                      <GitFork size={26} strokeWidth={1.6} />
                     </span>
-                    <h1>{t.board}</h1>
-                    <p>{active ? t.mentionStart : t.createStart}</p>
-                    {bootstrap && (
-                      <div className="quick-prompts">
-                        {quickPrompts
-                          .filter(
-                            (prompt) =>
-                              !providerKinds.some(
-                                (p) =>
-                                  prompt.includes("@" + p) &&
-                                  !enabledProviders.includes(p),
-                              ) &&
-                              (!prompt.includes("@all") ||
-                                enabledProviders.length >= 2),
-                          )
-                          .map((prompt) => (
-                            <button
-                              type="button"
-                              key={prompt}
-                              onClick={() => {
-                                if (!active) {
-                                  createSession(prompt);
-                                  return;
-                                }
-                                setSelectedPresetId(null);
-                                setDraft(prompt);
-                                composer.current?.focus();
-                              }}
-                            >
-                              {prompt}
-                            </button>
-                          ))}
-                      </div>
-                    )}
                     {effectivePresets.length > 0 && (
                       <div
                         className="empty-workflows"
@@ -2854,7 +2972,7 @@ function Studio({
                               type="button"
                               className="empty-workflow-pill"
                               aria-pressed={selected}
-                              title={labels.description}
+                              title={`${labels.name} · ${labels.description}`}
                               onClick={() => {
                                 if (!active) {
                                   createSession("", item.id);
@@ -2864,7 +2982,7 @@ function Studio({
                                 composer.current?.focus();
                               }}
                             >
-                              <PresetIcon presetId={item.id} size={13} />{" "}
+                              <PresetIcon presetId={item.id} size={14} />{" "}
                               {labels.name}
                             </button>
                           );
@@ -2873,10 +2991,13 @@ function Studio({
                     )}
                     {!active && bootstrap && (
                       <button
-                        className="secondary"
+                        type="button"
+                        className="icon-button empty-new-session"
+                        title={t.newSession}
+                        aria-label={t.newSession}
                         onClick={() => createSession()}
                       >
-                        <Plus size={16} /> {t.newSession}
+                        <Plus size={18} />
                       </button>
                     )}
                   </div>
@@ -2946,8 +3067,9 @@ function Studio({
                           <div className="steer-tray-actions">
                             <button
                               type="button"
-                              className="steer-tray-action"
+                              className="icon-button steer-tray-btn steer-now-btn"
                               title={t.steerNowShortcut}
+                              aria-label={t.steerNow}
                               onClick={() => {
                                 setSteerMenuId(null);
                                 if (activeId)
@@ -2956,7 +3078,7 @@ function Studio({
                                     .catch((error) => setError(explain(error)));
                               }}
                             >
-                              <CornerDownRight size={13} /> {t.steerNow}
+                              <CornerDownRight size={14} />
                             </button>
                             <button
                               type="button"

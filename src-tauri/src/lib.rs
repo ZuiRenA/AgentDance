@@ -35,6 +35,7 @@ pub fn run() {
             commands::refresh_provider_models,
             commands::open_external_link,
             commands::reveal_in_folder,
+            commands::open_provider_cli,
             commands::pick_workspace_directory,
             commands::create_session,
             commands::get_session,

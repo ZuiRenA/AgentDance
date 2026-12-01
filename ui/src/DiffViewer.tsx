@@ -633,16 +633,18 @@ export function DiffModal({
                 aria-pressed={mode === "unified"}
                 onClick={() => setMode("unified")}
                 title={t.diffUnified}
+                aria-label={t.diffUnified}
               >
-                <Rows2 size={13} /> {t.diffUnified}
+                <Rows2 size={14} />
               </button>
               <button
                 type="button"
                 aria-pressed={mode === "split"}
                 onClick={() => setMode("split")}
                 title={t.diffSplit}
+                aria-label={t.diffSplit}
               >
-                <Columns2 size={13} /> {t.diffSplit}
+                <Columns2 size={14} />
               </button>
             </div>
             <button

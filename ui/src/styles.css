@@ -3755,3 +3755,345 @@ td.diff-empty-cell {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Icon-First UI Refactor Styles
+   ========================================================================== */
+
+/* Sidebar: Merged Sessions Header & Icon-First Providers */
+.session-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 2px 4px 6px;
+}
+.session-heading-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+.new-session-icon {
+  width: 26px;
+  min-height: 26px;
+  border-radius: 7px;
+  color: var(--muted);
+}
+.new-session-icon:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.providers {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.providers .provider-row {
+  gap: 8px;
+  min-height: 32px;
+}
+.provider-avatar-badge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+.provider-avatar-badge .provider-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--model, var(--accent)) 12%, var(--raised));
+}
+.provider-avatar-badge .health {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  padding: 0;
+  background: transparent;
+}
+.provider-avatar-badge .health i {
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 0 2px var(--sidebar);
+}
+.providers .agent-model {
+  flex: 1;
+  min-width: 0;
+  margin-left: 0;
+}
+.providers .agent-model-trigger {
+  width: 100%;
+  max-width: none;
+  justify-content: flex-start;
+  gap: 5px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+.providers .agent-model-trigger > span {
+  flex: 1;
+  text-align: left;
+}
+.effort-bars {
+  flex: none;
+  color: var(--accent);
+}
+.double-bolt {
+  display: inline-flex;
+  align-items: center;
+}
+.double-bolt svg + svg {
+  margin-left: -4px;
+}
+.sidebar-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 8px;
+}
+.sidebar-footer .icon-button {
+  width: 30px;
+  min-height: 30px;
+  border-radius: 8px;
+}
+
+/* Project switcher & Settings icon badges */
+.project-popover-footer {
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 5px 4px 2px;
+}
+.project-popover-footer .icon-button {
+  flex: none;
+  width: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+  padding: 0;
+}
+.project-link-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--model, var(--muted));
+}
+.confirm-delete-icon {
+  width: 24px;
+  min-height: 24px;
+  border-radius: 6px;
+  color: var(--danger);
+  background: var(--danger-bg);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.confirm-delete-icon:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 20%, var(--danger-bg));
+  color: var(--danger);
+}
+
+/* Inspector: Single-Row Icon Topbar & MCP Health Strip */
+.inspector-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.inspector-topbar .inspector-tabs {
+  flex: 1;
+  margin: 0;
+  padding: 2px;
+}
+.inspector-topbar .inspector-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 4px 6px;
+}
+.inspector-topbar .inspector-tabs button span {
+  font: 600 10.5px var(--mono);
+  opacity: 0.8;
+}
+.mcp-health-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.mcp-health-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--card);
+}
+.mcp-health-chip .provider-mark {
+  width: 22px;
+  height: 22px;
+  background: transparent;
+}
+.mcp-health-chip .health {
+  padding: 0;
+  background: transparent;
+}
+
+/* Conversation Stream, ActivityTrace, CopyButton, Empty State */
+.message-avatar-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.role-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.thinking-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--muted);
+  font: 11px var(--mono);
+}
+.live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 4px;
+}
+.thinking-dots i {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  opacity: 0.4;
+  animation: thinking-bounce 1.2s ease-in-out infinite;
+}
+.thinking-dots i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.thinking-dots i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+@keyframes thinking-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+.copy.icon-only {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+}
+.copy.icon-only.copy-copied {
+  color: var(--success);
+}
+.copy.icon-only.copy-failed {
+  color: var(--danger);
+}
+.empty-new-session {
+  width: 38px;
+  min-height: 38px;
+  border-radius: 11px;
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  color: var(--accent);
+}
+.empty-new-session:hover {
+  background: var(--selection);
+  border-color: var(--selection-line);
+}
+.steer-now-btn:hover {
+  color: var(--accent);
+}
+.workflow-live-header .progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Settings Icon Polish */
+.settings-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.section-icon-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+.section-icon-actions .icon-button {
+  width: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+}
+.project-settings-row .icon-button {
+  width: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+  flex: none;
+}
+.project-settings-row .star-active {
+  color: #f59e0b;
+  opacity: 1;
+}
+.settings-footer-btn {
+  width: 36px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 9px;
+}
+.diff-mode-toggle button {
+  padding: 5px 8px;
+}
+.live-cli-btn {
+  width: 26px;
+  min-height: 26px;
+  margin-left: 2px;
+  border-radius: 7px;
+  color: var(--muted);
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+.live-cli-btn:hover {
+  background: color-mix(in srgb, var(--model, var(--accent)) 14%, var(--card));
+  color: var(--model, var(--accent));
+}

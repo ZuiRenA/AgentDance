@@ -22,6 +22,9 @@ pub(super) struct StreamOutput {
     pub thread_id: Option<String>,
     errors: String,
     failed: bool,
+    fatal_failed: bool,
+    result_succeeded: bool,
+    recovered_after_error: bool,
     fallback: String,
     result_diagnostic: String,
 }
@@ -165,15 +168,22 @@ pub async fn run(
                 diagnostics.trim()
             }
         );
+        if output.content.trim().is_empty() && !output.fallback.trim().is_empty() {
+            output.content = output.fallback.clone();
+            chunk(output.content.clone());
+        }
+        if output.failed
+            && !output.fatal_failed
+            && !output.content.trim().is_empty()
+            && (output.result_succeeded || output.recovered_after_error)
+        {
+            output.failed = false;
+        }
         ensure!(
             !output.failed,
             "{provider} reported an error: {}",
             output.errors.trim()
         );
-        if output.content.trim().is_empty() && !output.fallback.trim().is_empty() {
-            output.content = output.fallback.clone();
-            chunk(output.content.clone());
-        }
         ensure!(
             req.prompt == "/compact" || !output.content.trim().is_empty(),
             "{provider} completed its tool steps without producing a final text reply. {} {}",
@@ -190,7 +200,7 @@ pub async fn run(
             let active_tool = *tool_active_rx.borrow_and_update();
             let limit_secs = if active_tool {
                 if config.timeout_secs >= 30 {
-                    config.timeout_secs.saturating_mul(4).max(1_200)
+                    config.timeout_secs.saturating_mul(6).max(1_800)
                 } else {
                     config.timeout_secs.saturating_mul(3)
                 }
@@ -598,6 +608,7 @@ async fn read_stdout(
     let mut emitted = HashMap::<String, String>::new();
     let mut active_tools = HashSet::new();
     let mut in_flight_tools = HashSet::new();
+    let mut in_flight_steps = HashSet::new();
     let mut completed_tools = HashSet::new();
     let mut claude_message = "claude".to_owned();
     let mut claude_blocks = HashMap::<u64, String>::new();
@@ -618,6 +629,7 @@ async fn read_stdout(
                     .unwrap_or_else(|| line.to_owned());
                 let _ = writeln!(output.errors, "{detail}");
                 output.failed = true;
+                output.fatal_failed = true;
             }
             continue;
         };
@@ -661,6 +673,19 @@ async fn read_stdout(
                     let step = &value["step_update"];
                     let id = step["step_index"].to_string();
                     let step_type = step["step_type"].as_str().unwrap_or_default();
+                    let step_state = step["state"].as_str().unwrap_or_default();
+                    if matches!(step_state, "ACTIVE" | "RUNNING" | "IN_PROGRESS") {
+                        in_flight_steps.insert(id.clone());
+                        tool_active.send_replace(true);
+                    } else if matches!(
+                        step_state,
+                        "DONE" | "COMPLETED" | "ERROR" | "FAILED" | "CANCELLED"
+                    ) {
+                        in_flight_steps.remove(&id);
+                        tool_active.send_replace(
+                            !in_flight_tools.is_empty() || !in_flight_steps.is_empty(),
+                        );
+                    }
                     let is_thinking_step = matches!(
                         step_type,
                         "thinking" | "thought" | "reasoning" | "planner_thought"
@@ -701,6 +726,9 @@ async fn read_stdout(
                             previous.push_str(&delta);
                         } else if step_type == "agent_response" {
                             delta = append_delta(previous, first_text(step, &["text", "response"]));
+                        }
+                        if !delta.trim().is_empty() && output.failed && !output.fatal_failed {
+                            output.recovered_after_error = true;
                         }
                     }
                     if step_type == "tool" {
@@ -749,7 +777,7 @@ async fn read_stdout(
                             .any(|word| lower.contains(word))
                             || nonempty(&info["error"])
                             || info["output"]["success"] == false;
-                        let show = if state == "ACTIVE" {
+                        let show = if matches!(state, "ACTIVE" | "RUNNING" | "IN_PROGRESS") {
                             in_flight_tools.insert(id.clone());
                             active_tools.insert(id.clone())
                         } else {
@@ -758,7 +786,8 @@ async fn read_stdout(
                                 && completed_tools.insert(id.clone())
                                 && (tool_error || !active_tools.contains(&id))
                         };
-                        tool_active.send_replace(!in_flight_tools.is_empty());
+                        tool_active
+                            .send_replace(!in_flight_tools.is_empty() || !in_flight_steps.is_empty());
                         if show {
                             if needs_leading_newline(&output.thinking, &activity) {
                                 activity.push('\n');
@@ -794,9 +823,13 @@ async fn read_stdout(
                         }
                         let _ = writeln!(activity, "Error: {error}");
                         output.failed = true;
+                        output.recovered_after_error = false;
                     }
                 }
                 "result" => {
+                    in_flight_tools.clear();
+                    in_flight_steps.clear();
+                    tool_active.send_replace(false);
                     let result = &value["result"];
                     let status = result["status"].as_str().unwrap_or_default().trim();
                     let reason = result["finished_reason"]
@@ -816,6 +849,7 @@ async fn read_stdout(
                         )
                     {
                         output.failed = true;
+                        output.fatal_failed = true;
                         let _ = writeln!(
                             output.errors,
                             "{}: {} {}",
@@ -823,6 +857,8 @@ async fn read_stdout(
                             human_text(&result["error"]),
                             human_text(&value["error"])
                         );
+                    } else if status.eq_ignore_ascii_case("SUCCESS") {
+                        output.result_succeeded = true;
                     }
                 }
                 _ => {}
@@ -832,6 +868,7 @@ async fn read_stdout(
                     let _ = writeln!(output.errors, "{line}");
                     if kind == "turn.failed" {
                         output.failed = true;
+                        output.fatal_failed = true;
                     }
                     if let Some(error) = value["message"]
                         .as_str()

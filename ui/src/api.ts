@@ -22,6 +22,8 @@ export const api = {
     invoke<void>("open_external_link", { target }),
   revealInFolder: (target: string, workspacePath?: string): Promise<void> =>
     invoke<void>("reveal_in_folder", { target, workspacePath }),
+  openProviderCli: (sessionId: string, provider: Provider): Promise<void> =>
+    invoke<void>("open_provider_cli", { sessionId, provider }),
   pickWorkspaceDirectory: (initialDir?: string, title?: string) =>
     invoke<string | null>("pick_workspace_directory", { initialDir, title }),
   syncExternalProjects: (importNew: boolean): Promise<AppConfig> =>

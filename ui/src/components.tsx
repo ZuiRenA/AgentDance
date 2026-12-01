@@ -9,7 +9,9 @@ import {
 } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Columns2,
@@ -18,13 +20,24 @@ import {
   FileCode2,
   FileDiff,
   FileText,
+  FolderPlus,
   GitBranch,
+  Globe,
+  Layers,
+  Loader2,
   Maximize2,
   MessageSquarePlus,
+  Monitor,
+  Moon,
+  Plug,
   RefreshCw,
   Rows2,
   Search,
+  Settings2,
   Sparkles,
+  Star,
+  Sun,
+  Trash2,
   WrapText,
   X,
 } from "lucide-react";
@@ -36,7 +49,7 @@ import {
 } from "./Markdown";
 import { DiffModal, DiffViewer } from "./DiffViewer";
 import type { DiffViewMode } from "./DiffViewer";
-import { names, PresetIcon, ProviderMark } from "./ProviderMark";
+import { names, PresetIcon, ProviderIcon, ProviderMark } from "./ProviderMark";
 import { defaultProvider } from "./providerDefaults";
 import { providerKinds } from "./types";
 import type {
@@ -106,12 +119,20 @@ export function WorkflowProgressCard({
           <PresetIcon presetId={preset.id} size={14} />
           <strong>{labels.name}</strong>
         </span>
-        <span className={"progress " + progress.status}>
-          {t[progress.status]}
+        <span
+          className={"progress " + progress.status}
+          title={t[progress.status]}
+          aria-label={t[progress.status]}
+        >
+          {progress.status === "running" ? (
+            <Loader2 size={12} className="spinning" />
+          ) : progress.status === "completed" ? (
+            <CheckCircle2 size={12} />
+          ) : progress.status === "failed" ? (
+            <AlertCircle size={12} />
+          ) : null}
           {progress.status === "running" && (
             <span className="duration">
-              {" "}
-              ·{" "}
               {formatDuration(Math.max(0, now - (progress.startedMs ?? now)))}
             </span>
           )}
@@ -313,34 +334,69 @@ export function Inspector({
           onDoubleClick={onResetWidth}
         />
       )}
-      <div className="inspector-header">
-        <h2>{t.inspector}</h2>
+      <div className="inspector-topbar">
+        <div
+          className="inspector-tabs inspector-tabs-3"
+          role="tablist"
+          aria-label={t.inspector}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "changes"}
+            aria-pressed={tab === "changes"}
+            title={
+              t.changes +
+              (changes?.files.length ? ` (${changes.files.length})` : "")
+            }
+            aria-label={t.changes}
+            onClick={() => {
+              setTab("changes");
+              void loadChanges();
+            }}
+          >
+            <FileDiff size={15} />
+            {(changes?.files.length ?? 0) > 0 && (
+              <span>{changes?.files.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "artifacts"}
+            aria-pressed={tab === "artifacts"}
+            title={
+              t.artifacts +
+              (visibleArtifacts.length ? ` (${visibleArtifacts.length})` : "")
+            }
+            aria-label={t.artifacts}
+            onClick={() => setTab("artifacts")}
+          >
+            <Layers size={15} />
+            {visibleArtifacts.length > 0 && (
+              <span>{visibleArtifacts.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "mcp"}
+            aria-pressed={tab === "mcp"}
+            title={t.mcp}
+            aria-label={t.mcp}
+            onClick={() => setTab("mcp")}
+          >
+            <Plug size={15} />
+          </button>
+        </div>
         <button
+          type="button"
           className="icon-button"
+          title={t.closeInspector}
           aria-label={t.closeInspector}
           onClick={close}
         >
-          <X size={16} />
-        </button>
-      </div>
-      <div className="inspector-tabs inspector-tabs-3">
-        <button
-          aria-pressed={tab === "changes"}
-          onClick={() => {
-            setTab("changes");
-            void loadChanges();
-          }}
-        >
-          {t.changes} <span>{changes?.files.length ?? 0}</span>
-        </button>
-        <button
-          aria-pressed={tab === "artifacts"}
-          onClick={() => setTab("artifacts")}
-        >
-          {t.artifacts} <span>{visibleArtifacts.length}</span>
-        </button>
-        <button aria-pressed={tab === "mcp"} onClick={() => setTab("mcp")}>
-          {t.mcp}
+          <X size={15} />
         </button>
       </div>
       <div className="inspector-body">
@@ -595,7 +651,6 @@ export function Inspector({
                     <FileDiff size={20} strokeWidth={1.7} />
                   </span>
                   <strong>{t.noChanges}</strong>
-                  <p>{t.changesHint}</p>
                 </div>
               )}
             </>
@@ -605,7 +660,6 @@ export function Inspector({
                 <FileDiff size={20} strokeWidth={1.7} />
               </span>
               <strong>{t.notGitRepo}</strong>
-              <p>{t.changesHint}</p>
             </div>
           )
         ) : tab === "artifacts" ? (
@@ -620,11 +674,8 @@ export function Inspector({
                       aria-pressed={artifact.id === item.id}
                       onClick={() => setSelected(item.id)}
                     >
-                      <Icon size={16} />
+                      <Icon size={15} />
                       <strong>{item.title}</strong>
-                      <small>
-                        {t[item.kind as keyof typeof t] ?? item.kind}
-                      </small>
                     </button>
                   );
                 })}
@@ -632,7 +683,7 @@ export function Inspector({
               <section className="artifact-preview">
                 <div className="section-heading">
                   <h3>{artifact.title}</h3>
-                  <CopyButton text={artifact.content} />
+                  <CopyButton text={artifact.content} compact />
                 </div>
                 {artifact.kind === "code" &&
                 !/^(?:#{1,6}\s|\s*```)/m.test(artifact.content) ? (
@@ -647,37 +698,25 @@ export function Inspector({
           ) : (
             <div className="inspector-empty">
               <span className="inspector-empty-icon">
-                <FileText size={20} strokeWidth={1.7} />
+                <Layers size={20} strokeWidth={1.7} />
               </span>
               <strong>{t.noArtifacts}</strong>
-              <p>{t.artifactHint}</p>
             </div>
           )
         ) : (
           <>
-            <h3>{t.providerHealth}</h3>
-            <table>
-              <thead>
-                <tr>
-                  <th>{t.provider}</th>
-                  <th>{t.status}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {bootstrap?.providers.map((provider) => (
-                  <tr key={provider.provider}>
-                    <td title={provider.resolved_path ?? provider.binary}>
-                      {names[provider.provider]}
-                    </td>
-                    <td>
-                      <Health health={provider} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <h3>{t.mcpConfig}</h3>
-            <p className="muted">{t.mcpHint}</p>
+            <div className="mcp-health-strip" aria-label={t.providerHealth}>
+              {bootstrap?.providers.map((provider) => (
+                <div
+                  key={provider.provider}
+                  className="mcp-health-chip"
+                  title={`${names[provider.provider]} · ${provider.resolved_path ?? provider.binary}`}
+                >
+                  <ProviderMark provider={provider.provider} />
+                  <Health health={provider} />
+                </div>
+              ))}
+            </div>
             {bootstrap &&
               mcpClients.map(([key, name, format]) => (
                 <section key={key}>
@@ -900,15 +939,18 @@ export function Settings({
         }}
       >
         <header className="settings-header">
-          <h2 id="settings-title">{t.settings}</h2>
+          <h2 id="settings-title" className="settings-title-row">
+            <Settings2 size={16} /> {t.settings}
+          </h2>
           <button
             type="button"
             className="icon-button"
+            title={t.closeSettings}
             aria-label={t.closeSettings}
             disabled={saving || picking || syncingProjects}
             onClick={close}
           >
-            <X size={18} />
+            <X size={16} />
           </button>
         </header>
         <fieldset
@@ -929,14 +971,22 @@ export function Settings({
             </label>
             <div className="appearance-fields">
               <div className="segmented" role="group" aria-label={t.theme}>
-                {(["system", "light", "dark"] as const).map((theme) => (
+                {(
+                  [
+                    ["system", Monitor],
+                    ["light", Sun],
+                    ["dark", Moon],
+                  ] as const
+                ).map(([theme, Icon]) => (
                   <button
                     key={theme}
                     type="button"
+                    title={t[theme]}
+                    aria-label={t[theme]}
                     aria-pressed={draft.theme === theme}
                     onClick={() => setDraft({ ...draft, theme })}
                   >
-                    {t[theme]}
+                    <Icon size={14} />
                   </button>
                 ))}
               </div>
@@ -945,10 +995,18 @@ export function Settings({
                   <button
                     key={language}
                     type="button"
+                    title={t[language]}
+                    aria-label={t[language]}
                     aria-pressed={draft.language === language}
                     onClick={() => setDraft({ ...draft, language })}
                   >
-                    {t[language]}
+                    {language === "system" ? (
+                      <Globe size={14} />
+                    ) : language === "zh" ? (
+                      "中"
+                    ) : (
+                      "EN"
+                    )}
                   </button>
                 ))}
               </div>
@@ -1040,73 +1098,100 @@ export function Settings({
           <section className="settings-section">
             <div className="section-heading">
               <h3>{t.projectWorkspaces}</h3>
-              <button
-                className="secondary"
-                type="button"
-                disabled={saving || picking || syncingProjects}
-                onClick={() => void syncProjects()}
-              >
-                {syncingProjects ? t.syncingProjects : t.syncProjects}
-              </button>
-              <button
-                className="secondary"
-                type="button"
-                onClick={() => void browse()}
-              >
-                {t.addProject}
-              </button>
-            </div>
-            {draft.workspaces.map((project) => (
-              <div className="project-settings-row" key={project.id}>
-                <label>
-                  <input
-                    aria-label={t.projectName}
-                    required
-                    value={project.name}
-                    onChange={(event) => {
-                      const name = event.target.value;
-                      setDraft({
-                        ...draft,
-                        workspaces: draft.workspaces.map((item) =>
-                          item.id === project.id ? { ...item, name } : item,
-                        ),
-                      });
-                    }}
-                  />
-                  <small title={project.path}>{project.path}</small>
-                </label>
-                {project.agy_project_id && (
-                  <span className="project-link-pill" title={t.agyLinked}>
-                    AGY
-                  </span>
-                )}
-                {project.codex_project_id && (
-                  <span className="project-link-pill" title={t.codexLinked}>
-                    Codex
-                  </span>
-                )}
+              <div className="section-icon-actions">
                 <button
-                  className="secondary"
+                  className="icon-button"
                   type="button"
-                  disabled={draft.default_workspace === project.path}
-                  onClick={() =>
-                    setDraft({ ...draft, default_workspace: project.path })
-                  }
+                  title={syncingProjects ? t.syncingProjects : t.syncProjects}
+                  aria-label={t.syncProjects}
+                  disabled={saving || picking || syncingProjects}
+                  onClick={() => void syncProjects()}
                 >
-                  {draft.default_workspace === project.path
-                    ? t.defaultProject
-                    : t.setDefault}
+                  <RefreshCw
+                    size={14}
+                    className={syncingProjects ? "spinning" : ""}
+                  />
                 </button>
                 <button
-                  className="secondary"
+                  className="icon-button"
                   type="button"
-                  disabled={draft.workspaces.length === 1}
-                  onClick={() => setDraft(removeProject(draft, project.id))}
+                  title={t.addProject}
+                  aria-label={t.addProject}
+                  onClick={() => void browse()}
                 >
-                  {t.removeProject}
+                  <FolderPlus size={14} />
                 </button>
               </div>
-            ))}
+            </div>
+            {draft.workspaces.map((project) => {
+              const isDefault = draft.default_workspace === project.path;
+              return (
+                <div className="project-settings-row" key={project.id}>
+                  <label>
+                    <input
+                      aria-label={t.projectName}
+                      required
+                      value={project.name}
+                      onChange={(event) => {
+                        const name = event.target.value;
+                        setDraft({
+                          ...draft,
+                          workspaces: draft.workspaces.map((item) =>
+                            item.id === project.id ? { ...item, name } : item,
+                          ),
+                        });
+                      }}
+                    />
+                    <small title={project.path}>{project.path}</small>
+                  </label>
+                  {project.agy_project_id && (
+                    <span
+                      className="project-link-icon gemini"
+                      title={t.agyLinked}
+                      aria-label={t.agyLinked}
+                    >
+                      <ProviderIcon provider="gemini" size={12} />
+                    </span>
+                  )}
+                  {project.codex_project_id && (
+                    <span
+                      className="project-link-icon codex"
+                      title={t.codexLinked}
+                      aria-label={t.codexLinked}
+                    >
+                      <ProviderIcon provider="codex" size={12} />
+                    </span>
+                  )}
+                  <button
+                    className={
+                      "icon-button" + (isDefault ? " star-active" : "")
+                    }
+                    type="button"
+                    title={isDefault ? t.defaultProject : t.setDefault}
+                    aria-label={isDefault ? t.defaultProject : t.setDefault}
+                    disabled={isDefault}
+                    onClick={() =>
+                      setDraft({ ...draft, default_workspace: project.path })
+                    }
+                  >
+                    <Star
+                      size={14}
+                      fill={isDefault ? "currentColor" : "none"}
+                    />
+                  </button>
+                  <button
+                    className="icon-button delete"
+                    type="button"
+                    title={t.removeProject}
+                    aria-label={t.removeProject}
+                    disabled={draft.workspaces.length === 1}
+                    onClick={() => setDraft(removeProject(draft, project.id))}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              );
+            })}
           </section>
           <h3>{t.cliProviders}</h3>
           {providerKinds.map((provider) => {
@@ -1274,18 +1359,26 @@ export function Settings({
         </fieldset>
         <footer className="settings-footer">
           <button
-            className="secondary"
+            className="icon-button settings-footer-btn"
             type="button"
+            title={t.cancel}
+            aria-label={t.cancel}
             disabled={saving || picking || syncingProjects}
             onClick={close}
           >
-            {t.cancel}
+            <X size={15} />
           </button>
           <button
-            className="primary"
+            className="primary settings-footer-btn"
+            title={saving ? t.saving : t.save}
+            aria-label={saving ? t.saving : t.save}
             disabled={saving || picking || syncingProjects}
           >
-            {saving ? t.saving : t.save}
+            {saving ? (
+              <Loader2 size={15} className="spinning" />
+            ) : (
+              <Check size={15} />
+            )}
           </button>
         </footer>
       </form>

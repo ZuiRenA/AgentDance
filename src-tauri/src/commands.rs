@@ -544,3 +544,43 @@ pub(crate) async fn get_file_diff(
     .map_err(error_text)?
     .map_err(error_text)
 }
+
+#[tauri::command]
+pub(crate) async fn open_provider_cli(
+    engine: Engine<'_>,
+    session_id: String,
+    provider: ProviderKind,
+) -> CommandResult<()> {
+    let settings = engine.config();
+    let session = engine.get_session(&session_id).map_err(error_text)?;
+    let cwd = session.workspace_path;
+    let persisted_thread = session.provider_threads.get(&provider).cloned();
+    tauri::async_runtime::spawn_blocking(move || -> CommandResult<()> {
+        let script_path = agentdance_core::providers::live_cli::create_terminal_launch_script(
+            &settings,
+            &session_id,
+            provider,
+            &cwd,
+            persisted_thread.as_deref(),
+        )
+        .map_err(error_text)?;
+        #[cfg(target_os = "macos")]
+        {
+            let status = std::process::Command::new("open")
+                .arg(&script_path)
+                .status()
+                .map_err(error_text)?;
+            if !status.success() {
+                return Err(format!("Failed to launch terminal (exit {status})"));
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = script_path;
+            Err("Opening live CLI in Terminal is currently supported on macOS.".into())
+        }
+    })
+    .await
+    .map_err(error_text)?
+}
