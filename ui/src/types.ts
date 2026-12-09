@@ -92,6 +92,7 @@ export interface ProviderConfig {
 
 export type ThemeMode = "system" | "dark" | "light";
 export type LanguageMode = "system" | "zh" | "en";
+export type PermissionMode = "sandbox" | "auto_review" | "full_access";
 
 export interface ProjectWorkspace {
   id: string;
@@ -119,6 +120,7 @@ export interface AppConfig {
   default_workspace: string;
   auto_compact?: AutoCompactConfig;
   prevent_sleep_while_running?: boolean;
+  permission_mode?: PermissionMode | null;
 }
 
 export interface ProviderHealth {
@@ -128,6 +130,35 @@ export interface ProviderHealth {
   version: string | null;
   status: "ready" | "unavailable";
   note: string | null;
+}
+
+export interface UsageBucket {
+  label: string;
+  remaining_percent: number;
+  reset_at?: string | null;
+}
+
+export interface UsageGroup {
+  name?: string | null;
+  buckets: UsageBucket[];
+}
+
+export interface UsageCredits {
+  unlimited: boolean;
+  balance?: number | null;
+  label?: string | null;
+}
+
+export type ProviderUsageStatus = "ok" | "not_logged_in" | "unavailable" | "error";
+
+export interface ProviderUsage {
+  provider: Provider;
+  status: ProviderUsageStatus;
+  plan?: string | null;
+  groups: UsageGroup[];
+  credits?: UsageCredits | null;
+  note?: string | null;
+  checked_at: string;
 }
 
 export interface CliPreset {

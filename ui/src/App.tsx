@@ -38,6 +38,9 @@ import {
   Pencil,
   RefreshCw,
   Settings2,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Workflow,
@@ -80,7 +83,9 @@ import { providerKinds } from "./types";
 import type {
   AppConfig,
   ChoiceQuestion,
+  PermissionMode,
   ProviderModelCatalog,
+  ProviderUsage,
   PendingAttachment,
   PendingSteer,
   Preset,
@@ -89,6 +94,7 @@ import type {
   Provider,
   Session,
   ThemeMode,
+  UsageCredits,
   WorkflowEvent,
 } from "./types";
 
@@ -1013,6 +1019,445 @@ function LeadPicker({
   );
 }
 
+function PermissionPicker({
+  mode,
+  disabled,
+  onSelect,
+}: {
+  mode: PermissionMode;
+  disabled: boolean;
+  onSelect: (mode: PermissionMode) => void;
+}) {
+  const t = useTranslations();
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const items: Array<{
+    id: PermissionMode;
+    label: string;
+    hint: string;
+    Icon: typeof Shield;
+  }> = [
+    {
+      id: "sandbox",
+      label: t.permissionSandbox,
+      hint: t.permissionSandboxHint,
+      Icon: Shield,
+    },
+    {
+      id: "auto_review",
+      label: t.permissionAutoReview,
+      hint: t.permissionAutoReviewHint,
+      Icon: ShieldCheck,
+    },
+    {
+      id: "full_access",
+      label: t.permissionFullAccess,
+      hint: t.permissionFullAccessHint,
+      Icon: ShieldAlert,
+    },
+  ];
+
+  const current = items.find((item) => item.id === mode) ?? items[2];
+  const CurrentIcon = current.Icon;
+
+  return (
+    <div className="permission-picker" ref={root}>
+      <button
+        type="button"
+        className={`attach-button permission-trigger perm-${current.id}`}
+        disabled={disabled}
+        aria-expanded={open}
+        aria-label={`${t.permissionMode}: ${current.label}`}
+        title={`${t.permissionMode}: ${current.label}`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <CurrentIcon size={15} />
+      </button>
+      {open && (
+        <div
+          className="permission-popover"
+          role="group"
+          aria-label={t.permissionMode}
+        >
+          {items.map(({ id, label, hint, Icon }) => {
+            const selected = id === mode;
+            return (
+              <button
+                key={id}
+                type="button"
+                className="workflow-option"
+                aria-pressed={selected}
+                onClick={() => {
+                  onSelect(id);
+                  setOpen(false);
+                }}
+              >
+                <span className={`workflow-opt-icon perm-${id}`}>
+                  <Icon size={14} />
+                </span>
+                <span className="workflow-opt-body">
+                  <span className="workflow-option-top">
+                    <strong>{label}</strong>
+                    {selected && <Check size={13} />}
+                  </span>
+                  <span className="workflow-option-desc">{hint}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const USAGE_CACHE_TTL_MS = 60_000;
+
+function formatResetCountdown(iso: string | null | undefined, nowMs: number): string {
+  if (!iso) return "";
+  const target = Date.parse(iso);
+  if (!Number.isFinite(target)) return "";
+  const diffSecs = Math.max(0, Math.floor((target - nowMs) / 1000));
+  if (diffSecs < 60) return "<1m";
+  if (diffSecs < 3600) return `${Math.floor(diffSecs / 60)}m`;
+  if (diffSecs < 86_400) {
+    const h = Math.floor(diffSecs / 3600);
+    const m = Math.floor((diffSecs % 3600) / 60);
+    return m > 0 ? `${h}h${m}m` : `${h}h`;
+  }
+  const d = Math.floor(diffSecs / 86_400);
+  const h = Math.floor((diffSecs % 86_400) / 3600);
+  return h > 0 ? `${d}d${h}h` : `${d}d`;
+}
+
+function formatResetExact(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString(undefined, {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatCreditsBadge(credits: UsageCredits, unlimitedLabel: string): string {
+  if (credits.label) return credits.label;
+  if (credits.unlimited) return unlimitedLabel;
+  if (typeof credits.balance === "number" && Number.isFinite(credits.balance)) {
+    const bal = credits.balance;
+    if (bal >= 1_000_000) return `${(bal / 1_000_000).toFixed(1)}M credits`;
+    if (bal >= 1_000) return `${(bal / 1_000).toFixed(1)}k credits`;
+    return `${Math.round(bal)} credits`;
+  }
+  return "";
+}
+
+function usageTone(remaining: number): "ok" | "mid" | "low" {
+  if (remaining <= 15) return "low";
+  if (remaining <= 40) return "mid";
+  return "ok";
+}
+
+function shortenGroupLabel(name: string): string {
+  return name
+    .replace(/\bmodels\b/i, "")
+    .replace(/\band\b/i, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function UsagePicker({
+  enabledProviders,
+  refreshSignal,
+}: {
+  enabledProviders: Provider[];
+  refreshSignal: number;
+}) {
+  const t = useTranslations();
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<ProviderUsage[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [fetchedAt, setFetchedAt] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const root = useRef<HTMLDivElement>(null);
+  const inFlight = useRef(false);
+  const staleRef = useRef(true);
+
+  const loadUsage = async (force: boolean) => {
+    if (!desktop || inFlight.current) return;
+    if (
+      !force &&
+      !staleRef.current &&
+      fetchedAt &&
+      Date.now() - fetchedAt < USAGE_CACHE_TTL_MS
+    ) {
+      return;
+    }
+    inFlight.current = true;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await api.checkUsage();
+      setItems(result);
+      const ts = Date.now();
+      setFetchedAt(ts);
+      setNowMs(ts);
+      staleRef.current = false;
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      inFlight.current = false;
+      setLoading(false);
+    }
+  };
+
+  const enabledKey = enabledProviders.join(",");
+  useEffect(() => {
+    staleRef.current = true;
+    if (open) {
+      void loadUsage(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal, enabledKey]);
+
+  useEffect(() => {
+    if (!open) return;
+    setNowMs(Date.now());
+    void loadUsage(false);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    const dismiss = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", onKey);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const visibleItems = useMemo(() => {
+    if (!items) return null;
+    const enabledSet = new Set(enabledProviders);
+    return items.filter((item) => enabledSet.has(item.provider));
+  }, [items, enabledProviders]);
+
+  const minRemaining = useMemo(() => {
+    if (!visibleItems) return null;
+    let min: number | null = null;
+    for (const item of visibleItems) {
+      if (item.status !== "ok") continue;
+      for (const group of item.groups) {
+        for (const bucket of group.buckets) {
+          min = min === null ? bucket.remaining_percent : Math.min(min, bucket.remaining_percent);
+        }
+      }
+    }
+    return min;
+  }, [visibleItems]);
+
+  const dotSeverity =
+    minRemaining === null ? null : minRemaining <= 10 ? "low" : minRemaining <= 25 ? "mid" : null;
+
+  const triggerTooltip = useMemo(() => {
+    if (!visibleItems || visibleItems.length === 0) return t.usageTitle;
+    const parts: string[] = [];
+    for (const item of visibleItems) {
+      if (item.status !== "ok") continue;
+      const primary = item.groups[0]?.buckets ?? [];
+      if (primary.length > 0) {
+        const summary = primary
+          .slice(0, 2)
+          .map((b) => `${b.label} ${Math.round(b.remaining_percent)}%`)
+          .join(" / ");
+        parts.push(`${names[item.provider]} ${summary}`);
+      }
+    }
+    return parts.length > 0 ? `${t.usageTitle} · ${parts.join(" · ")}` : t.usageTitle;
+  }, [visibleItems, t.usageTitle]);
+
+  const updatedLabel = useMemo(() => {
+    if (!fetchedAt) return "";
+    const mins = Math.floor(Math.max(0, nowMs - fetchedAt) / 60_000);
+    return mins < 1
+      ? t.usageJustNow
+      : t.usageMinutesAgo.replace("{n}", String(mins));
+  }, [fetchedAt, nowMs, t]);
+
+  return (
+    <div className="usage-picker" ref={root}>
+      <button
+        type="button"
+        className={`attach-button usage-trigger${open ? " active" : ""}${dotSeverity ? ` severity-${dotSeverity}` : ""}`}
+        aria-expanded={open}
+        aria-label={triggerTooltip}
+        title={triggerTooltip}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Gauge size={15} />
+        {dotSeverity && (
+          <i className={`usage-dot severity-${dotSeverity}`} aria-hidden="true" />
+        )}
+      </button>
+      {open && (
+        <div
+          className="usage-popover"
+          role="dialog"
+          aria-label={t.usageTitle}
+        >
+          <div className="usage-popover-head">
+            <span className="usage-popover-title">
+              <Gauge size={13} />
+              <strong>{t.usageTitle}</strong>
+              <span className="usage-popover-unit">{t.usageRemaining}</span>
+            </span>
+            <span className="usage-popover-meta">
+              {updatedLabel && <span className="usage-updated">{updatedLabel}</span>}
+              <button
+                type="button"
+                className={`usage-refresh-btn${loading ? " spinning" : ""}`}
+                disabled={loading}
+                aria-label={t.usageRefresh}
+                title={t.usageRefresh}
+                onClick={() => void loadUsage(true)}
+              >
+                <RefreshCw size={12} />
+              </button>
+            </span>
+          </div>
+          {error && <div className="usage-empty">{error}</div>}
+          {!error && enabledProviders.length === 0 && (
+            <div className="usage-empty">{t.usageEmpty}</div>
+          )}
+          {!error && enabledProviders.length > 0 && loading && !visibleItems && (
+            <div className="usage-empty">{t.usageLoading}</div>
+          )}
+          {visibleItems && visibleItems.length > 0 && (
+            <div className="usage-cards">
+              {visibleItems.map((item) => {
+                const creditsText = item.credits
+                  ? formatCreditsBadge(item.credits, t.usageUnlimited)
+                  : "";
+                return (
+                  <div className="usage-card" key={item.provider}>
+                    <div className="usage-card-head">
+                      <span className="usage-card-provider">
+                        <ProviderMark provider={item.provider} />
+                        <strong>{names[item.provider]}</strong>
+                        {item.plan && <span className="usage-plan-pill">{item.plan}</span>}
+                      </span>
+                      {creditsText && (
+                        <span className="usage-credits">{creditsText}</span>
+                      )}
+                    </div>
+                    {item.status !== "ok" ? (
+                      <div className="usage-status-note">
+                        {item.status === "not_logged_in"
+                          ? t.usageNotLoggedIn
+                          : item.note || t.usageUnavailable}
+                      </div>
+                    ) : (
+                      <div className="usage-groups">
+                        {item.groups.map((group, gIdx) => {
+                          const compactSecondary =
+                            item.groups.length > 1 &&
+                            gIdx > 0 &&
+                            group.buckets.every(
+                              (b) => b.remaining_percent >= 99.5 && !b.reset_at,
+                            );
+                          if (compactSecondary) {
+                            return (
+                              <div className="usage-group-compact" key={group.name ?? gIdx}>
+                                {group.name && (
+                                  <span className="usage-group-compact-name">
+                                    {shortenGroupLabel(group.name)}
+                                  </span>
+                                )}
+                                <span className="usage-group-compact-values">
+                                  {group.buckets
+                                    .map((b) => `${b.label} ${Math.round(b.remaining_percent)}%`)
+                                    .join(" · ")}
+                                </span>
+                              </div>
+                            );
+                          }
+                          return (
+                            <div className="usage-group" key={group.name ?? gIdx}>
+                              {group.name && (
+                                <div className="usage-group-name">{group.name}</div>
+                              )}
+                              {group.buckets.map((bucket) => {
+                                const pct = Math.round(bucket.remaining_percent);
+                                const tone = usageTone(bucket.remaining_percent);
+                                const countdown = formatResetCountdown(bucket.reset_at, nowMs);
+                                const exactReset = bucket.reset_at
+                                  ? t.usageResetAt.replace(
+                                      "{time}",
+                                      formatResetExact(bucket.reset_at),
+                                    )
+                                  : undefined;
+                                return (
+                                  <div
+                                    className="usage-row"
+                                    key={bucket.label}
+                                    title={exactReset}
+                                  >
+                                    <span className="usage-window">{bucket.label}</span>
+                                    <span className="usage-bar-track" aria-hidden="true">
+                                      <span
+                                        className={`usage-bar-fill tone-${tone}`}
+                                        style={{
+                                          width: `${Math.max(0, Math.min(100, bucket.remaining_percent))}%`,
+                                        }}
+                                      />
+                                    </span>
+                                    <span className={`usage-pct tone-${tone}`}>{pct}%</span>
+                                    <span className="usage-reset">
+                                      {countdown || "—"}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function WorkflowPicker({
   presets,
   selectedId,
@@ -1552,6 +1997,7 @@ function Studio({
   const language = useContext(LanguageContext);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeId, setActiveId] = useState("");
+  const [usageVersion, setUsageVersion] = useState(0);
   const [inspector, setInspector] = useState(true);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
@@ -1888,6 +2334,9 @@ function Studio({
                   ),
           };
         });
+        if (event.type === "agent_finished") {
+          setUsageVersion((v) => v + 1);
+        }
         return;
       }
 
@@ -3658,6 +4107,24 @@ function Studio({
                         )}
                       </div>
                       <div className="composer-right">
+                        {bootstrap && (
+                          <UsagePicker
+                            enabledProviders={enabledProviders}
+                            refreshSignal={usageVersion}
+                          />
+                        )}
+                        {bootstrap && (
+                          <PermissionPicker
+                            mode={bootstrap.config.permission_mode ?? "full_access"}
+                            disabled={!active || activeRunning}
+                            onSelect={(permission_mode) => {
+                              void saveConfig({
+                                ...bootstrap.config,
+                                permission_mode,
+                              });
+                            }}
+                          />
+                        )}
                         <button
                           type="button"
                           className="attach-button"

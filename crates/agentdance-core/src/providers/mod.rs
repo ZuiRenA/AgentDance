@@ -1,5 +1,6 @@
 mod cli;
 pub mod live_cli;
+mod usage;
 
 pub(crate) use cli::{execution_path, parse_native_questions, CliFailure};
 
@@ -116,10 +117,39 @@ const FRESH_RETRY_NOTICE: &str =
     "\n↻ Repeated EOF on existing thread; retrying on a fresh conversation…\n";
 const FRESH_PRECONDITION_NOTICE: &str =
     "\n↻ Existing thread failed with FAILED_PRECONDITION; retrying once on a fresh conversation…\n";
+const FRESH_POISONED_MEDIA_NOTICE: &str =
+    "\n↻ Conversation thread failed with INVALID_ARGUMENT (empty/corrupted media input); switching to a fresh conversation…\n";
+const POISONED_MEDIA_RECOVERY_SUFFIX: &str = "\n\n[System recovery note: The previous conversation thread became unusable due to HTTP 400 INVALID_ARGUMENT (empty, corrupted, or malformed file/media data). You are now on a fresh conversation. First inspect current workspace/git state so you do not repeat already-completed actions, and do not call read_file directly on raw/unverified video or potentially corrupted media files (validate with ffprobe/file or extract valid PNG keyframes first).]";
 const INACTIVITY_RESUME_NOTICE: &str =
     "\n↻ Stream stalled (inactivity timeout); resuming conversation…\n";
 const INACTIVITY_FRESH_NOTICE: &str =
     "\n↻ Resumed thread stalled (inactivity timeout); switching to a fresh conversation…\n";
+
+pub(crate) fn is_poisoned_media_thread_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    if ["cancelled", "timed out after"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    lower.contains("the file or media data is empty, corrupted, or malformed")
+        || lower.contains("file or media data is empty")
+        || (lower.contains("unable to process input")
+            && (lower.contains("invalid_argument")
+                || lower.contains("code 400")
+                || lower.contains("media")
+                || lower.contains("image")
+                || lower.contains("video")
+                || lower.contains("audio")
+                || lower.contains("file")))
+        || ((lower.contains("invalid_argument") || lower.contains("invalid_request_error"))
+            && (lower.contains("corrupted image")
+                || lower.contains("could not process image")
+                || lower.contains("invalid image data")
+                || lower.contains("image cannot be empty")
+                || lower.contains("empty image")))
+}
 
 fn is_startup_eligibility_error(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
@@ -292,6 +322,7 @@ impl ProviderRegistry {
             let mut best_prior_content = String::new();
             let mut cancel = cancel;
             let mut fresh_precondition_retried = false;
+            let mut fresh_poisoned_media_retried = false;
             let mut switched_from_wedged_thread = false;
             let mut resumed_after_inactivity = false;
             let mut startup_eof_retries = 0usize;
@@ -381,6 +412,44 @@ impl ProviderRegistry {
                                     .push_str(FRESH_PRECONDITION_NOTICE);
                                 attempt_req.thread_id = None;
                                 attempt_req.prompt.clone_from(&original_prompt);
+                                if prior.content.len() > best_prior_content.len() {
+                                    best_prior_content.clone_from(&prior.content);
+                                }
+                                prior.content.clear();
+                                prior.thread_id = None;
+                                reset_stream();
+                                continue;
+                            }
+                            let attempt_had_tool_calls = error
+                                .downcast_ref::<CliFailure>()
+                                .and_then(|failure| failure.thinking.as_deref())
+                                .is_some_and(|trace| {
+                                    trace.lines().any(|line| {
+                                        let trimmed = line.trim_start();
+                                        trimmed.starts_with("> ")
+                                            || trimmed.starts_with("Files: ")
+                                            || trimmed.starts_with("MCP ")
+                                    })
+                                });
+                            if !fresh_poisoned_media_retried
+                                && empty_content
+                                && is_poisoned_media_thread_error(&detail)
+                                && (attempt_req.thread_id.is_some() || attempt_had_tool_calls)
+                            {
+                                fresh_poisoned_media_retried = true;
+                                if let Some(failure) = error.downcast_ref::<CliFailure>() {
+                                    if let Some(text) = &failure.thinking {
+                                        prior.thinking.get_or_insert_default().push_str(text);
+                                    }
+                                }
+                                thinking(FRESH_POISONED_MEDIA_NOTICE.into());
+                                prior
+                                    .thinking
+                                    .get_or_insert_default()
+                                    .push_str(FRESH_POISONED_MEDIA_NOTICE);
+                                attempt_req.thread_id = None;
+                                attempt_req.prompt =
+                                    format!("{original_prompt}{POISONED_MEDIA_RECOVERY_SUFFIX}");
                                 if prior.content.len() > best_prior_content.len() {
                                     best_prior_content.clone_from(&prior.content);
                                 }
@@ -591,6 +660,11 @@ impl ProviderRegistry {
             questions: output.questions,
             latency_ms,
         })
+    }
+
+    pub async fn check_usage(&self) -> Vec<ProviderUsage> {
+        let settings = self.config();
+        usage::check_all_usage(&settings).await
     }
 
     pub async fn check_health(&self) -> Vec<ProviderHealth> {

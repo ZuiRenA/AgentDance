@@ -32,6 +32,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_state,
             commands::check_providers,
+            commands::check_usage,
             commands::refresh_provider_models,
             commands::open_external_link,
             commands::reveal_in_folder,

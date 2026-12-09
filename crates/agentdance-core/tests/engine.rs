@@ -1648,6 +1648,62 @@ fn agy_discovery_prefers_desktop_and_repairs_legacy_workspace_bindings() {
 }
 
 #[cfg(unix)]
+#[test]
+fn agy_discovery_recovers_from_wal_readonly_cantopen_14() {
+    use agentdance_core::discovery::discover_projects_at;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let seed = tempfile::tempdir().unwrap();
+    let seed_db = seed.path().join("conversation_summaries.db");
+    let created = Command::new("/usr/bin/sqlite3")
+        .arg(&seed_db)
+        .arg(
+            r#"PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                project_id TEXT, workspace_uris TEXT, source TEXT, last_modified_time INTEGER
+            );
+            INSERT INTO conversation_summaries VALUES
+                ('wal-project-1', '["file:///wal-workspace"]', '', 42);"#,
+        )
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+
+    // Copy only DB + optional WAL (without -shm) into a read-only directory to reproduce
+    // SQLite's `-readonly` WAL failure: `unable to open database file (14)`.
+    let home = tempfile::tempdir().unwrap();
+    let agy_dir = home.path().join(".gemini/antigravity");
+    fs::create_dir_all(&agy_dir).unwrap();
+    let target_db = agy_dir.join("conversation_summaries.db");
+    fs::copy(&seed_db, &target_db).unwrap();
+    let seed_wal = seed.path().join("conversation_summaries.db-wal");
+    if seed_wal.exists() {
+        fs::copy(&seed_wal, agy_dir.join("conversation_summaries.db-wal")).unwrap();
+    }
+    fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let direct_ro = Command::new("/usr/bin/sqlite3")
+        .args(["-readonly", "-json"])
+        .arg(&target_db)
+        .arg("SELECT project_id FROM conversation_summaries;")
+        .output()
+        .unwrap();
+    let result = discover_projects_at(home.path());
+    // Restore permissions before asserting so tempdir cleanup always succeeds.
+    fs::set_permissions(&agy_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(
+        !direct_ro.status.success()
+            && String::from_utf8_lossy(&direct_ro.stderr)
+                .contains("unable to open database file (14)"),
+        "expected direct -readonly to fail with SQLITE_CANTOPEN (14), got: {direct_ro:?}"
+    );
+    let projects = result.expect("snapshot fallback must recover from WAL error 14");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].agy_project_id.as_deref(), Some("wal-project-1"));
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_uses_config_overrides_when_full_auto_is_unavailable() {
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -3352,4 +3408,423 @@ printf '%s\n' '{"type":"result","result":"Pick scopes"}'
     assert_eq!(r2[0].questions[0].options.len(), 2);
     assert_eq!(r2[0].questions[0].options[0].label, "Backend");
     assert_eq!(r2[0].questions[0].options[0].detail.as_deref(), Some("Java API"));
+}
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn permission_modes_map_to_codex_agy_and_claude_cli_flags() {
+    use agentdance_core::config::PermissionMode;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let codex_bin = temp.path().join("codex");
+    let agy_bin = temp.path().join("agy");
+    let claude_bin = temp.path().join("claude");
+
+    let codex_args_file = temp.path().join("codex.args");
+    let agy_args_file = temp.path().join("agy.args");
+    let claude_args_file = temp.path().join("claude.args");
+
+    fs::write(
+        &codex_bin,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"exec\" ] && [ \"$3\" = \"--help\" ]; then exit 0; fi\n\
+             printf '%s ' \"$@\" > '{}'\n\
+             printf '{{\"type\":\"thread.started\",\"thread_id\":\"codex-perm-1\"}}\\n'\n\
+             printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}\\n'\n",
+            codex_args_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &agy_bin,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s ' \"$@\" > '{}'\n\
+             printf '{{\"event\":\"init\",\"conversation_id\":\"agy-perm-1\"}}\\n'\n\
+             printf '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"ok\"}}}}\\n'\n",
+            agy_args_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        &claude_bin,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s ' \"$@\" > '{}'\n\
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-perm-1\"}}\\n'\n\
+             printf '{{\"type\":\"result\",\"result\":\"ok\"}}\\n'\n",
+            claude_args_file.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let modes = [
+        (
+            PermissionMode::Sandbox,
+            "--full-auto",
+            "--sandbox --mode accept-edits",
+            "--permission-mode acceptEdits",
+        ),
+        (
+            PermissionMode::AutoReview,
+            "--approve-for-me",
+            "--mode auto",
+            "--permission-mode auto",
+        ),
+        (
+            PermissionMode::FullAccess,
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-skip-permissions",
+            "--dangerously-skip-permissions",
+        ),
+    ];
+
+    for (mode, expected_codex, expected_agy, expected_claude) in modes {
+        let mut config = fixture_config();
+        config.permission_mode = Some(mode);
+        let c = config.providers.get_mut(&Codex).unwrap();
+        c.enabled = true;
+        c.binary = codex_bin.display().to_string();
+        c.args = vec!["exec".into(), "--skip-git-repo-check".into(), "{prompt}".into()];
+        let g = config.providers.get_mut(&Gemini).unwrap();
+        g.enabled = true;
+        g.binary = agy_bin.display().to_string();
+        g.args = vec!["-p".into(), "{prompt}".into()];
+        let cl = config.providers.get_mut(&Claude).unwrap();
+        cl.enabled = true;
+        cl.binary = claude_bin.display().to_string();
+        cl.args = vec!["-p".into(), "{prompt}".into()];
+
+        let engine = AgentEngine::new(
+            Store::new(temp.path().join(format!("state-{mode:?}"))),
+            config,
+        );
+        let session = engine.create_session("perm", temp.path().into()).unwrap();
+
+        let _ = engine.post_message(&session.id, "@codex ping").await.unwrap();
+        let codex_recorded = fs::read_to_string(&codex_args_file).unwrap();
+        assert!(
+            codex_recorded.contains(expected_codex),
+            "{mode:?} codex args: {codex_recorded}"
+        );
+        let _ = engine.post_message(&session.id, "@gemini ping").await.unwrap();
+        let agy_recorded = fs::read_to_string(&agy_args_file).unwrap();
+        assert!(
+            agy_recorded.contains(expected_agy),
+            "{mode:?} agy args: {agy_recorded}"
+        );
+        let _ = engine.post_message(&session.id, "@claude ping").await.unwrap();
+        let claude_recorded = fs::read_to_string(&claude_args_file).unwrap();
+        assert!(
+            claude_recorded.contains(expected_claude),
+            "{mode:?} claude args: {claude_recorded}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poisoned_media_error_on_resumed_agy_thread_recovers_on_fresh_conversation() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+case "$*" in
+  *"--conversation poisoned-agy"*)
+    printf '%s\n' '{"event":"init","conversation_id":"poisoned-agy"}'
+    printf '%s\n' '{"event":"step_update","step_update":{"step_index":699,"step_type":"error_message","state":"DONE","conversation_id":"poisoned-agy"}}'
+    printf '%s\n' 'AGY_ERROR: {"short_error":"INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.","status":"INVALID_ARGUMENT","error_code":400,"code_kind":"http","retryable":false}'
+    printf '%s\n' '{"event":"result","result":{"status":"ERROR","finished_reason":"error: INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed."}}'
+    exit 3
+    ;;
+  *"重试"*)
+    case "$*" in *"Seeded board context"*) ;; *) exit 4;; esac
+    case "$*" in *"System recovery note"*) ;; *) exit 5;; esac
+    printf '%s\n' '{"event":"init","conversation_id":"clean-agy-2"}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Recovered after switching off poisoned thread"}}'
+    ;;
+  *"Seed turn"*)
+    printf '%s\n' '{"event":"init","conversation_id":"poisoned-agy"}'
+    printf '%s\n' '{"event":"result","result":{"status":"SUCCESS","response":"Seeded board context"}}'
+    ;;
+  *) exit 6;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine
+        .create_session("poisoned-resume", temp.path().into())
+        .unwrap();
+
+    engine.post_message(&session.id, "Seed turn").await.unwrap();
+    assert_eq!(
+        engine.get_session(&session.id).unwrap().provider_threads[&Gemini],
+        "poisoned-agy"
+    );
+
+    let replies = engine.post_message(&session.id, "重试").await.unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(
+        replies[0].content,
+        "Recovered after switching off poisoned thread"
+    );
+    assert_eq!(
+        engine.get_session(&session.id).unwrap().provider_threads[&Gemini],
+        "clean-agy-2"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn poisoned_media_error_mid_turn_after_tool_call_recovers_on_fresh_conversation() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let calls_file = temp.path().join("calls.count");
+    fs::write(
+        &agy,
+        format!(
+            r#"#!/bin/sh
+COUNT_FILE="{}"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+if [ "$N" -eq 1 ]; then
+  printf '%s\n' '{{"event":"init","conversation_id":"midturn-poisoned"}}'
+  printf '%s\n' '{{"event":"step_update","step_update":{{"step_index":1,"step_type":"tool","tool_name":"read_file","state":"ACTIVE","tool_info":{{"parameters":{{"Path":"/tmp/stream_test2.mp4"}}}}}}}}'
+  printf '%s\n' 'AGY_ERROR: {{"short_error":"INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.","status":"INVALID_ARGUMENT","error_code":400}}'
+  printf '%s\n' '{{"event":"result","result":{{"status":"ERROR","finished_reason":"error: INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed."}}}}'
+  exit 3
+else
+  case "$*" in *"System recovery note"*) ;; *) exit 7;; esac
+  printf '%s\n' '{{"event":"init","conversation_id":"midturn-clean"}}'
+  printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Fixed bounce bug cleanly"}}}}'
+fi
+"#,
+            calls_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine
+        .create_session("poisoned-midturn", temp.path().into())
+        .unwrap();
+
+    let replies = engine
+        .post_message(&session.id, "修复对话流回弹问题")
+        .await
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].content, "Fixed bounce bug cleanly");
+    assert!(
+        replies[0]
+            .thinking
+            .as_deref()
+            .unwrap_or_default()
+            .contains("stream_test2.mp4"),
+        "expected prior tool trace to be preserved"
+    );
+    assert_eq!(
+        engine.get_session(&session.id).unwrap().provider_threads[&Gemini],
+        "midturn-clean"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persistent_poisoned_media_error_evicts_thread_without_looping() {
+    use agentdance_core::models::Author;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let calls_file = temp.path().join("calls.count");
+    fs::write(
+        &agy,
+        format!(
+            r#"#!/bin/sh
+COUNT_FILE="{}"
+N=0
+if [ -f "$COUNT_FILE" ]; then N=$(cat "$COUNT_FILE"); fi
+N=$((N + 1))
+echo "$N" > "$COUNT_FILE"
+if [ "$N" -eq 1 ]; then
+  printf '%s\n' '{{"event":"init","conversation_id":"poison-seed"}}'
+  printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Initial turn ok"}}}}'
+else
+  printf '%s\n' '{{"event":"init","conversation_id":"still-poisoned"}}'
+  printf '%s\n' 'AGY_ERROR: {{"short_error":"INVALID_ARGUMENT (code 400): Unable to process input: the file or media data is empty, corrupted, or malformed.","status":"INVALID_ARGUMENT","error_code":400}}'
+  exit 3
+fi
+"#,
+            calls_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let gemini = config.providers.get_mut(&Gemini).unwrap();
+    gemini.binary = agy.display().to_string();
+    gemini.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let store = Store::new(temp.path().join("state"));
+    let engine = AgentEngine::new(store.clone(), config);
+    let session = engine
+        .create_session("poisoned-evict", temp.path().into())
+        .unwrap();
+
+    engine.post_message(&session.id, "turn 1").await.unwrap();
+    assert_eq!(
+        store.load_session(&session.id).unwrap().provider_threads.get(&Gemini).map(String::as_str),
+        Some("poison-seed")
+    );
+
+    let replies = engine.post_message(&session.id, "turn 2").await.unwrap();
+    assert_eq!(replies[0].author, Author::System);
+    assert!(replies[0].content.contains("INVALID_ARGUMENT"));
+    // Turn 1 = call 1; Turn 2 = call 2 (resumed) + call 3 (one fresh retry) = 3 total.
+    assert_eq!(fs::read_to_string(&calls_file).unwrap().trim(), "3");
+    assert!(
+        !store
+            .load_session(&session.id)
+            .unwrap()
+            .provider_threads
+            .contains_key(&Gemini),
+        "poisoned thread must be evicted when fresh retry also fails"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn check_usage_queries_enabled_clis_and_skips_disabled() {
+    use agentdance_core::models::ProviderUsageStatus;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let agy = temp.path().join("agy");
+    let codex = temp.path().join("codex");
+    let claude = temp.path().join("claude");
+
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.69,"reset_time":"2026-12-08T06:14:43Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":0.94,"reset_time":"2026-12-03T06:05:39Z"}]}]}}}'
+  exit 0
+fi
+exit 2
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '%s\n' '{"id":1,"result":{"userAgent":"test"}}'
+        ;;
+      *'"method":"account/rateLimits/read"'*)
+        printf '%s\n' '{"method":"remoteControl/status/changed","params":{"status":"disabled"}}'
+        printf '%s\n' '{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":14,"windowDurationMins":10080,"resetsAt":1796795280},"credits":{"hasCredits":true,"unlimited":false,"balance":"56526.96"},"planType":"prolite"}}}'
+        exit 0
+        ;;
+    esac
+  done
+fi
+exit 2
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '%s\n' '{"loggedIn":false,"authMethod":"none"}'
+  exit 0
+fi
+exit 2
+"#,
+    )
+    .unwrap();
+
+    for bin in [&agy, &codex, &claude] {
+        fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut config = fixture_config();
+    let g = config.providers.get_mut(&Gemini).unwrap();
+    g.enabled = true;
+    g.binary = agy.display().to_string();
+    let c = config.providers.get_mut(&Codex).unwrap();
+    c.enabled = true;
+    c.binary = codex.display().to_string();
+    let cl = config.providers.get_mut(&Claude).unwrap();
+    cl.enabled = false;
+    cl.binary = claude.display().to_string();
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config.clone());
+    let usages = engine.registry().check_usage().await;
+    assert_eq!(usages.len(), 2, "disabled Claude must be omitted");
+
+    let codex_usage = usages.iter().find(|u| u.provider == Codex).unwrap();
+    assert_eq!(codex_usage.status, ProviderUsageStatus::Ok);
+    assert_eq!(codex_usage.plan.as_deref(), Some("prolite"));
+    assert_eq!(codex_usage.groups[0].buckets[0].label, "7d");
+    assert!((codex_usage.groups[0].buckets[0].remaining_percent - 86.0).abs() < 0.01);
+    assert!((codex_usage.credits.as_ref().unwrap().balance.unwrap() - 56526.96).abs() < 0.01);
+
+    let agy_usage = usages.iter().find(|u| u.provider == Gemini).unwrap();
+    assert_eq!(agy_usage.status, ProviderUsageStatus::Ok);
+    assert_eq!(agy_usage.groups[0].buckets[0].label, "5h");
+    assert!((agy_usage.groups[0].buckets[0].remaining_percent - 94.0).abs() < 0.01);
+    assert_eq!(agy_usage.groups[0].buckets[1].label, "7d");
+    assert!((agy_usage.groups[0].buckets[1].remaining_percent - 69.0).abs() < 0.01);
+
+    // Enable Claude (logged out) and verify clean NotLoggedIn status.
+    config.providers.get_mut(&Claude).unwrap().enabled = true;
+    let engine2 = AgentEngine::new(Store::new(temp.path().join("state2")), config);
+    let usages2 = engine2.registry().check_usage().await;
+    assert_eq!(usages2.len(), 3);
+    let claude_usage = usages2.iter().find(|u| u.provider == Claude).unwrap();
+    assert_eq!(claude_usage.status, ProviderUsageStatus::NotLoggedIn);
 }

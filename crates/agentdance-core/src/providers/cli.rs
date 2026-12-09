@@ -1,6 +1,6 @@
 use super::AgentRequest;
 use crate::{
-    config::ProviderConfig,
+    config::{PermissionMode, ProviderConfig},
     discovery::normalized_path,
     models::{ChoiceQuestion, ProviderKind, QuestionOption},
 };
@@ -110,10 +110,18 @@ pub async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command.args(match resume {
-        Some(id) => codex_resume_args(config, req, &attachment_paths, id, &prompt),
+        Some(id) => codex_resume_args(
+            config,
+            settings.permission_mode,
+            req,
+            &attachment_paths,
+            id,
+            &prompt,
+        ),
         None => {
             invocation_args(
                 config,
+                settings.permission_mode,
                 req,
                 &binary,
                 &prompt,
@@ -1605,8 +1613,32 @@ async fn codex_exec_approval(
     }
 }
 
+async fn codex_exec_auto_review(
+    binary: &std::path::Path,
+    cwd: &std::path::Path,
+    proxy_env: &[(String, String)],
+) -> Vec<String> {
+    let help = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new(binary)
+            .envs(proxy_env.iter().cloned())
+            .env("PATH", execution_path())
+            .args(["exec", "--approve-for-me", "--help"])
+            .current_dir(cwd)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    if matches!(help, Ok(Ok(output)) if output.status.success()) {
+        vec!["--approve-for-me".into()]
+    } else {
+        codex_exec_approval(binary, cwd, proxy_env).await
+    }
+}
+
 fn codex_resume_args(
     config: &ProviderConfig,
+    permission_mode: Option<PermissionMode>,
     req: &AgentRequest,
     attachment_paths: &[PathBuf],
     thread_id: &str,
@@ -1642,7 +1674,14 @@ fn codex_resume_args(
         }
     }
     if config.auto_approve && !custom_approval {
-        args.splice(2..2, CODEX_WORKSPACE_APPROVAL.map(str::to_owned));
+        match permission_mode {
+            Some(PermissionMode::FullAccess) => {
+                args.insert(2, "--dangerously-bypass-approvals-and-sandbox".into());
+            }
+            Some(PermissionMode::Sandbox | PermissionMode::AutoReview) | None => {
+                args.splice(2..2, CODEX_WORKSPACE_APPROVAL.map(str::to_owned));
+            }
+        }
     }
     if !custom_source {
         args.extend(["--thread-source".into(), "vscode".into()]);
@@ -1693,12 +1732,16 @@ fn image_args<'a>(
     req.attachments
         .iter()
         .zip(attachment_paths)
-        .filter(|(file, path)| file.is_image && path.is_file())
+        .filter(|(file, path)| {
+            file.is_image && path.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        })
         .flat_map(|(_, path)| ["-i".into(), path.to_string_lossy().into_owned()])
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn invocation_args(
     config: &ProviderConfig,
+    permission_mode: Option<PermissionMode>,
     req: &AgentRequest,
     binary: &std::path::Path,
     prompt: &str,
@@ -1886,28 +1929,67 @@ async fn invocation_args(
                 config,
                 &[
                     "--full-auto",
+                    "--approve-for-me",
                     "--sandbox",
                     "-s",
                     "--dangerously-bypass-approvals-and-sandbox",
                 ],
             )
         {
-            options.extend(codex_exec_approval(binary, cwd, proxy_env).await);
+            match permission_mode {
+                Some(PermissionMode::FullAccess) => {
+                    options.push("--dangerously-bypass-approvals-and-sandbox".into());
+                }
+                Some(PermissionMode::AutoReview) => {
+                    options.extend(codex_exec_auto_review(binary, cwd, proxy_env).await);
+                }
+                Some(PermissionMode::Sandbox) | None => {
+                    options.extend(codex_exec_approval(binary, cwd, proxy_env).await);
+                }
+            }
         }
         if !has_option(config, &["--thread-source"]) {
             options.extend(["--thread-source".into(), "vscode".into()]);
         }
         args.splice(insertion..insertion, options);
     } else if config.auto_approve
-        && ((agy && !has_option(config, &["--dangerously-skip-permissions"]))
-            || (binary.file_name().is_some_and(|name| name == "claude")
-                && !has_option(
-                    config,
-                    &["--dangerously-skip-permissions", "--permission-mode"],
-                )))
+        && agy
+        && !has_option(
+            config,
+            &["--dangerously-skip-permissions", "--mode", "--sandbox"],
+        )
     {
         let index = args.iter().position(|arg| arg == "-p").unwrap_or(0);
-        args.insert(index, "--dangerously-skip-permissions".into());
+        let flags: Vec<String> = match permission_mode {
+            Some(PermissionMode::Sandbox) => {
+                vec!["--sandbox".into(), "--mode".into(), "accept-edits".into()]
+            }
+            Some(PermissionMode::AutoReview) => vec!["--mode".into(), "auto".into()],
+            Some(PermissionMode::FullAccess) | None => {
+                vec!["--dangerously-skip-permissions".into()]
+            }
+        };
+        args.splice(index..index, flags);
+    } else if config.auto_approve
+        && binary.file_name().is_some_and(|name| name == "claude")
+        && !has_option(
+            config,
+            &["--dangerously-skip-permissions", "--permission-mode"],
+        )
+    {
+        let index = args.iter().position(|arg| arg == "-p").unwrap_or(0);
+        let flags: Vec<String> = match permission_mode {
+            Some(PermissionMode::Sandbox) => {
+                vec!["--permission-mode".into(), "acceptEdits".into()]
+            }
+            Some(PermissionMode::AutoReview) => {
+                vec!["--permission-mode".into(), "auto".into()]
+            }
+            Some(PermissionMode::FullAccess) | None => {
+                vec!["--dangerously-skip-permissions".into()]
+            }
+        };
+        args.splice(index..index, flags);
     }
     args
 }

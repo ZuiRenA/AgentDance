@@ -224,6 +224,106 @@ pub fn discover_projects() -> Result<Vec<DiscoveredProject>> {
     discover_projects_at(&home)
 }
 
+const AGY_PROJECTS_SQL: &str =
+    "SELECT project_id, workspace_uris FROM conversation_summaries
+     WHERE project_id NOT IN ('', 'outside-of-project', 'default-cli-project')
+       AND workspace_uris != ''
+     ORDER BY CASE WHEN source = '' THEN 0 ELSE 1 END, last_modified_time DESC;";
+
+fn sqlite_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
+fn copy_sqlite_with_sidecars(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::copy(src, dst)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut src_sidecar = src.as_os_str().to_os_string();
+        src_sidecar.push(suffix);
+        let src_sidecar = PathBuf::from(src_sidecar);
+        if src_sidecar.is_file() {
+            let mut dst_sidecar = dst.as_os_str().to_os_string();
+            dst_sidecar.push(suffix);
+            let _ = std::fs::copy(&src_sidecar, PathBuf::from(dst_sidecar));
+        }
+    }
+    Ok(())
+}
+
+fn run_sqlite_query(
+    db_arg: &std::ffi::OsStr,
+    readonly: bool,
+    cwd: &Path,
+) -> Result<std::process::Output> {
+    let mut cmd = Command::new("/usr/bin/sqlite3");
+    if readonly {
+        cmd.arg("-readonly");
+    }
+    cmd.args(["-json", "-cmd", ".timeout 2000"])
+        .arg(db_arg)
+        .arg(AGY_PROJECTS_SQL)
+        .current_dir(cwd)
+        .output()
+        .context("reading AGY projects")
+}
+
+fn query_agy_projects_json(agy: &Path) -> Result<String> {
+    let temp_root = std::env::temp_dir();
+
+    // Fast path: direct read-only query with busy timeout.
+    let direct = run_sqlite_query(agy.as_os_str(), true, &temp_root)?;
+    if direct.status.success() {
+        return Ok(String::from_utf8(direct.stdout)?);
+    }
+    let direct_err = String::from_utf8_lossy(&direct.stderr).trim().to_owned();
+
+    // Fallback 1: snapshot DB + optional WAL/SHM sidecars into a writable temp dir.
+    // WAL-mode SQLite databases opened with -readonly fail with SQLITE_CANTOPEN (14)
+    // whenever -shm is absent, locked, or cannot be created in the source directory.
+    if let Ok(snapshot_dir) = tempfile::tempdir() {
+        let snapshot_db = snapshot_dir.path().join("conversation_summaries.db");
+        if copy_sqlite_with_sidecars(agy, &snapshot_db).is_ok() {
+            if let Ok(snap_out) =
+                run_sqlite_query(snapshot_db.as_os_str(), false, snapshot_dir.path())
+            {
+                if snap_out.status.success() {
+                    return Ok(String::from_utf8(snap_out.stdout)?);
+                }
+            }
+            // Fallback 2: read main snapshot DB in immutable mode (ignoring any mid-rotation WAL).
+            let uri = sqlite_immutable_uri(&snapshot_db);
+            if let Ok(imm_out) =
+                run_sqlite_query(std::ffi::OsStr::new(&uri), false, snapshot_dir.path())
+            {
+                if imm_out.status.success() {
+                    return Ok(String::from_utf8(imm_out.stdout)?);
+                }
+            }
+        }
+    }
+
+    // Fallback 3: immutable URI directly on the source file.
+    let uri = sqlite_immutable_uri(agy);
+    if let Ok(imm_out) = run_sqlite_query(std::ffi::OsStr::new(&uri), false, &temp_root) {
+        if imm_out.status.success() {
+            return Ok(String::from_utf8(imm_out.stdout)?);
+        }
+    }
+
+    anyhow::bail!("AGY project query failed: {direct_err}");
+}
+
 pub fn discover_projects_at(home: &Path) -> Result<Vec<DiscoveredProject>> {
     let mut projects = Vec::new();
     let codex = home.join(".codex/.codex-global-state.json");
@@ -232,24 +332,9 @@ pub fn discover_projects_at(home: &Path) -> Result<Vec<DiscoveredProject>> {
     }
     let agy = home.join(".gemini/antigravity/conversation_summaries.db");
     if agy.exists() {
-        let output = Command::new("/usr/bin/sqlite3")
-            .args(["-readonly", "-json"])
-            .arg(agy)
-            .arg(
-                "SELECT project_id, workspace_uris FROM conversation_summaries
-                 WHERE project_id NOT IN ('', 'outside-of-project', 'default-cli-project')
-                   AND workspace_uris != ''
-                 ORDER BY CASE WHEN source = '' THEN 0 ELSE 1 END, last_modified_time DESC;",
-            )
-            .output()
-            .context("reading AGY projects")?;
-        anyhow::ensure!(
-            output.status.success(),
-            "AGY project query failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        if !output.stdout.is_empty() {
-            projects.extend(parse_agy_projects(std::str::from_utf8(&output.stdout)?)?);
+        let stdout = query_agy_projects_json(&agy)?;
+        if !stdout.trim().is_empty() {
+            projects.extend(parse_agy_projects(&stdout)?);
         }
     }
     Ok(merge_projects(projects))

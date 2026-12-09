@@ -9,6 +9,7 @@ import type {
   Bootstrap,
   PipelineRun,
   ProviderHealth,
+  ProviderUsage,
   Session,
   SteerResult,
   WorkspaceChanges,
@@ -32,6 +33,7 @@ export const api = {
     invoke<Record<Provider, ProviderModelCatalog>>("refresh_provider_models"),
   bootstrap: () => invoke<Bootstrap>("get_bootstrap_state"),
   checkProviders: () => invoke<ProviderHealth[]>("check_providers"),
+  checkUsage: () => invoke<ProviderUsage[]>("check_usage"),
   createSession: (title: string, workspacePath: string) =>
     invoke<Session>("create_session", { title, workspacePath }),
   getSession: (sessionId: string) =>

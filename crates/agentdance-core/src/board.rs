@@ -1272,11 +1272,12 @@ impl AgentEngine {
                             let evict_wedged_thread = error
                                 .as_deref()
                                 .is_some_and(|detail| {
-                                    detail.contains("timed out after")
-                                        && partial.trim().is_empty()
-                                        && thread_id.is_some()
-                                        && (captured_thread.is_none()
-                                            || captured_thread == thread_id)
+                                    crate::providers::is_poisoned_media_thread_error(detail)
+                                        || (detail.contains("timed out after")
+                                            && partial.trim().is_empty()
+                                            && thread_id.is_some()
+                                            && (captured_thread.is_none()
+                                                || captured_thread == thread_id))
                                 });
                             if evict_wedged_thread {
                                 self.clear_provider_thread(&session.id, task.agent)?;

@@ -1,6 +1,6 @@
 use agentdance_core::{
     config::{AppConfig, CliPreset, McpSnippets},
-    models::{Attachment, ProviderHealth, ProviderKind, Session, SteerResult},
+    models::{Attachment, ProviderHealth, ProviderKind, ProviderUsage, Session, SteerResult},
     pipeline::{PipelineDefinition, PipelineRun},
     presets::built_in_presets,
     AgentEngine,
@@ -47,6 +47,11 @@ pub(crate) async fn get_bootstrap_state(engine: Engine<'_>) -> CommandResult<Boo
 #[tauri::command]
 pub(crate) async fn check_providers(engine: Engine<'_>) -> CommandResult<Vec<ProviderHealth>> {
     Ok(engine.registry().check_health().await)
+}
+
+#[tauri::command]
+pub(crate) async fn check_usage(engine: Engine<'_>) -> CommandResult<Vec<ProviderUsage>> {
+    Ok(engine.registry().check_usage().await)
 }
 
 #[tauri::command]

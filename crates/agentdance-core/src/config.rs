@@ -22,6 +22,14 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    Sandbox,
+    AutoReview,
+    FullAccess,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
@@ -91,6 +99,8 @@ pub struct AppConfig {
     pub auto_compact: AutoCompactConfig,
     #[serde(default = "default_true")]
     pub prevent_sleep_while_running: bool,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
 }
 impl Default for AppConfig {
     fn default() -> Self {
@@ -135,6 +145,7 @@ impl Default for AppConfig {
             active_workspace_id: None,
             auto_compact: AutoCompactConfig::default(),
             prevent_sleep_while_running: true,
+            permission_mode: None,
         };
         config.ensure_default_workspace();
         config
