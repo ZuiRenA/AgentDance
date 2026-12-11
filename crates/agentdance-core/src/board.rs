@@ -22,6 +22,15 @@ pub fn parse_mentions(text: &str) -> Vec<ProviderKind> {
         LazyLock::new(|| Regex::new(r"(?i)(^|[^\w@])@(gemini|codex|claude|all)\b").unwrap());
     let mut result = Vec::new();
     for captures in MENTION.captures_iter(text) {
+        let full = captures.get(0).unwrap();
+        let mut after = text[full.end()..].chars();
+        if match after.next() {
+            Some('/' | '\\' | '-' | '_') => true,
+            Some('.') => after.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+            _ => false,
+        } {
+            continue;
+        }
         let mention = &captures[2];
         let providers = if mention.eq_ignore_ascii_case("all") {
             ProviderKind::ALL.to_vec()

@@ -55,6 +55,26 @@ pub(crate) async fn check_usage(engine: Engine<'_>) -> CommandResult<Vec<Provide
 }
 
 #[tauri::command]
+pub(crate) fn start_voice_input(
+    app: tauri::AppHandle,
+    locale: Option<String>,
+) -> CommandResult<()> {
+    crate::voice::start_voice_input(app, locale)
+}
+
+#[tauri::command]
+pub(crate) fn stop_voice_input() -> CommandResult<()> {
+    crate::voice::stop_voice_input();
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn cancel_voice_input() -> CommandResult<()> {
+    crate::voice::cancel_voice_input();
+    Ok(())
+}
+
+#[tauri::command]
 pub(crate) fn create_session(
     engine: Engine<'_>,
     title: String,
@@ -531,6 +551,16 @@ pub(crate) async fn get_workspace_changes(
 ) -> CommandResult<agentdance_core::git::WorkspaceChanges> {
     tauri::async_runtime::spawn_blocking(move || {
         agentdance_core::git::inspect_workspace_changes(&workspace_path)
+    })
+    .await
+    .map_err(error_text)?
+    .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn list_workspace_files(workspace_path: PathBuf) -> CommandResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agentdance_core::git::list_workspace_files(&workspace_path)
     })
     .await
     .map_err(error_text)?

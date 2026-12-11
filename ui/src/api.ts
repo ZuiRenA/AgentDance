@@ -12,6 +12,7 @@ import type {
   ProviderUsage,
   Session,
   SteerResult,
+  VoiceEvent,
   WorkspaceChanges,
   WorkflowEvent,
 } from "./types";
@@ -70,6 +71,8 @@ export const api = {
     invoke<Session>("compact_session", { sessionId }),
   getWorkspaceChanges: (workspacePath: string): Promise<WorkspaceChanges> =>
     invoke<WorkspaceChanges>("get_workspace_changes", { workspacePath }),
+  listWorkspaceFiles: (workspacePath: string): Promise<string[]> =>
+    invoke<string[]>("list_workspace_files", { workspacePath }),
   getFileDiff: (workspacePath: string, relativePath: string): Promise<string> =>
     invoke<string>("get_file_diff", { workspacePath, relativePath }),
   postBoardMessage: (
@@ -118,6 +121,12 @@ export const api = {
     }),
   updateConfig: (config: AppConfig) =>
     invoke<AppConfig>("update_config", { config }),
+  startVoiceInput: (locale?: string): Promise<void> =>
+    invoke<void>("start_voice_input", { locale }),
+  stopVoiceInput: (): Promise<void> => invoke<void>("stop_voice_input"),
+  cancelVoiceInput: (): Promise<void> => invoke<void>("cancel_voice_input"),
+  onVoiceEvent: (onEvent: (event: VoiceEvent) => void) =>
+    listen<VoiceEvent>("agentdance://voice", ({ payload }) => onEvent(payload)),
   onEvent: (onEvent: (event: WorkflowEvent) => void) =>
     listen<WorkflowEvent>("agentdance://event", ({ payload }) =>
       onEvent(payload),

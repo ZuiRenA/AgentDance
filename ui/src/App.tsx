@@ -20,11 +20,11 @@ import {
   Sun,
   FolderOpen,
   File as FileIcon,
+  FileCode,
   Image as ImageIcon,
   ListEnd,
-  Minimize2,
+  Mic,
   MoreHorizontal,
-  Paperclip,
   Quote,
   Terminal,
   User,
@@ -1129,6 +1129,138 @@ function PermissionPicker({
 }
 
 const USAGE_CACHE_TTL_MS = 60_000;
+const WORKSPACE_FILES_TTL_MS = 15_000;
+
+type MentionCandidate =
+  | { kind: "agent"; key: string; tag: Provider | "all"; label: string }
+  | { kind: "file"; key: string; path: string; name: string; dir: string };
+
+const CODE_FILE_EXTS = new Set([
+  "rs",
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "kt",
+  "kts",
+  "swift",
+  "m",
+  "mm",
+  "py",
+  "go",
+  "java",
+  "c",
+  "cc",
+  "cpp",
+  "h",
+  "hpp",
+  "vue",
+  "svelte",
+  "css",
+  "scss",
+  "html",
+  "json",
+  "toml",
+  "yaml",
+  "yml",
+  "md",
+  "sql",
+  "sh",
+  "xml",
+  "gradle",
+]);
+
+function splitRelPath(relPath: string): { name: string; dir: string } {
+  const slash = relPath.lastIndexOf("/");
+  if (slash < 0) return { name: relPath, dir: "" };
+  return { name: relPath.slice(slash + 1), dir: relPath.slice(0, slash) };
+}
+
+function fuzzySubsequenceScore(haystack: string, needle: string): number | null {
+  let hi = 0;
+  let first = -1;
+  let last = -1;
+  let consecutive = 0;
+  for (let ni = 0; ni < needle.length; ni++) {
+    const ch = needle[ni];
+    const found = haystack.indexOf(ch, hi);
+    if (found < 0) return null;
+    if (first < 0) first = found;
+    if (found === hi && ni > 0) consecutive++;
+    last = found;
+    hi = found + 1;
+  }
+  const span = last - first + 1;
+  return consecutive * 8 - (span - needle.length) * 2 - first * 0.5;
+}
+
+function rankWorkspaceFiles(files: string[], rawQuery: string, limit = 12): MentionCandidate[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!files.length) return [];
+  if (!query) {
+    const scored = files.map((path) => {
+      const { name, dir } = splitRelPath(path);
+      const dot = name.lastIndexOf(".");
+      const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+      const isCode = CODE_FILE_EXTS.has(ext) ? 100 : 0;
+      const depth = dir ? dir.split("/").length : 0;
+      const hiddenPenalty = path.startsWith(".") ? -50 : 0;
+      return { path, name, dir, score: isCode + hiddenPenalty - depth * 6 };
+    });
+    scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+    return scored.slice(0, limit).map(({ path, name, dir }) => ({
+      kind: "file" as const,
+      key: `file:${path}`,
+      path,
+      name,
+      dir,
+    }));
+  }
+
+  const matches: Array<{ path: string; name: string; dir: string; score: number }> = [];
+  for (const path of files) {
+    const { name, dir } = splitRelPath(path);
+    const lowerName = name.toLowerCase();
+    const lowerPath = path.toLowerCase();
+    let score: number | null = null;
+    if (lowerName === query) {
+      score = 1200;
+    } else if (lowerName.startsWith(query)) {
+      score = 950 - lowerName.length * 0.5;
+    } else {
+      const nameIdx = lowerName.indexOf(query);
+      if (nameIdx >= 0) {
+        score = 720 - nameIdx * 2 - lowerName.length * 0.3;
+      } else {
+        const pathIdx = lowerPath.indexOf(query);
+        if (pathIdx >= 0) {
+          score = 520 - pathIdx - lowerPath.length * 0.15;
+        } else {
+          const baseFuzzy = fuzzySubsequenceScore(lowerName, query);
+          if (baseFuzzy !== null) {
+            score = 320 + baseFuzzy - lowerName.length * 0.2;
+          } else {
+            const pathFuzzy = fuzzySubsequenceScore(lowerPath, query);
+            if (pathFuzzy !== null) {
+              score = 160 + pathFuzzy - lowerPath.length * 0.1;
+            }
+          }
+        }
+      }
+    }
+    if (score !== null) {
+      matches.push({ path, name, dir, score });
+    }
+  }
+  matches.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+  return matches.slice(0, limit).map(({ path, name, dir }) => ({
+    kind: "file" as const,
+    key: `file:${path}`,
+    path,
+    name,
+    dir,
+  }));
+}
 
 function formatResetCountdown(iso: string | null | undefined, nowMs: number): string {
   if (!iso) return "";
@@ -1998,6 +2130,16 @@ function Studio({
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeId, setActiveId] = useState("");
   const [usageVersion, setUsageVersion] = useState(0);
+  const [voiceState, setVoiceState] = useState<"idle" | "starting" | "listening">("idle");
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const voiceSessionRef = useRef<{ sessionId: string; baseDraft: string } | null>(null);
+  const voiceStringsRef = useRef(t);
+  voiceStringsRef.current = t;
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const workspaceFilesCacheRef = useRef<
+    Record<string, { files: string[]; fetchedAt: number }>
+  >({});
+  const mentionListRef = useRef<HTMLDivElement>(null);
   const [inspector, setInspector] = useState(true);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
@@ -2246,6 +2388,124 @@ function Studio({
         (a, b) => b.updated_at.localeCompare(a.updated_at),
       );
     });
+  }
+
+  function combineVoiceDraft(base: string, spoken: string) {
+    const clean = spoken.trim();
+    if (!clean) return base;
+    if (!base) return clean;
+    if (/\s$/.test(base)) return base + clean;
+    if (/[A-Za-z0-9]$/.test(base) && /^[A-Za-z0-9]/.test(clean)) {
+      return `${base} ${clean}`;
+    }
+    return base + clean;
+  }
+
+  useEffect(() => {
+    if (!desktop) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .onVoiceEvent((event) => {
+        if (disposed) return;
+        const strings = voiceStringsRef.current;
+        if (event.kind === "started") {
+          setVoiceState("listening");
+          setVoiceLevel(0);
+          return;
+        }
+        if (event.kind === "level") {
+          setVoiceLevel(event.level);
+          return;
+        }
+        if (event.kind === "partial" || event.kind === "final") {
+          const ctx = voiceSessionRef.current;
+          if (!ctx) return;
+          const next = combineVoiceDraft(ctx.baseDraft, event.text ?? "");
+          setDraftsBySession((current) => ({ ...current, [ctx.sessionId]: next }));
+          if (event.kind === "final") {
+            composer.current?.focus();
+          }
+          return;
+        }
+        if (event.kind === "stopped") {
+          voiceSessionRef.current = null;
+          setVoiceState("idle");
+          setVoiceLevel(0);
+          return;
+        }
+        if (event.kind === "error") {
+          voiceSessionRef.current = null;
+          setVoiceState("idle");
+          setVoiceLevel(0);
+          const code = event.text ?? "";
+          if (code === "microphone_denied") {
+            setError(strings.voiceMicDenied);
+          } else if (code === "speech_denied") {
+            setError(strings.voiceSpeechDenied);
+          } else if (code === "no_microphone") {
+            setError(strings.voiceNoMic);
+          } else if (code === "recognizer_unavailable") {
+            setError(strings.voiceUnavailable);
+          } else if (code) {
+            setError(code);
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      if (voiceSessionRef.current) {
+        voiceSessionRef.current = null;
+        void api.cancelVoiceInput();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const ctx = voiceSessionRef.current;
+    if (ctx && ctx.sessionId !== activeId) {
+      void api.stopVoiceInput();
+    }
+  }, [activeId]);
+
+  function toggleVoiceInput() {
+    if (!desktop || !active) return;
+    if (voiceState !== "idle") {
+      void api.stopVoiceInput();
+      return;
+    }
+    setError("");
+    voiceSessionRef.current = { sessionId: active.id, baseDraft: draft };
+    setVoiceState("starting");
+    setVoiceLevel(0);
+    const locale = language === "zh" ? "zh-CN" : "en-US";
+    void api.startVoiceInput(locale).catch((err) => {
+      voiceSessionRef.current = null;
+      setVoiceState("idle");
+      setVoiceLevel(0);
+      setError(explain(err));
+    });
+  }
+
+  function cancelVoiceInput() {
+    const ctx = voiceSessionRef.current;
+    voiceSessionRef.current = null;
+    setVoiceState("idle");
+    setVoiceLevel(0);
+    if (ctx) {
+      setDraftsBySession((current) => ({
+        ...current,
+        [ctx.sessionId]: ctx.baseDraft,
+      }));
+    }
+    if (desktop) {
+      void api.cancelVoiceInput();
+    }
   }
 
   useEffect(() => {
@@ -2615,14 +2875,6 @@ function Studio({
     });
   }
 
-  function pickAttachments() {
-    if (!active) return;
-    const sessionId = active.id;
-    void importAttachments(async () => {
-      addAttachments(sessionId, await api.pickAttachmentFiles(t.attachFiles));
-    });
-  }
-
   function startBoardTurn(
     sessionId: string,
     content: string,
@@ -2723,6 +2975,12 @@ function Studio({
   }
 
   function send(interruptNow = false) {
+    if (voiceState !== "idle") {
+      voiceSessionRef.current = null;
+      setVoiceState("idle");
+      setVoiceLevel(0);
+      if (desktop) void api.cancelVoiceInput();
+    }
     const content = draft.trim();
     if (
       !active ||
@@ -2809,15 +3067,6 @@ function Studio({
     startBoardTurn(sessionId, content, []);
   }
 
-  function compactActiveSession() {
-    if (!active || activeRunning) return;
-    const session = active;
-    void runSession({ sessionId: session.id }, async () => {
-      const updated = await api.compactSession(session.id);
-      putSession(updated);
-    });
-  }
-
   async function persistConfig(config: AppConfig, selected = active) {
     const updated = await api.updateConfig(config);
     setBootstrap((current) =>
@@ -2864,29 +3113,6 @@ function Studio({
     });
   }
 
-  function browseSessionWorkspace(session: Session) {
-    if (!config) return;
-    void change(async () => {
-      const path = await api.pickWorkspaceDirectory(
-        session.workspace_path,
-        t.pickFolder,
-      );
-      if (!path || path === session.workspace_path) return;
-      const updated = await api.updateWorkspace(session.id, path);
-      putSession(updated);
-      if (project && project.path !== updated.workspace_path) {
-        await persistConfig(
-          {
-            ...config,
-            active_workspace_id:
-              projectForPath(config, updated.workspace_path)?.id ?? null,
-          },
-          updated,
-        );
-      }
-    });
-  }
-
   function mention(tag: string, replaceToken = false) {
     const field = composer.current;
     if (!field) return;
@@ -2896,7 +3122,7 @@ function Studio({
         : field.selectionStart;
     const end = replaceToken
       ? field.selectionEnd +
-        (draft.slice(field.selectionEnd).match(/^[a-z]+/i)?.[0].length ?? 0)
+        (draft.slice(field.selectionEnd).match(/^[^\s@]*/)?.[0].length ?? 0)
       : field.selectionEnd;
     const prefix = start && !/\s/.test(draft[start - 1]) ? " " : "";
     const insert = prefix + "@" + tag + " ";
@@ -2907,6 +3133,112 @@ function Studio({
       field.setSelectionRange(start + insert.length, start + insert.length);
     });
   }
+
+  function triggerAtMention() {
+    const field = composer.current;
+    if (!field) return;
+    const start = field.selectionStart ?? draft.length;
+    const end = field.selectionEnd ?? start;
+    const prefix = start && !/\s/.test(draft[start - 1]) ? " " : "";
+    const insert = `${prefix}@`;
+    const nextCaret = start + insert.length;
+    setDraft(draft.slice(0, start) + insert + draft.slice(end));
+    setDismissedMention(false);
+    setMentionIndex(0);
+    setCaret(nextCaret);
+    requestAnimationFrame(() => {
+      field.focus();
+      field.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
+
+  const theme = config?.theme ?? "system";
+  const ThemeIcon =
+    theme === "system" ? Monitor : theme === "light" ? Sun : Moon;
+  const enabledProviders = providerKinds.filter(
+    (p) => bootstrap?.config.providers[p]?.enabled === true,
+  );
+  const mentionToken =
+    caret === null || dismissedMention
+      ? null
+      : draft.slice(0, caret).match(/(?:^|\s)@([^\s@]*)$/);
+  const activeWorkspacePath = active?.workspace_path ?? "";
+  const mentionOpen = Boolean(mentionToken && active);
+  useEffect(() => {
+    if (!desktop || !activeWorkspacePath) {
+      setWorkspaceFiles([]);
+      return;
+    }
+    const cached = workspaceFilesCacheRef.current[activeWorkspacePath];
+    if (cached) {
+      setWorkspaceFiles(cached.files);
+      if (Date.now() - cached.fetchedAt < WORKSPACE_FILES_TTL_MS) {
+        return;
+      }
+    } else {
+      setWorkspaceFiles([]);
+    }
+    let cancelled = false;
+    void api
+      .listWorkspaceFiles(activeWorkspacePath)
+      .then((files) => {
+        if (cancelled) return;
+        workspaceFilesCacheRef.current[activeWorkspacePath] = {
+          files,
+          fetchedAt: Date.now(),
+        };
+        setWorkspaceFiles(files);
+      })
+      .catch(() => {
+        /* ignore non-fatal listing errors */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspacePath, mentionOpen]);
+
+  const mentionCandidates: MentionCandidate[] = useMemo(() => {
+    if (!mentionToken || !active) return [];
+    const query = mentionToken[1].toLowerCase();
+    const agentMatches: MentionCandidate[] = [
+      ...enabledProviders,
+      ...(enabledProviders.length >= 2 ? ["all" as const] : []),
+    ]
+      .map((tag) => ({
+        kind: "agent" as const,
+        key: `agent:${tag}`,
+        tag,
+        label:
+          tag === "all"
+            ? t.allAgents
+            : tag === "gemini" &&
+                config?.providers.gemini?.binary.split(/[\\/]/).pop() === "agy"
+              ? "Antigravity"
+              : names[tag],
+      }))
+      .filter(
+        ({ tag, label }) =>
+          !query ||
+          tag.includes(query) ||
+          label.toLowerCase().includes(query),
+      );
+    const fileMatches = rankWorkspaceFiles(workspaceFiles, query, 12);
+    return [...agentMatches, ...fileMatches];
+  }, [mentionToken, active, enabledProviders, t.allAgents, config, workspaceFiles]);
+
+  const highlightedMention = mentionCandidates.length
+    ? mentionIndex % mentionCandidates.length
+    : 0;
+
+  useEffect(() => {
+    if (!mentionCandidates.length) return;
+    const container = mentionListRef.current;
+    if (!container) return;
+    const selected = container.querySelector<HTMLElement>(
+      '[aria-selected="true"]',
+    );
+    selected?.scrollIntoView({ block: "nearest" });
+  }, [highlightedMention, mentionCandidates.length]);
 
   if (!desktop) {
     return (
@@ -2923,42 +3255,6 @@ function Studio({
       </main>
     );
   }
-
-  const theme = config?.theme ?? "system";
-  const ThemeIcon =
-    theme === "system" ? Monitor : theme === "light" ? Sun : Moon;
-  const enabledProviders = providerKinds.filter(
-    (p) => bootstrap?.config.providers[p]?.enabled === true,
-  );
-  const mentionToken =
-    caret === null || dismissedMention
-      ? null
-      : draft.slice(0, caret).match(/(?:^|\s)@([a-z]*)$/i);
-  const mentionCandidates =
-    mentionToken && active
-      ? [
-          ...enabledProviders,
-          ...(enabledProviders.length >= 2 ? ["all" as const] : []),
-        ]
-          .map((tag) => ({
-            tag,
-            label:
-              tag === "all"
-                ? t.allAgents
-                : tag === "gemini" &&
-                    config?.providers.gemini?.binary.split(/[\\/]/).pop() ===
-                      "agy"
-                  ? "Antigravity"
-                  : names[tag],
-          }))
-          .filter(({ tag, label }) => {
-            const query = mentionToken[1].toLowerCase();
-            return tag.includes(query) || label.toLowerCase().includes(query);
-          })
-      : [];
-  const highlightedMention = mentionCandidates.length
-    ? mentionIndex % mentionCandidates.length
-    : 0;
   const effectiveLead =
     enabledProviders.find((p) => p === bootstrap?.config.lead_provider) ??
     enabledProviders[0];
@@ -3881,30 +4177,67 @@ function Studio({
                         id="composer-mentions"
                         role="listbox"
                         aria-label={t.mention}
+                        ref={mentionListRef}
                       >
-                        {mentionCandidates.map(({ tag, label }, index) => (
-                          <button
-                            className="mention-option"
-                            id={`composer-mention-${tag}`}
-                            key={tag}
-                            role="option"
-                            aria-selected={index === highlightedMention}
-                            type="button"
-                            tabIndex={-1}
-                            onPointerDown={(event) => event.preventDefault()}
-                            onClick={() => mention(tag, true)}
-                          >
-                            {tag === "all" ? (
-                              <span className="provider-mark">
-                                <Users size={15} />
-                              </span>
-                            ) : (
-                              <ProviderMark provider={tag} />
-                            )}
-                            <strong>@{tag}</strong>
-                            <span>{label}</span>
-                          </button>
-                        ))}
+                        {mentionCandidates.map((item, index) => {
+                          const prev = index > 0 ? mentionCandidates[index - 1] : null;
+                          const showSection =
+                            (!prev &&
+                              mentionCandidates.some((c) => c.kind !== item.kind)) ||
+                            (prev && prev.kind !== item.kind);
+                          const insertValue =
+                            item.kind === "agent" ? item.tag : item.path;
+                          return (
+                            <div key={item.key}>
+                              {showSection && (
+                                <div className="mention-section-label">
+                                  {item.kind === "agent"
+                                    ? t.mentionAgents
+                                    : t.mentionFiles}
+                                </div>
+                              )}
+                              <button
+                                className={`mention-option${item.kind === "file" ? " file" : ""}`}
+                                id={`composer-mention-${index}`}
+                                role="option"
+                                aria-selected={index === highlightedMention}
+                                type="button"
+                                tabIndex={-1}
+                                onPointerDown={(event) => event.preventDefault()}
+                                onClick={() => mention(insertValue, true)}
+                              >
+                                {item.kind === "agent" ? (
+                                  <>
+                                    {item.tag === "all" ? (
+                                      <span className="provider-mark">
+                                        <Users size={15} />
+                                      </span>
+                                    ) : (
+                                      <ProviderMark provider={item.tag} />
+                                    )}
+                                    <strong>@{item.tag}</strong>
+                                    <span>{item.label}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <span className="mention-file-icon">
+                                      <FileCode size={14} />
+                                    </span>
+                                    <strong className="mention-file-name">
+                                      {item.name}
+                                    </strong>
+                                    <span
+                                      className="mention-file-dir"
+                                      title={item.path}
+                                    >
+                                      {item.dir}
+                                    </span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                     {pendingAttachments.length > 0 && (
@@ -3936,7 +4269,7 @@ function Studio({
                       }
                       aria-activedescendant={
                         mentionCandidates.length
-                          ? `composer-mention-${mentionCandidates[highlightedMention].tag}`
+                          ? `composer-mention-${highlightedMention}`
                           : undefined
                       }
                       rows={3}
@@ -4011,18 +4344,25 @@ function Studio({
                               return;
                             }
                             case "Enter":
-                            case "Tab":
+                            case "Tab": {
                               event.preventDefault();
+                              const picked = mentionCandidates[highlightedMention];
                               mention(
-                                mentionCandidates[highlightedMention].tag,
+                                picked.kind === "agent" ? picked.tag : picked.path,
                                 true,
                               );
                               return;
+                            }
                             case "Escape":
                               event.preventDefault();
                               setDismissedMention(true);
                               return;
                           }
+                        }
+                        if (event.key === "Escape" && voiceState !== "idle") {
+                          event.preventDefault();
+                          cancelVoiceInput();
+                          return;
                         }
                         if (event.key === "Enter" && plain) {
                           event.preventDefault();
@@ -4071,11 +4411,16 @@ function Studio({
                               role="group"
                               aria-label={t.mention}
                             >
-                              <AtSign
-                                size={12}
-                                className="mention-at"
-                                aria-hidden="true"
-                              />
+                              <button
+                                type="button"
+                                className="mention-icon-btn mention-at-btn"
+                                disabled={!active}
+                                title={t.mentionTrigger}
+                                aria-label={t.mentionTrigger}
+                                onClick={triggerAtMention}
+                              >
+                                <AtSign size={13} />
+                              </button>
                               {enabledProviders.map((provider) => (
                                 <button
                                   type="button"
@@ -4127,49 +4472,20 @@ function Studio({
                         )}
                         <button
                           type="button"
-                          className="attach-button"
-                          disabled={!active || attachmentBusy}
-                          title={t.attachFiles}
-                          aria-label={t.attachFiles}
-                          onClick={pickAttachments}
+                          className={`attach-button voice-button${voiceState !== "idle" ? " listening" : ""}`}
+                          disabled={!active || !desktop}
+                          aria-pressed={voiceState !== "idle"}
+                          title={voiceState !== "idle" ? t.voiceStop : t.voiceInput}
+                          aria-label={voiceState !== "idle" ? t.voiceStop : t.voiceInput}
+                          style={
+                            voiceState === "listening"
+                              ? ({ "--voice-level": voiceLevel.toFixed(3) } as React.CSSProperties)
+                              : undefined
+                          }
+                          onClick={toggleVoiceInput}
                         >
-                          <Paperclip size={15} />
+                          <Mic size={15} />
                         </button>
-                        {active && !activeRunning && (
-                          <button
-                            type="button"
-                            className="attach-button"
-                            disabled={
-                              !active.messages.length &&
-                              !Object.keys(active.provider_threads ?? {}).length
-                            }
-                            title={t.compactContext}
-                            aria-label={t.compactContext}
-                            onClick={compactActiveSession}
-                          >
-                            <Minimize2 size={15} />
-                          </button>
-                        )}
-                        {active && (
-                          <button
-                            type="button"
-                            className="attach-button workspace-icon-btn"
-                            title={`${t.sessionWorkspace} · ${active.workspace_path}`}
-                            aria-label={
-                              t.sessionWorkspace + " · " + active.workspace_path
-                            }
-                            onClick={() => browseSessionWorkspace(active)}
-                          >
-                            <FolderOpen size={15} />
-                            {project?.path &&
-                              active.workspace_path !== project.path && (
-                                <i
-                                  className="workspace-dot"
-                                  aria-hidden="true"
-                                />
-                              )}
-                          </button>
-                        )}
                         {activeRunning ? (
                           draft.trim() || pendingAttachments.length > 0 ? (
                             <>

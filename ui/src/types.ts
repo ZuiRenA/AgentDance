@@ -161,6 +161,12 @@ export interface ProviderUsage {
   checked_at: string;
 }
 
+export interface VoiceEvent {
+  kind: "started" | "partial" | "final" | "level" | "stopped" | "error";
+  text?: string;
+  level: number;
+}
+
 export interface CliPreset {
   binary: string;
   args: string[];

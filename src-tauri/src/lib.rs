@@ -1,4 +1,5 @@
 mod commands;
+mod voice;
 
 use agentdance_core::AgentEngine;
 use std::sync::Arc;
@@ -52,6 +53,7 @@ pub fn run() {
             commands::read_clipboard_text,
             commands::compact_session,
             commands::get_workspace_changes,
+            commands::list_workspace_files,
             commands::get_file_diff,
             commands::save_attachment,
             commands::pick_attachment_files,
@@ -59,6 +61,9 @@ pub fn run() {
             commands::run_board_workflow,
             commands::update_config,
             commands::sync_external_projects,
+            commands::start_voice_input,
+            commands::stop_voice_input,
+            commands::cancel_voice_input,
         ])
         .run(tauri::generate_context!())
         .expect("running AgentDance desktop");

@@ -3828,3 +3828,63 @@ exit 2
     let claude_usage = usages2.iter().find(|u| u.provider == Claude).unwrap();
     assert_eq!(claude_usage.status, ProviderUsageStatus::NotLoggedIn);
 }
+
+#[test]
+fn list_workspace_files_respects_gitignore_and_non_git_ignores() {
+    use agentdance_core::git::list_workspace_files;
+    use std::{fs, process::Command};
+
+    // 1. Git repository respects .gitignore and omits deleted files
+    let git_dir = tempfile::tempdir().unwrap();
+    let root = git_dir.path();
+    assert!(Command::new("git").args(["init"]).current_dir(root).status().unwrap().success());
+    fs::write(root.join(".gitignore"), "ignored.log\nbuild/\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("build")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(root.join("src/deleted.rs"), "gone\n").unwrap();
+    fs::write(root.join("ignored.log"), "secret\n").unwrap();
+    fs::write(root.join("build/out.js"), "compiled\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", ".gitignore", "src/main.rs", "src/deleted.rs"])
+        .current_dir(root)
+        .status()
+        .unwrap()
+        .success());
+    fs::remove_file(root.join("src/deleted.rs")).unwrap();
+    fs::write(root.join("src/untracked.ts"), "export const x = 1;\n").unwrap();
+
+    let git_files = list_workspace_files(root).unwrap();
+    assert!(git_files.contains(&"src/main.rs".to_owned()));
+    assert!(git_files.contains(&"src/untracked.ts".to_owned()));
+    assert!(!git_files.contains(&"src/deleted.rs".to_owned()));
+    assert!(!git_files.contains(&"ignored.log".to_owned()));
+    assert!(!git_files.contains(&"build/out.js".to_owned()));
+
+    // 2. Plain non-git directory skips node_modules and target
+    let plain_dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(plain_dir.path().join("src")).unwrap();
+    fs::create_dir_all(plain_dir.path().join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(plain_dir.path().join("target/debug")).unwrap();
+    fs::write(plain_dir.path().join("src/app.tsx"), "export {}\n").unwrap();
+    fs::write(plain_dir.path().join("node_modules/pkg/index.js"), "").unwrap();
+    fs::write(plain_dir.path().join("target/debug/bin"), "").unwrap();
+
+    let plain_files = list_workspace_files(plain_dir.path()).unwrap();
+    assert_eq!(plain_files, vec!["src/app.tsx".to_owned()]);
+}
+
+#[test]
+fn parse_mentions_ignores_file_paths_starting_with_provider_names() {
+    use agentdance_core::board::parse_mentions;
+
+    assert!(parse_mentions("Please inspect @codex/config.toml and @claude.md and @all-tests.rs").is_empty());
+    assert_eq!(
+        parse_mentions("Ask @codex. Also check @ui/src/App.tsx and @gemini/helper.rs"),
+        vec![Codex]
+    );
+    assert_eq!(
+        parse_mentions("@gemini review @crates/agentdance-core/src/board.rs"),
+        vec![Gemini]
+    );
+}

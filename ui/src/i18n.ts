@@ -120,6 +120,17 @@ const en = {
   usageEmpty: "No enabled CLIs",
   usageResetAt: "Resets at {time}",
   usageUnlimited: "Unlimited",
+  voiceInput: "Voice input",
+  voiceStop: "Stop voice input (Esc to cancel)",
+  voiceMicDenied:
+    "Microphone access denied. Enable AgentDance in macOS System Settings → Privacy & Security → Microphone.",
+  voiceSpeechDenied:
+    "Speech Recognition access denied. Enable AgentDance in macOS System Settings → Privacy & Security → Speech Recognition.",
+  voiceNoMic: "No active microphone input device found.",
+  voiceUnavailable: "Apple Speech Recognition is currently unavailable.",
+  mentionAgents: "Agents",
+  mentionFiles: "Project files",
+  mentionTrigger: "Mention agent or project file (@)",
   leadAgent: "Lead agent",
   leadTitle: "Lead",
   steerPlaceholder:
@@ -374,6 +385,17 @@ const zh: typeof en = {
   usageEmpty: "暂无已启用的 CLI",
   usageResetAt: "重置于 {time}",
   usageUnlimited: "无限额度",
+  voiceInput: "语音输入",
+  voiceStop: "结束语音输入（Esc 取消）",
+  voiceMicDenied:
+    "未授予麦克风权限，请在 macOS「系统设置 → 隐私与安全性 → 麦克风」中允许 AgentDance。",
+  voiceSpeechDenied:
+    "未授予语音识别权限，请在 macOS「系统设置 → 隐私与安全性 → 语音识别」中允许 AgentDance。",
+  voiceNoMic: "未检测到可用的麦克风输入设备。",
+  voiceUnavailable: "当前无法使用系统语音识别服务。",
+  mentionAgents: "智能体",
+  mentionFiles: "项目代码",
+  mentionTrigger: "引用智能体或项目内代码（@）",
   leadAgent: "主控智能体",
   leadTitle: "主控",
   steerPlaceholder:

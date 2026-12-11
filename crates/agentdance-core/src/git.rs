@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -9,6 +9,7 @@ use std::{
 
 const MAX_DIFF_BYTES: usize = 128 * 1024;
 const MAX_UNTRACKED_BYTES: u64 = 512 * 1024;
+const MAX_WORKSPACE_FILES: usize = 8_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChangedFile {
@@ -283,4 +284,119 @@ pub fn get_file_diff(workspace: &Path, relative_path: &str) -> Result<String> {
     }
 
     Ok(String::new())
+}
+
+const IGNORED_WALK_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".gradle",
+    ".idea",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "Pods",
+    "DerivedData",
+    ".turbo",
+    ".cache",
+];
+
+fn walk_workspace_files(workspace: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(PathBuf::new());
+
+    while let Some(rel_dir) = queue.pop_front() {
+        if files.len() >= MAX_WORKSPACE_FILES {
+            break;
+        }
+        let abs_dir = if rel_dir.as_os_str().is_empty() {
+            workspace.to_path_buf()
+        } else {
+            workspace.join(&rel_dir)
+        };
+        let Ok(entries) = fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = entries.flatten().collect();
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == ".DS_Store" {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let next_rel = if rel_dir.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel_dir.join(&name)
+            };
+            if file_type.is_dir() {
+                if !IGNORED_WALK_DIRS.contains(&name_str.as_ref()) {
+                    queue.push_back(next_rel);
+                }
+            } else if file_type.is_file() {
+                let normalized = next_rel.to_string_lossy().replace('\\', "/");
+                files.push(normalized);
+                if files.len() >= MAX_WORKSPACE_FILES {
+                    break;
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+pub fn list_workspace_files(workspace: &Path) -> Result<Vec<String>> {
+    if !workspace.is_dir() {
+        return Ok(Vec::new());
+    }
+    if let Ok(output) = git_output(
+        workspace,
+        &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+    ) {
+        if output.status.success() {
+            let deleted: HashSet<String> = git_output(workspace, &["ls-files", "--deleted", "-z"])
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| {
+                    out.stdout
+                        .split(|&b| b == 0)
+                        .filter(|entry| !entry.is_empty())
+                        .map(|entry| String::from_utf8_lossy(entry).replace('\\', "/"))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut seen = HashSet::new();
+            let mut files = Vec::new();
+            for raw in output.stdout.split(|&b| b == 0) {
+                if raw.is_empty() {
+                    continue;
+                }
+                let path = String::from_utf8_lossy(raw).replace('\\', "/");
+                if deleted.contains(&path) || !seen.insert(path.clone()) {
+                    continue;
+                }
+                files.push(path);
+                if files.len() >= MAX_WORKSPACE_FILES {
+                    break;
+                }
+            }
+            files.sort();
+            return Ok(files);
+        }
+    }
+    Ok(walk_workspace_files(workspace))
 }
