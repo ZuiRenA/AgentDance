@@ -390,30 +390,106 @@ pub(crate) async fn reveal_in_folder(
 }
 
 #[tauri::command]
-pub(crate) async fn open_external_link(target: String) -> CommandResult<()> {
-    let destination = if let Some(path) = target.strip_prefix("file://") {
+pub(crate) async fn list_open_with_apps(
+    engine: Engine<'_>,
+    target: String,
+    workspace_path: Option<PathBuf>,
+) -> CommandResult<crate::open_with::FileOpenWithInfo> {
+    let path = resolve_local_path(&target, workspace_path.as_ref())?;
+    let file_open_apps = engine.config().file_open_apps;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::open_with::list_apps_for_file(&path, &file_open_apps)
+    })
+    .await
+    .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn open_file_with_app(
+    engine: Engine<'_>,
+    target: String,
+    workspace_path: Option<PathBuf>,
+    app_path: Option<String>,
+    set_as_default: bool,
+) -> CommandResult<AppConfig> {
+    let path = resolve_local_path(&target, workspace_path.as_ref())?;
+    let mut config = engine.config();
+    if set_as_default {
+        let key = crate::open_with::file_extension_key(&path);
+        match app_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(app) => {
+                config.file_open_apps.insert(key, app.to_owned());
+            }
+            None => {
+                config.file_open_apps.remove(&key);
+            }
+        }
+        config = engine.update_config(config).map_err(error_text)?;
+    }
+    let effective_app = app_path.or_else(|| {
+        crate::open_with::configured_app_for_path(&config.file_open_apps, &path).map(str::to_owned)
+    });
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::open_with::open_path_with_app(&path, effective_app.as_deref())
+    })
+    .await
+    .map_err(error_text)??;
+    Ok(config)
+}
+
+#[tauri::command]
+pub(crate) async fn pick_open_with_app(title: Option<String>) -> CommandResult<Option<PathBuf>> {
+    let mut dialog = rfd::AsyncFileDialog::new();
+    let apps_dir = PathBuf::from("/Applications");
+    if apps_dir.is_dir() {
+        dialog = dialog.set_directory(&apps_dir);
+    }
+    if let Some(title) = title {
+        dialog = dialog.set_title(title);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dialog = dialog.add_filter("Applications", &["app"]);
+    }
+    Ok(dialog
+        .pick_file()
+        .await
+        .map(|handle| handle.path().to_path_buf()))
+}
+
+#[tauri::command]
+pub(crate) async fn open_external_link(
+    engine: Engine<'_>,
+    target: String,
+) -> CommandResult<()> {
+    let (destination, preferred_app) = if let Some(path) = target.strip_prefix("file://") {
         let raw = strip_line_suffix(path);
         let raw = raw.strip_prefix("localhost").unwrap_or(raw);
         if !raw.starts_with('/') {
             return Err("File link must contain a local absolute path".into());
         }
         let path = decode_percent_utf8(raw)?;
-        if !std::path::Path::new(&path).exists() {
+        let local = std::path::Path::new(&path);
+        if !local.exists() {
             return Err(format!("File or directory not found: {path}"));
         }
-        path
+        let app = crate::open_with::configured_app_for_path(&engine.config().file_open_apps, local)
+            .map(str::to_owned);
+        (path, app)
     } else if let Some(thread_id) = target.strip_prefix("codex://threads/") {
         let id = uuid::Uuid::parse_str(thread_id).map_err(|_| "Invalid Codex thread ID")?;
-        format!("codex://threads/{id}")
+        (format!("codex://threads/{id}"), None)
     } else if target.starts_with("https://") || target.starts_with("http://") {
-        target
+        (target, None)
     } else {
         return Err("Unsupported link scheme".into());
     };
     let output = tauri::async_runtime::spawn_blocking(move || {
-        std::process::Command::new("/usr/bin/open")
-            .arg(destination)
-            .output()
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if let Some(app) = preferred_app {
+            cmd.arg("-a").arg(app);
+        }
+        cmd.arg(destination).output()
     })
     .await
     .map_err(error_text)?

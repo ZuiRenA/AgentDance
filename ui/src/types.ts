@@ -121,6 +121,7 @@ export interface AppConfig {
   auto_compact?: AutoCompactConfig;
   prevent_sleep_while_running?: boolean;
   permission_mode?: PermissionMode | null;
+  file_open_apps?: Record<string, string>;
 }
 
 export interface ProviderHealth {
@@ -173,6 +174,20 @@ export interface DiscoveredSkill {
   path: string;
   providers: Provider[];
   scope: "workspace" | "global" | "builtin" | string;
+}
+
+export interface OpenWithApp {
+  name: string;
+  path: string;
+  is_default: boolean;
+  is_system_default: boolean;
+}
+
+export interface FileOpenWithInfo {
+  resolved_path: string;
+  extension?: string | null;
+  configured_app?: string | null;
+  apps: OpenWithApp[];
 }
 
 export interface CliPreset {

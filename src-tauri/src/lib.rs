@@ -1,4 +1,5 @@
 mod commands;
+mod open_with;
 mod voice;
 
 use agentdance_core::AgentEngine;
@@ -37,6 +38,9 @@ pub fn run() {
             commands::refresh_provider_models,
             commands::open_external_link,
             commands::reveal_in_folder,
+            commands::list_open_with_apps,
+            commands::open_file_with_app,
+            commands::pick_open_with_app,
             commands::open_provider_cli,
             commands::pick_workspace_directory,
             commands::create_session,

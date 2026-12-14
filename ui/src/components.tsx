@@ -471,6 +471,7 @@ export function Inspector({
                           return (
                             <div
                               key={file.path}
+                              data-file-path={file.abs_path}
                               className={
                                 "change-row" + (active ? " active" : "")
                               }

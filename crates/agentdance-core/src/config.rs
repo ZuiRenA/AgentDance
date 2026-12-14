@@ -101,6 +101,8 @@ pub struct AppConfig {
     pub prevent_sleep_while_running: bool,
     #[serde(default)]
     pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub file_open_apps: HashMap<String, String>,
 }
 impl Default for AppConfig {
     fn default() -> Self {
@@ -146,6 +148,7 @@ impl Default for AppConfig {
             auto_compact: AutoCompactConfig::default(),
             prevent_sleep_while_running: true,
             permission_mode: None,
+            file_open_apps: HashMap::new(),
         };
         config.ensure_default_workspace();
         config

@@ -1,6 +1,7 @@
 import { formatDuration } from "./duration";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AppWindow,
   ArrowUp,
   AtSign,
   Brain,
@@ -8,6 +9,7 @@ import {
   Copy,
   CornerDownRight,
   Crown,
+  ExternalLink,
   FolderPlus,
   Gauge,
   Languages,
@@ -86,6 +88,7 @@ import type {
   AutoCompactConfig,
   ChoiceQuestion,
   DiscoveredSkill,
+  FileOpenWithInfo,
   PermissionMode,
   ProviderModelCatalog,
   ProviderUsage,
@@ -2509,6 +2512,12 @@ function Studio({
     messageText: string | null;
     filePath: string | null;
   } | null>(null);
+  const [openWithOpen, setOpenWithOpen] = useState(false);
+  const [openWithInfo, setOpenWithInfo] = useState<FileOpenWithInfo | null>(
+    null,
+  );
+  const [openWithLoading, setOpenWithLoading] = useState(false);
+  const [openWithSetDefault, setOpenWithSetDefault] = useState(true);
   const [error, setError] = useState("");
   const [streams, setStreams] = useState<Record<string, Stream[]>>({});
   const [progress, setProgress] = useState<Record<string, Progress>>({});
@@ -2618,6 +2627,71 @@ function Studio({
       window.removeEventListener("blur", dismiss);
     };
   }, [contextMenu]);
+
+  useEffect(() => {
+    setOpenWithOpen(false);
+    setOpenWithSetDefault(true);
+    setOpenWithInfo(null);
+    const target = contextMenu?.filePath;
+    if (!desktop || !target) {
+      setOpenWithLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setOpenWithLoading(true);
+    void api
+      .listOpenWithApps(target, active?.workspace_path)
+      .then((info) => {
+        if (!cancelled) setOpenWithInfo(info);
+      })
+      .catch(() => {
+        if (!cancelled) setOpenWithInfo(null);
+      })
+      .finally(() => {
+        if (!cancelled) setOpenWithLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [contextMenu?.filePath, active?.workspace_path]);
+
+  function openFileWithChoice(
+    targetPath: string,
+    appPath: string | null,
+    setAsDefault: boolean,
+  ) {
+    setContextMenu(null);
+    void api
+      .openFileWithApp(targetPath, active?.workspace_path, appPath, setAsDefault)
+      .then((updatedConfig) => {
+        setBootstrap((current) =>
+          current ? { ...current, config: updatedConfig } : current,
+        );
+      })
+      .catch((error) => setError(explain(error)));
+  }
+
+  function chooseOtherAppForFile(targetPath: string, setAsDefault: boolean) {
+    setContextMenu(null);
+    void api
+      .pickOpenWithApp(t.openWithChooseApp)
+      .then((picked) => {
+        if (!picked) return;
+        return api
+          .openFileWithApp(
+            targetPath,
+            active?.workspace_path,
+            picked,
+            setAsDefault,
+          )
+          .then((updatedConfig) => {
+            setBootstrap((current) =>
+              current ? { ...current, config: updatedConfig } : current,
+            );
+          });
+      })
+      .catch((error) => setError(explain(error)));
+  }
 
   function startInspectorResize(event: React.PointerEvent<HTMLDivElement>) {
     event.preventDefault();
@@ -3848,6 +3922,21 @@ function Studio({
       </header>
       <div
         className={"studio " + (inspector ? "with-inspector" : "")}
+        onContextMenu={(event) => {
+          if (event.defaultPrevented) return;
+          const target = event.target as HTMLElement | null;
+          const fileEl = target?.closest<HTMLElement>("[data-file-path]");
+          const filePath = fileEl?.dataset.filePath;
+          if (!filePath) return;
+          event.preventDefault();
+          setContextMenu({
+            x: Math.min(event.clientX, window.innerWidth - 240),
+            y: Math.min(event.clientY, window.innerHeight - 280),
+            selection: "",
+            messageText: null,
+            filePath,
+          });
+        }}
         style={
           inspector
             ? ({
@@ -5295,6 +5384,143 @@ function Studio({
               >
                 <Quote size={13} /> {t.quoteToInput}
               </button>
+            </>
+          )}
+          {contextMenu.filePath && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const targetPath = contextMenu.filePath!;
+                  openFileWithChoice(targetPath, null, false);
+                }}
+              >
+                <ExternalLink size={13} />
+                <span className="context-menu-label">
+                  {t.openFile}
+                  {openWithInfo?.apps.find((a) => a.is_default)?.name ? (
+                    <small className="context-menu-hint">
+                      {" "}
+                      · {openWithInfo.apps.find((a) => a.is_default)?.name}
+                    </small>
+                  ) : null}
+                </span>
+              </button>
+              <div
+                className="context-submenu-wrap"
+                onMouseEnter={() => setOpenWithOpen(true)}
+                onMouseLeave={() => setOpenWithOpen(false)}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  aria-haspopup="menu"
+                  aria-expanded={openWithOpen}
+                  className={openWithOpen ? "active" : undefined}
+                  onClick={() => setOpenWithOpen((v) => !v)}
+                >
+                  <AppWindow size={13} />
+                  <span className="context-menu-label">{t.openWith}</span>
+                  <ChevronRight size={13} className="context-submenu-chevron" />
+                </button>
+                {openWithOpen && (
+                  <div
+                    className={
+                      "context-submenu" +
+                      (contextMenu.x > window.innerWidth - 480
+                        ? " align-left"
+                        : "")
+                    }
+                    role="menu"
+                    aria-label={t.openWith}
+                  >
+                    <label
+                      className="context-default-toggle"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={openWithSetDefault}
+                        onChange={(event) =>
+                          setOpenWithSetDefault(event.target.checked)
+                        }
+                      />
+                      <span>
+                        {openWithInfo?.extension
+                          ? t.openWithSetDefaultExt.replace(
+                              "{ext}",
+                              openWithInfo.extension,
+                            )
+                          : t.openWithSetDefault}
+                      </span>
+                    </label>
+                    <div className="context-sep" />
+                    {openWithLoading && !openWithInfo ? (
+                      <div className="context-submenu-note">
+                        {t.openWithLoading}
+                      </div>
+                    ) : (
+                      <div className="context-submenu-list">
+                        {(openWithInfo?.apps ?? []).map((app) => (
+                          <button
+                            key={app.path}
+                            type="button"
+                            role="menuitem"
+                            className={app.is_default ? "is-default" : undefined}
+                            title={app.path}
+                            onClick={() =>
+                              openFileWithChoice(
+                                contextMenu.filePath!,
+                                app.path,
+                                openWithSetDefault,
+                              )
+                            }
+                          >
+                            <span className="context-app-check">
+                              {app.is_default ? <Check size={12} /> : null}
+                            </span>
+                            <span className="context-menu-label">
+                              {app.name}
+                            </span>
+                            {app.is_default && (
+                              <span className="context-app-tag">
+                                {t.openWithDefaultTag}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div className="context-sep" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() =>
+                        chooseOtherAppForFile(
+                          contextMenu.filePath!,
+                          openWithSetDefault,
+                        )
+                      }
+                    >
+                      <FolderOpen size={13} />
+                      <span>{t.openWithChooseApp}</span>
+                    </button>
+                    {openWithInfo?.configured_app && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() =>
+                          openFileWithChoice(contextMenu.filePath!, null, true)
+                        }
+                      >
+                        <RefreshCw size={12} />
+                        <span>{t.openWithResetDefault}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
           )}
           {(contextMenu.filePath || active?.workspace_path) && (

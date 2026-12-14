@@ -2813,9 +2813,97 @@ pre {
   font-size: 12px;
   text-align: left;
 }
-.context-menu button:hover {
+.context-menu button:hover,
+.context-menu button.active {
   background: var(--hover);
   color: var(--accent);
+}
+.context-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-menu-hint {
+  color: var(--muted);
+  font-size: 11px;
+}
+.context-submenu-wrap {
+  position: relative;
+}
+.context-submenu-chevron {
+  color: var(--muted);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.context-submenu {
+  position: absolute;
+  top: -5px;
+  left: calc(100% + 4px);
+  z-index: 125;
+  width: 240px;
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--card);
+  box-shadow: 0 14px 36px var(--shadow);
+  display: grid;
+  gap: 2px;
+}
+.context-submenu.align-left {
+  left: auto;
+  right: calc(100% + 4px);
+}
+.context-submenu-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: grid;
+  gap: 2px;
+}
+.context-default-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+.context-default-toggle:hover {
+  background: var(--hover);
+}
+.context-default-toggle input {
+  accent-color: var(--accent);
+  margin: 0;
+}
+.context-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--line);
+}
+.context-submenu-note {
+  padding: 7px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.context-app-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.context-app-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--muted);
+  flex-shrink: 0;
 }
 
 /* Structured Chain-of-Thought & Live Activity Trace */

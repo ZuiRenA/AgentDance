@@ -8,6 +8,7 @@ import type {
   PendingAttachment,
   Bootstrap,
   DiscoveredSkill,
+  FileOpenWithInfo,
   PipelineRun,
   ProviderHealth,
   ProviderUsage,
@@ -25,6 +26,25 @@ export const api = {
     invoke<void>("open_external_link", { target }),
   revealInFolder: (target: string, workspacePath?: string): Promise<void> =>
     invoke<void>("reveal_in_folder", { target, workspacePath }),
+  listOpenWithApps: (
+    target: string,
+    workspacePath?: string,
+  ): Promise<FileOpenWithInfo> =>
+    invoke<FileOpenWithInfo>("list_open_with_apps", { target, workspacePath }),
+  openFileWithApp: (
+    target: string,
+    workspacePath: string | undefined,
+    appPath: string | null,
+    setAsDefault: boolean,
+  ): Promise<AppConfig> =>
+    invoke<AppConfig>("open_file_with_app", {
+      target,
+      workspacePath,
+      appPath,
+      setAsDefault,
+    }),
+  pickOpenWithApp: (title?: string): Promise<string | null> =>
+    invoke<string | null>("pick_open_with_app", { title }),
   openProviderCli: (sessionId: string, provider: Provider): Promise<void> =>
     invoke<void>("open_provider_cli", { sessionId, provider }),
   pickWorkspaceDirectory: (initialDir?: string, title?: string) =>
