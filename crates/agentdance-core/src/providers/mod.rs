@@ -350,7 +350,7 @@ impl ProviderRegistry {
                 });
             };
             loop {
-                match cli::run(provider, &settings, &attempt_req, path.clone(), &chunk, &thinking, cancel.clone()).await {
+                match cli::run(provider, &settings, &attempt_req, session_id, path.clone(), &chunk, &thinking, cancel.clone()).await {
                     Ok(mut output) => {
                         prepend_content(&mut output.content, &prior.content);
                         if let Some(text) = &prior.thinking {

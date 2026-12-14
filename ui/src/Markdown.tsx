@@ -10,12 +10,18 @@ import { names, ProviderMark } from "./ProviderMark";
 import {
   AlertCircle,
   Check,
+  CheckCircle2,
   Copy,
   FileCode2,
+  FolderOpen,
   ExternalLink,
+  Globe,
   MessageSquare,
   Terminal,
+  Wrench,
+  X,
 } from "lucide-react";
+import type { ImageDataUrl } from "./types";
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (desktop) {
@@ -223,6 +229,292 @@ function isLocalFileLinkUrl(url: string): boolean {
   );
 }
 
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|svg|ico)$/i;
+const IMAGE_DATA_CACHE = new Map<string, ImageDataUrl>();
+const MAX_IMAGE_CACHE = 64;
+
+function getCachedImageData(key: string): ImageDataUrl | undefined {
+  const hit = IMAGE_DATA_CACHE.get(key);
+  if (!hit) return undefined;
+  IMAGE_DATA_CACHE.delete(key);
+  IMAGE_DATA_CACHE.set(key, hit);
+  return hit;
+}
+
+function setCachedImageData(key: string, value: ImageDataUrl) {
+  if (IMAGE_DATA_CACHE.has(key)) {
+    IMAGE_DATA_CACHE.delete(key);
+  } else if (IMAGE_DATA_CACHE.size >= MAX_IMAGE_CACHE) {
+    const oldest = IMAGE_DATA_CACHE.keys().next().value;
+    if (oldest !== undefined) IMAGE_DATA_CACHE.delete(oldest);
+  }
+  IMAGE_DATA_CACHE.set(key, value);
+}
+
+export function extractLinkedImagePaths(
+  content: string,
+  workspacePath?: string,
+): Array<{ label: string; src: string }> {
+  if (!content) return [];
+  const embedded = new Set<string>();
+  const linked: Array<{ label: string; src: string }> = [];
+  const seen = new Set<string>();
+
+  const normalizeKey = (rawUrl: string): string => {
+    const trimmed = rawUrl.trim();
+    if (/^(?:https?|data|blob):/i.test(trimmed)) return trimmed;
+    const cleaned = trimmed.replace(/^file:\/\//i, "").split("#")[0];
+    let decoded = cleaned;
+    try {
+      decoded = decodeURIComponent(cleaned);
+    } catch {
+      /* keep raw */
+    }
+    return resolveRelativeFilePath(decoded, workspacePath);
+  };
+
+  for (const m of content.matchAll(/!\[[^\]]*\]\(([^)\n]+)\)/g)) {
+    embedded.add(normalizeKey(m[1]));
+  }
+
+  for (const m of content.matchAll(/(?<!!)\[([^\]]+)\]\(([^)\n]+)\)/g)) {
+    const rawLabel = m[1].replace(/^`([^`]+)`$/, "$1").trim();
+    const rawUrl = m[2].trim();
+    if (!isLocalFileLinkUrl(rawUrl)) continue;
+    const cleanPath = rawUrl.replace(/^file:\/\//i, "").split("#")[0];
+    if (!IMAGE_EXT_RE.test(cleanPath)) continue;
+    const key = normalizeKey(rawUrl);
+    if (embedded.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    linked.push({ label: rawLabel || key.split("/").pop() || "image", src: key });
+    if (linked.length >= 6) break;
+  }
+
+  return linked;
+}
+
+export function MarkdownImage({
+  src,
+  alt,
+  workspacePath: explicitWorkspacePath,
+  compact = false,
+  optional = false,
+  initialDataUrl,
+}: {
+  src: string;
+  alt?: string;
+  workspacePath?: string;
+  compact?: boolean;
+  optional?: boolean;
+  initialDataUrl?: string | null;
+}) {
+  const t = useTranslations();
+  const contextWorkspacePath = useContext(WorkspacePathContext);
+  const workspacePath = explicitWorkspacePath ?? contextWorkspacePath;
+  const trimmedSrc = src.trim();
+  const isDirectUrl = /^(?:https?:|data:image\/|blob:)/i.test(trimmedSrc);
+
+  const localPath = (() => {
+    if (isDirectUrl) return null;
+    const cleaned = trimmedSrc.replace(/^file:\/\//i, "").split("#")[0];
+    let decoded = cleaned;
+    try {
+      decoded = decodeURIComponent(cleaned);
+    } catch {
+      /* keep raw */
+    }
+    return resolveRelativeFilePath(decoded, workspacePath);
+  })();
+
+  const cacheKey = localPath ? `${workspacePath ?? ""}\0${localPath}` : "";
+  const [resolved, setResolved] = useState<ImageDataUrl | null>(() => {
+    if (initialDataUrl && localPath) {
+      return {
+        path: localPath,
+        name: localPath.split(/[\\/]/).pop() || alt || "image",
+        data_url: initialDataUrl,
+      };
+    }
+    return cacheKey ? (getCachedImageData(cacheKey) ?? null) : null;
+  });
+  const [failed, setFailed] = useState(false);
+  const [zoomed, setZoomed] = useState(false);
+
+  useEffect(() => {
+    if (isDirectUrl || !localPath || initialDataUrl) return;
+    const cached = getCachedImageData(cacheKey);
+    if (cached) {
+      setResolved(cached);
+      setFailed(false);
+      return;
+    }
+    if (!desktop) {
+      setFailed(true);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .readImageDataUrl(localPath, workspacePath)
+      .then((data) => {
+        if (cancelled) return;
+        setCachedImageData(cacheKey, data);
+        setResolved(data);
+        setFailed(false);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDirectUrl, localPath, cacheKey, workspacePath, initialDataUrl]);
+
+  useEffect(() => {
+    if (!zoomed) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setZoomed(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [zoomed]);
+
+  const imgSrc = isDirectUrl ? trimmedSrc : (resolved?.data_url ?? "");
+  const displayPath = resolved?.path ?? localPath ?? trimmedSrc;
+  const caption =
+    (alt && alt.trim() && alt.trim().toLowerCase() !== "image"
+      ? alt.trim()
+      : resolved?.name || displayPath.split(/[\\/]/).pop()) || "image";
+  const openUrl = isDirectUrl
+    ? trimmedSrc
+    : displayPath.startsWith("/")
+      ? `file://${encodeURI(displayPath).replace(/#/g, "%23")}`
+      : trimmedSrc;
+
+  if (failed) {
+    if (optional) return null;
+    if (localPath) {
+      return (
+        <button
+          type="button"
+          className="md-file-link"
+          data-file-path={displayPath}
+          title={displayPath}
+          onClick={() => void api.openExternalLink(openUrl)}
+        >
+          <FileCode2 size={13} />
+          <span>{caption}</span>
+        </button>
+      );
+    }
+    return null;
+  }
+
+  if (!imgSrc) {
+    if (optional) return null;
+    return <span className="md-image-loading">{caption}</span>;
+  }
+
+  return (
+    <>
+      <figure
+        className={"md-image-card" + (compact ? " compact" : "")}
+        data-file-path={localPath ? displayPath : undefined}
+      >
+        <img
+          src={imgSrc}
+          alt={caption}
+          loading="lazy"
+          onError={() => setFailed(true)}
+          onClick={() => setZoomed(true)}
+        />
+        <figcaption className="md-image-caption">
+          <span title={displayPath}>{caption}</span>
+          <span className="md-image-actions">
+            {localPath && (
+              <button
+                type="button"
+                className="icon-button"
+                title={t.revealInFolder}
+                aria-label={t.revealInFolder}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void api.revealInFolder(displayPath, workspacePath);
+                }}
+              >
+                <FolderOpen size={12} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-button"
+              title={t.openFile}
+              aria-label={t.openFile}
+              onClick={(event) => {
+                event.stopPropagation();
+                void api.openExternalLink(openUrl);
+              }}
+            >
+              <ExternalLink size={12} />
+            </button>
+          </span>
+        </figcaption>
+      </figure>
+      {zoomed && (
+        <div
+          className="md-image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={caption}
+          onClick={() => setZoomed(false)}
+        >
+          <div
+            className="md-image-lightbox-inner"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="md-image-lightbox-bar">
+              <span title={displayPath}>{caption}</span>
+              <div className="md-image-lightbox-actions">
+                {localPath && (
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title={t.revealInFolder}
+                    aria-label={t.revealInFolder}
+                    onClick={() =>
+                      void api.revealInFolder(displayPath, workspacePath)
+                    }
+                  >
+                    <FolderOpen size={14} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-button"
+                  title={t.openFile}
+                  aria-label={t.openFile}
+                  onClick={() => void api.openExternalLink(openUrl)}
+                >
+                  <ExternalLink size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  title={t.closeDialog}
+                  aria-label={t.closeDialog}
+                  onClick={() => setZoomed(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            <img src={imgSrc} alt={caption} />
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 function inline(
   text: string,
   workspacePath?: string,
@@ -230,10 +522,22 @@ function inline(
 ): ReactNode {
   return text
     .split(
-      /(\[[^\]]+\]\([^)\n]+?\)|`[^`]+`|\*\*(?:(?!\*\*).)+\*\*|~~(?:(?!~~).)+~~|\*(?!\s)(?:(?!\*).)+(?<!\s)\*)/g,
+      /(!\[[^\]]*\]\([^)\n]+?\)|\[[^\]]+\]\([^)\n]+?\)|`[^`]+`|\*\*(?:(?!\*\*).)+\*\*|~~(?:(?!~~).)+~~|\*(?!\s)(?:(?!\*).)+(?<!\s)\*)/g,
     )
     .map((part, key) => {
       if (!part) return null;
+      const img = part.match(/^!\[([^\]]*)\]\((.+)\)$/);
+      if (img) {
+        const [, rawAlt, rawUrl] = img;
+        return (
+          <MarkdownImage
+            key={key}
+            alt={rawAlt}
+            src={rawUrl}
+            workspacePath={workspacePath}
+          />
+        );
+      }
       const link = part.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (link) {
         const [, rawLabel, rawUrl] = link;
@@ -373,8 +677,109 @@ const fence = /^\s*```\s*([^`]*)$/;
 const heading = /^\s*(#{1,6})\s+(.+)/;
 const hrRule = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const blockquoteLine = /^\s*>\s?(.*)$/;
+const directiveLine = /^\s*::([a-z][a-z0-9_-]*)\{([^}\n]*)\}\s*$/i;
 const list = /^(\s*)([-+*]|\d+\.)\s+(.+)/;
 const tableSeparator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
+function parseDirectiveAttrs(raw: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z0-9_-]+)\s*=\s*(?:"((?:\\.|[^"])*)"|'((?:\\.|[^'])*)'|([^\s}]+))/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(raw)) !== null) {
+    const key = match[1].toLowerCase();
+    const val = (match[2] ?? match[3] ?? match[4] ?? "").replace(/\\(["'\\])/g, "$1");
+    attrs[key] = val;
+  }
+  return attrs;
+}
+
+function DirectiveCard({
+  name,
+  rawAttrs,
+  workspacePath,
+}: {
+  name: string;
+  rawAttrs: string;
+  workspacePath?: string;
+}) {
+  const attrs = parseDirectiveAttrs(rawAttrs);
+  const lower = name.toLowerCase();
+  const title =
+    attrs.title ||
+    attrs.label ||
+    attrs.summary ||
+    attrs.message ||
+    attrs.text ||
+    name.replace(/[-_]+/g, " ");
+  const detail = attrs.detail || attrs.subtitle || attrs.description;
+  const imageSrc = attrs.image || attrs.screenshot || (attrs.src && IMAGE_EXT_RE.test(attrs.src) ? attrs.src : undefined) || (attrs.path && IMAGE_EXT_RE.test(attrs.path) ? attrs.path : undefined);
+  const linkUrl = attrs.url || attrs.href;
+
+  const isFailed =
+    /fail|error|abort|denied/i.test(lower) ||
+    /unavailable|failed|error/i.test(title);
+  const isComplete = /complete|done|success|verified/i.test(lower) && !isFailed;
+  const isBrowser = lower.startsWith("browser");
+  const isTerminal = /^(?:terminal|shell|cmd|command|exec)/.test(lower);
+
+  const badge = isBrowser
+    ? "Browser"
+    : isTerminal
+      ? "Terminal"
+      : name
+          .replace(/[-_](?:complete|done|success|failed|error|start|started)$/i, "")
+          .replace(/[-_]+/g, " ")
+          .replace(/\b\w/g, (c) => c.toUpperCase());
+
+  const LeadIcon = isBrowser ? Globe : isTerminal ? Terminal : Wrench;
+
+  return (
+    <div
+      className={
+        "md-directive-card" +
+        (isFailed ? " tone-warn" : isComplete ? " tone-done" : "")
+      }
+      data-directive={name}
+    >
+      <div className="md-directive-row">
+        <span className="md-directive-badge">
+          <LeadIcon size={12} />
+          <span>{badge}</span>
+        </span>
+        <span className="md-directive-title">{title}</span>
+        {detail && <span className="md-directive-detail">{detail}</span>}
+        <span className="md-directive-tail">
+          {linkUrl && (
+            <button
+              type="button"
+              className="icon-button"
+              title={linkUrl}
+              aria-label={linkUrl}
+              onClick={() => void api.openExternalLink(linkUrl)}
+            >
+              <ExternalLink size={12} />
+            </button>
+          )}
+          {isFailed ? (
+            <AlertCircle size={13} className="md-directive-status warn" />
+          ) : isComplete ? (
+            <CheckCircle2 size={13} className="md-directive-status ok" />
+          ) : null}
+        </span>
+      </div>
+      {imageSrc && (
+        <div className="md-directive-media">
+          <MarkdownImage
+            src={imageSrc}
+            alt={title}
+            workspacePath={workspacePath}
+            compact
+          />
+        </div>
+      )}
+    </div>
+  );
+}
 
 function splitTableRow(row: string): string[] {
   let trimmed = row.trim();
@@ -589,6 +994,19 @@ export function Markdown({
       continue;
     }
 
+    const directive = line.match(directiveLine);
+    if (directive) {
+      blocks.push(
+        <DirectiveCard
+          key={key}
+          name={directive[1]}
+          rawAttrs={directive[2]}
+          workspacePath={workspacePath}
+        />,
+      );
+      continue;
+    }
+
     const quoteMatch = line.match(blockquoteLine);
     if (quoteMatch) {
       const quoteLines = [quoteMatch[1]];
@@ -728,6 +1146,7 @@ export function Markdown({
       !fence.test(lines[index]) &&
       !heading.test(lines[index]) &&
       !hrRule.test(lines[index]) &&
+      !directiveLine.test(lines[index]) &&
       !blockquoteLine.test(lines[index]) &&
       !list.test(lines[index]) &&
       !isTableStart(lines, index)

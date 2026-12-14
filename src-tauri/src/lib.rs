@@ -60,6 +60,7 @@ pub fn run() {
             commands::get_workspace_changes,
             commands::list_workspace_files,
             commands::read_preview_file,
+            commands::read_image_data_url,
             commands::filter_existing_preview_files,
             commands::list_skills,
             commands::get_file_diff,

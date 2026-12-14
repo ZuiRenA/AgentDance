@@ -4140,3 +4140,60 @@ printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Used
         "expected prompt to include resolved SKILL.md instruction, got:\n{recorded}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn codex_image_outputs_persist_and_render_as_markdown_images() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let codex_bin = temp.path().join("codex");
+    let local_shot = temp.path().join("shot.png");
+    // Valid 1x1 transparent PNG
+    let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+    fs::write(&local_shot, b"fake-png").unwrap();
+
+    fs::write(
+        &codex_bin,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' '{{"type":"thread.started","thread_id":"codex-img-1"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"msg1","type":"agent_message","content":[{{"type":"output_text","text":"Here are the visuals:"}},{{"type":"local_image","path":"{}","alt":"UI Shot"}}]}} }}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"gen1","type":"image_generation_call","revised_prompt":"Architecture diagram","result":"{}"}}}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"mcp1","type":"mcp_tool_call","server":"browser","tool":"screenshot","status":"completed","result":{{"content":[{{"type":"image","data":"{}","mimeType":"image/png","caption":"Browser Capture"}}]}} }}}}'
+"#,
+            local_shot.display(),
+            tiny_png_b64,
+            tiny_png_b64
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    let c = config.providers.get_mut(&Codex).unwrap();
+    c.enabled = true;
+    c.binary = codex_bin.display().to_string();
+    c.args = vec!["exec".into(), "--skip-git-repo-check".into(), "{prompt}".into()];
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine.create_session("img-out", temp.path().into()).unwrap();
+    let replies = engine
+        .post_message(&session.id, "@codex show screenshots")
+        .await
+        .unwrap();
+    let content = &replies[0].content;
+    assert!(content.contains("Here are the visuals:"), "{content}");
+    assert!(
+        content.contains(&format!("![UI Shot](file://{})", local_shot.display())),
+        "expected local_image markdown, got:\n{content}"
+    );
+    assert!(
+        content.contains("![Architecture diagram](file://") && content.contains(".png)"),
+        "expected saved image_generation_call markdown, got:\n{content}"
+    );
+    assert!(
+        content.contains("![Browser Capture](file://"),
+        "expected saved mcp_tool_call image markdown, got:\n{content}"
+    );
+}

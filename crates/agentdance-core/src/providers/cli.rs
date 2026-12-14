@@ -51,10 +51,12 @@ impl std::fmt::Display for CliFailure {
 
 impl std::error::Error for CliFailure {}
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     provider: ProviderKind,
     settings: &crate::config::AppConfig,
     req: &AgentRequest,
+    session_id: &str,
     binary: PathBuf,
     chunk: impl Fn(String),
     on_thinking: impl Fn(String),
@@ -170,6 +172,7 @@ pub async fn run(
             read_stdout(
                 stdout,
                 mode,
+                session_id,
                 &chunk,
                 &on_thinking,
                 &signals,
@@ -400,6 +403,273 @@ async fn read_plain(
         }
     }
     Ok(())
+}
+
+fn image_ext_from_bytes_or_mime(bytes: &[u8], mime: Option<&str>) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return "png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "jpg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp";
+    }
+    if let Some(m) = mime {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("jpeg") || lower.contains("jpg") {
+            return "jpg";
+        }
+        if lower.contains("webp") {
+            return "webp";
+        }
+        if lower.contains("gif") {
+            return "gif";
+        }
+        if lower.contains("svg") {
+            return "svg";
+        }
+    }
+    "png"
+}
+
+fn format_markdown_image_from_path(alt: &str, raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    let label = if alt.trim().is_empty() {
+        std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+    } else {
+        alt.trim()
+    };
+    let clean_label = label.replace(['[', ']', '\n', '\r'], " ");
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("file://")
+        || trimmed.starts_with("data:")
+    {
+        format!("![{clean_label}]({trimmed})")
+    } else if trimmed.starts_with('/') {
+        let encoded = trimmed.replace(' ', "%20");
+        format!("![{clean_label}](file://{encoded})")
+    } else {
+        format!("![{clean_label}]({trimmed})")
+    }
+}
+
+fn persist_generated_image_base64(
+    session_id: &str,
+    item_id: &str,
+    b64: &str,
+    mime: Option<&str>,
+) -> Option<PathBuf> {
+    use base64::Engine as _;
+    let raw = b64
+        .trim()
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,").map(|(_, data)| data))
+        .unwrap_or_else(|| b64.trim());
+    let cleaned: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let ext = image_ext_from_bytes_or_mime(&bytes, mime);
+    let safe_session: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let safe_item: String = item_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(36)
+        .collect();
+    let root = std::env::var_os("AGENTDANCE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".agentdance")))
+        .unwrap_or_else(|| std::env::temp_dir().join("agentdance"));
+    let dir = root.join("attachments").join(if safe_session.is_empty() {
+        "generated"
+    } else {
+        safe_session.as_str()
+    });
+    std::fs::create_dir_all(&dir).ok()?;
+    let filename = format!(
+        "generated-{}-{}.{ext}",
+        if safe_item.is_empty() {
+            "img".to_owned()
+        } else {
+            safe_item
+        },
+        uuid::Uuid::new_v4().simple()
+    );
+    let path = dir.join(filename);
+    std::fs::write(&path, &bytes).ok()?;
+    Some(path)
+}
+
+fn image_markdown_from_content_part(
+    part: &serde_json::Value,
+    session_id: &str,
+    item_id: &str,
+) -> Option<String> {
+    let part_type = part["type"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let is_image_part = matches!(
+        part_type.as_str(),
+        "image" | "local_image" | "output_image" | "image_url" | "input_image"
+    );
+    if !is_image_part {
+        return None;
+    }
+    let alt = part["alt"]
+        .as_str()
+        .or_else(|| part["caption"].as_str())
+        .or_else(|| part["revised_prompt"].as_str())
+        .unwrap_or("image");
+    if let Some(path) = part["path"]
+        .as_str()
+        .or_else(|| part["file_path"].as_str())
+        .or_else(|| part["saved_path"].as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(format_markdown_image_from_path(alt, path));
+    }
+    if let Some(url) = part["url"]
+        .as_str()
+        .or_else(|| part["image_url"].as_str())
+        .or_else(|| part["image_url"]["url"].as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        if url.starts_with("data:image/") {
+            let mime = url
+                .strip_prefix("data:")
+                .and_then(|r| r.split_once(';').map(|(m, _)| m));
+            if let Some(saved) = persist_generated_image_base64(session_id, item_id, url, mime) {
+                return Some(format_markdown_image_from_path(
+                    alt,
+                    &saved.to_string_lossy(),
+                ));
+            }
+        }
+        return Some(format_markdown_image_from_path(alt, url));
+    }
+    if let Some(data) = part["data"]
+        .as_str()
+        .or_else(|| part["b64_json"].as_str())
+        .or_else(|| part["source"]["data"].as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let mime = part["mimeType"]
+            .as_str()
+            .or_else(|| part["mime_type"].as_str())
+            .or_else(|| part["media_type"].as_str())
+            .or_else(|| part["source"]["media_type"].as_str());
+        if let Some(saved) = persist_generated_image_base64(session_id, item_id, data, mime) {
+            return Some(format_markdown_image_from_path(
+                alt,
+                &saved.to_string_lossy(),
+            ));
+        }
+    }
+    None
+}
+
+fn extract_codex_item_images(
+    item: &serde_json::Value,
+    session_id: &str,
+    item_id: &str,
+) -> Vec<String> {
+    let mut images = Vec::new();
+    let item_type = item["type"].as_str().unwrap_or_default();
+    let alt = item["revised_prompt"]
+        .as_str()
+        .or_else(|| item["prompt"].as_str())
+        .or_else(|| item["caption"].as_str())
+        .unwrap_or("image");
+    match item_type {
+        "image_generation" | "image_generation_call" | "image_view" | "view_image" | "local_image" => {
+            if let Some(path) = item["saved_path"]
+                .as_str()
+                .or_else(|| item["path"].as_str())
+                .or_else(|| item["file_path"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                images.push(format_markdown_image_from_path(alt, path));
+            } else if let Some(url) = item["image_url"]
+                .as_str()
+                .or_else(|| item["url"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                images.push(format_markdown_image_from_path(alt, url));
+            } else if let Some(b64) = item["result"]
+                .as_str()
+                .or_else(|| item["data"].as_str())
+                .or_else(|| item["b64_json"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                let mime = item["mime_type"]
+                    .as_str()
+                    .or_else(|| item["mimeType"].as_str());
+                if let Some(saved) = persist_generated_image_base64(session_id, item_id, b64, mime)
+                {
+                    images.push(format_markdown_image_from_path(
+                        alt,
+                        &saved.to_string_lossy(),
+                    ));
+                }
+            }
+        }
+        "mcp_tool_call" => {
+            let parts = item["result"]["content"]
+                .as_array()
+                .or_else(|| item["result"].as_array());
+            if let Some(parts) = parts {
+                for (idx, part) in parts.iter().enumerate() {
+                    let sub_id = format!("{item_id}-{idx}");
+                    if let Some(md) = image_markdown_from_content_part(part, session_id, &sub_id) {
+                        images.push(md);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    images
+}
+
+fn message_text_with_images(
+    value: &serde_json::Value,
+    session_id: &str,
+    item_id: &str,
+) -> String {
+    if let Some(text) = value["text"].as_str() {
+        return text.to_owned();
+    }
+    let Some(items) = value["content"].as_array() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(text) = item["text"].as_str() {
+            out.push_str(text);
+        } else if let Some(img_md) =
+            image_markdown_from_content_part(item, session_id, &format!("{item_id}-{idx}"))
+        {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&img_md);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 fn message_text(value: &serde_json::Value) -> String {
@@ -889,9 +1159,11 @@ struct WatchdogSignals {
     activity: watch::Sender<Instant>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_stdout(
     reader: impl AsyncRead + Unpin,
     mode: StreamMode,
+    session_id: &str,
     chunk: &impl Fn(String),
     on_thinking: &impl Fn(String),
     signals: &WatchdogSignals,
@@ -1271,7 +1543,7 @@ async fn read_stdout(
                         Some("agent_message" | "message") => {
                             let previous = emitted.entry(id.into()).or_default();
                             let is_new = previous.is_empty();
-                            delta = append_delta(previous, message_text(item));
+                            delta = append_delta(previous, message_text_with_images(item, session_id, id));
                             if is_new
                                 && !delta.is_empty()
                                 && !output.content.is_empty()
@@ -1326,6 +1598,25 @@ async fn read_stdout(
                             } else if kind == "item.completed" {
                                 in_flight_tools.remove(id);
                                 tool_active.send_replace(!in_flight_tools.is_empty());
+                                let item_images = extract_codex_item_images(item, session_id, id);
+                                if !item_images.is_empty() {
+                                    let key = format!("img:{id}");
+                                    let previous = emitted.entry(key).or_default();
+                                    let joined = item_images.join("\n\n");
+                                    let img_delta = append_delta(previous, joined);
+                                    if !img_delta.is_empty() {
+                                        if !output.content.is_empty()
+                                            && !output.content.ends_with("\n\n")
+                                        {
+                                            delta.push_str(if output.content.ends_with('\n') {
+                                                "\n"
+                                            } else {
+                                                "\n\n"
+                                            });
+                                        }
+                                        delta.push_str(&img_delta);
+                                    }
+                                }
                             }
                             if let Some(line) = codex_activity(kind, item) {
                                 if output

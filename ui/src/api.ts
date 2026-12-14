@@ -9,6 +9,7 @@ import type {
   Bootstrap,
   DiscoveredSkill,
   FileOpenWithInfo,
+  ImageDataUrl,
   PipelineRun,
   PreviewFileData,
   ProviderHealth,
@@ -107,6 +108,11 @@ export const api = {
       workspacePath,
       knownModifiedMs,
     }),
+  readImageDataUrl: (
+    target: string,
+    workspacePath?: string,
+  ): Promise<ImageDataUrl> =>
+    invoke<ImageDataUrl>("read_image_data_url", { target, workspacePath }),
   filterExistingPreviewFiles: (
     targets: string[],
     workspacePath?: string,

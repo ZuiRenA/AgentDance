@@ -739,6 +739,77 @@ pub(crate) async fn read_preview_file(
     .map_err(error_text)?
 }
 
+#[derive(Serialize)]
+pub(crate) struct ImageDataUrl {
+    pub path: String,
+    pub name: String,
+    pub data_url: String,
+}
+
+#[tauri::command]
+pub(crate) async fn read_image_data_url(
+    target: String,
+    workspace_path: Option<PathBuf>,
+) -> CommandResult<ImageDataUrl> {
+    let path = resolve_local_path(&target, workspace_path.as_ref())?;
+    tauri::async_runtime::spawn_blocking(move || -> CommandResult<ImageDataUrl> {
+        if !path.is_file() {
+            return Err(format!("Image not found: {}", path.display()));
+        }
+        let meta = std::fs::metadata(&path).map_err(error_text)?;
+        const MAX_IMAGE_BYTES: u64 = 12 * 1024 * 1024;
+        if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "Image size out of supported range ({} bytes)",
+                meta.len()
+            ));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let bytes = std::fs::read(&path).map_err(error_text)?;
+        let mime = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            "avif" => "image/avif",
+            "svg" => "image/svg+xml",
+            "ico" => "image/x-icon",
+            _ => {
+                if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                    "image/png"
+                } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                    "image/jpeg"
+                } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+                    "image/gif"
+                } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                    "image/webp"
+                } else {
+                    return Err(format!("Unsupported image format: .{ext}"));
+                }
+            }
+        };
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_owned();
+        let data_url = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+        Ok(ImageDataUrl {
+            path: canonical.to_string_lossy().into_owned(),
+            name,
+            data_url,
+        })
+    })
+    .await
+    .map_err(error_text)?
+}
+
 #[tauri::command]
 pub(crate) async fn filter_existing_preview_files(
     targets: Vec<String>,

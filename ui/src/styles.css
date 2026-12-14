@@ -5467,3 +5467,203 @@ article.chat-find-active-msg {
   pointer-events: none;
   flex-shrink: 0;
 }
+
+/* Inline & gallery images in conversation stream + click-to-zoom lightbox */
+.md-image-card {
+  display: inline-flex;
+  flex-direction: column;
+  margin: 8px 8px 4px 0;
+  max-width: min(560px, 100%);
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  overflow: hidden;
+  vertical-align: top;
+}
+.md-image-card img {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  background: var(--input-bg);
+  cursor: zoom-in;
+}
+.md-image-card.compact {
+  margin: 0;
+  max-width: 260px;
+}
+.md-image-card.compact img {
+  max-height: 170px;
+}
+.md-image-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.md-image-caption > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.md-image-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.md-image-actions .icon-button {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+}
+.md-image-loading {
+  display: inline-block;
+  margin: 4px 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--line-strong);
+  color: var(--dim);
+  font-size: 12px;
+}
+.message-image-gallery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.md-image-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 260;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: rgba(6, 8, 14, 0.82);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.md-image-lightbox-inner {
+  display: flex;
+  flex-direction: column;
+  max-width: 92vw;
+  max-height: 90vh;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--card);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+.md-image-lightbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--text);
+}
+.md-image-lightbox-bar > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.md-image-lightbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.md-image-lightbox-inner img {
+  display: block;
+  max-width: 92vw;
+  max-height: calc(90vh - 46px);
+  object-fit: contain;
+  background: var(--input-bg);
+}
+
+/* Tool leaf directives (e.g. ::browser-complete{title="..."}) */
+.md-directive-card {
+  margin: 8px 0;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.md-directive-card.tone-done {
+  border-color: color-mix(in srgb, var(--success) 28%, var(--line));
+}
+.md-directive-card.tone-warn {
+  border-color: color-mix(in srgb, var(--claude) 36%, var(--line));
+}
+.md-directive-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+.md-directive-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+.md-directive-title {
+  color: var(--text);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.md-directive-detail {
+  color: var(--dim);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.md-directive-tail {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.md-directive-tail .icon-button {
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+}
+.md-directive-status.ok {
+  color: var(--success);
+}
+.md-directive-status.warn {
+  color: var(--claude);
+}
+.md-directive-media {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

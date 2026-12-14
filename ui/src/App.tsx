@@ -85,7 +85,9 @@ import type { Progress } from "./components";
 import {
   CopyButton,
   copyTextToClipboard,
+  extractLinkedImagePaths,
   Markdown,
+  MarkdownImage,
   readTextFromClipboard,
   WorkspacePathContext,
 } from "./Markdown";
@@ -2505,9 +2507,22 @@ function MessageCard({
 }) {
   const t = useTranslations();
   const language = useContext(LanguageContext);
+  const workspacePath = useContext(WorkspacePathContext);
   const provider =
     typeof message.author === "object" ? message.author.agent : null;
   const structuredQuestions = message.questions ?? [];
+  const linkedImages = useMemo(
+    () => extractLinkedImagePaths(message.content, workspacePath),
+    [message.content, workspacePath],
+  );
+  const imageAttachments = useMemo(
+    () => (message.attachments ?? []).filter((a) => a.is_image),
+    [message.attachments],
+  );
+  const fileAttachments = useMemo(
+    () => (message.attachments ?? []).filter((a) => !a.is_image),
+    [message.attachments],
+  );
   const localizedRole = message.role
     ? message.role === "Lead" && language === "zh"
       ? "主控"
@@ -2613,9 +2628,36 @@ function MessageCard({
       ) : (
         <p className="muted empty-reply">{t.emptyReply}</p>
       )}
-      {!!message.attachments?.length && (
+      {linkedImages.length > 0 && (
+        <div className="message-image-gallery">
+          {linkedImages.map((img) => (
+            <MarkdownImage
+              key={img.src}
+              src={img.src}
+              alt={img.label}
+              workspacePath={workspacePath}
+              compact
+              optional
+            />
+          ))}
+        </div>
+      )}
+      {imageAttachments.length > 0 && (
+        <div className="message-image-gallery">
+          {imageAttachments.map((attachment) => (
+            <MarkdownImage
+              key={attachment.id}
+              src={attachment.path}
+              alt={attachment.name}
+              workspacePath={workspacePath}
+              compact
+            />
+          ))}
+        </div>
+      )}
+      {fileAttachments.length > 0 && (
         <div className="attachment-list">
-          {message.attachments.map((attachment) => (
+          {fileAttachments.map((attachment) => (
             <AttachmentChip key={attachment.id} attachment={attachment} />
           ))}
         </div>

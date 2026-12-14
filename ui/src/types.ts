@@ -203,6 +203,12 @@ export interface PreviewFileData {
   unchanged?: boolean;
 }
 
+export interface ImageDataUrl {
+  path: string;
+  name: string;
+  data_url: string;
+}
+
 export interface CliPreset {
   binary: string;
   args: string[];
