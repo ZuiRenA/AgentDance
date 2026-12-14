@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -77,4 +78,44 @@ void agy_free_string(char *ptr) {
     if (ptr) {
         free(ptr);
     }
+}
+
+char *agy_pick_app_panel(const char *title) {
+    NSString *nsTitle = (title && title[0] != '\0')
+        ? [NSString stringWithUTF8String:title]
+        : nil;
+
+    __block char *result = NULL;
+    void (^runPanel)(void) = ^{
+        @autoreleasepool {
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.canChooseFiles = YES;
+            panel.canChooseDirectories = NO;
+            panel.allowsMultipleSelection = NO;
+            panel.treatsFilePackagesAsDirectories = NO;
+            if (nsTitle.length) {
+                panel.title = nsTitle;
+            }
+            if (@available(macOS 11.0, *)) {
+                panel.allowedContentTypes = @[ UTTypeApplicationBundle ];
+            }
+            NSURL *appsDir = [NSURL fileURLWithPath:@"/Applications" isDirectory:YES];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:appsDir.path]) {
+                panel.directoryURL = appsDir;
+            }
+            if ([panel runModal] == NSModalResponseOK && panel.URL.path.length) {
+                const char *utf8 = panel.URL.path.UTF8String;
+                if (utf8) {
+                    result = strdup(utf8);
+                }
+            }
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        runPanel();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), runPanel);
+    }
+    return result;
 }

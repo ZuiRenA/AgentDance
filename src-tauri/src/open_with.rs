@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -20,6 +20,7 @@ pub(crate) struct FileOpenWithInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configured_app: Option<String>,
     pub apps: Vec<OpenWithApp>,
+    pub all_apps: Vec<OpenWithApp>,
 }
 
 pub(crate) fn file_extension_key(path: &Path) -> String {
@@ -90,6 +91,36 @@ fn query_macos_apps(_path: &Path) -> Option<RawMacPayload> {
     None
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn pick_app_dialog(title: Option<&str>) -> Option<PathBuf> {
+    use std::ffi::{c_char, CStr, CString};
+
+    extern "C" {
+        fn agy_pick_app_panel(title: *const c_char) -> *mut c_char;
+        fn agy_free_string(ptr: *mut c_char);
+    }
+
+    let c_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| CString::new(s).ok());
+    let ptr = c_title.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    let raw = unsafe { agy_pick_app_panel(ptr) };
+    if raw.is_null() {
+        return None;
+    }
+    let path = unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { agy_free_string(raw) };
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn pick_app_dialog(_title: Option<&str>) -> Option<PathBuf> {
+    None
+}
+
 fn app_display_name(app_path: &str) -> String {
     Path::new(app_path)
         .file_stem()
@@ -98,74 +129,99 @@ fn app_display_name(app_path: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn list_apps_for_file(
-    resolved_path: &Path,
-    file_open_apps: &HashMap<String, String>,
-) -> FileOpenWithInfo {
-    let ext_key = file_extension_key(resolved_path);
-    let extension = (ext_key != "*" && ext_key != "folder").then_some(ext_key.clone());
-    let configured_app = file_open_apps
-        .get(&ext_key)
-        .filter(|app| !app.trim().is_empty() && Path::new(app).exists())
-        .cloned();
+fn is_common_editor_or_viewer(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "intellij idea",
+        "goland",
+        "webstorm",
+        "pycharm",
+        "clion",
+        "rustrover",
+        "datagrip",
+        "rider",
+        "phpstorm",
+        "rubymine",
+        "deveco-studio",
+        "android studio",
+        "antigravity",
+        "cursor",
+        "visual studio code",
+        "zed",
+        "windsurf",
+        "trae",
+        "kiro",
+        "xcode",
+        "typora",
+        "sublime text",
+        "notepadnext",
+        "nova",
+        "bbedit",
+        "obsidian",
+        "wps office",
+        "google chrome",
+        "safari",
+        "preview",
+        "textedit",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
-    let raw = query_macos_apps(resolved_path);
-    let system_default = raw.as_ref().and_then(|r| r.default_app.clone());
+#[cfg(target_os = "macos")]
+fn scan_installed_macos_apps() -> Vec<RawAppEntry> {
+    let mut dirs = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+    ];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.push(home.join("Applications"));
+        dirs.push(home.join("Applications/JetBrains Toolbox"));
+    }
+
     let mut seen = HashSet::<String>::new();
-    let mut entries: Vec<RawAppEntry> = Vec::new();
-
-    if let Some(ref cfg_app) = configured_app {
-        if seen.insert(cfg_app.clone()) {
-            entries.push(RawAppEntry {
-                name: app_display_name(cfg_app),
-                path: cfg_app.clone(),
-            });
-        }
-    }
-
-    if let Some(payload) = raw {
-        for app in payload.apps {
-            if seen.insert(app.path.clone()) {
-                entries.push(app);
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_app = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+            if !is_app {
+                continue;
             }
-        }
-    }
-
-    // Include popular installed code/markdown/browser apps on macOS so editors
-    // that did not register an exotic extension remain one click away.
-    #[cfg(target_os = "macos")]
-    {
-        const COMMON_APPS: &[&str] = &[
-            "/Applications/Antigravity.app",
-            "/Applications/Cursor.app",
-            "/Applications/Visual Studio Code.app",
-            "/Applications/Zed.app",
-            "/Applications/Windsurf.app",
-            "/Applications/Typora.app",
-            "/Applications/Android Studio.app",
-            "/Applications/Xcode.app",
-            "/Applications/Sublime Text.app",
-            "/Applications/Google Chrome.app",
-        ];
-        for &candidate in COMMON_APPS {
-            if Path::new(candidate).exists() && seen.insert(candidate.to_owned()) {
-                entries.push(RawAppEntry {
-                    name: app_display_name(candidate),
-                    path: candidate.to_owned(),
+            let path_str = path.to_string_lossy().into_owned();
+            if seen.insert(path_str.clone()) {
+                found.push(RawAppEntry {
+                    name: app_display_name(&path_str),
+                    path: path_str,
                 });
             }
         }
     }
+    found.sort_by_key(|a| a.name.to_ascii_lowercase());
+    found
+}
 
+#[cfg(not(target_os = "macos"))]
+fn scan_installed_macos_apps() -> Vec<RawAppEntry> {
+    Vec::new()
+}
+
+fn to_open_with_apps(
+    entries: Vec<RawAppEntry>,
+    configured_app: Option<&str>,
+    system_default: Option<&str>,
+) -> Vec<OpenWithApp> {
     let mut apps: Vec<OpenWithApp> = entries
         .into_iter()
         .map(|entry| {
-            let is_system_default = system_default
-                .as_deref()
-                .is_some_and(|def| def == entry.path);
-            let is_default = configured_app
-                .as_deref()
-                .map_or(is_system_default, |cfg| cfg == entry.path);
+            let is_system_default = system_default.is_some_and(|def| def == entry.path);
+            let is_default = configured_app.map_or(is_system_default, |cfg| cfg == entry.path);
             OpenWithApp {
                 name: entry.name,
                 path: entry.path,
@@ -181,12 +237,88 @@ pub(crate) fn list_apps_for_file(
             .then_with(|| b.is_system_default.cmp(&a.is_system_default))
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
+    apps
+}
+
+pub(crate) fn list_apps_for_file(
+    resolved_path: &Path,
+    file_open_apps: &HashMap<String, String>,
+) -> FileOpenWithInfo {
+    let ext_key = file_extension_key(resolved_path);
+    let extension = (ext_key != "*" && ext_key != "folder").then_some(ext_key.clone());
+    let configured_app = file_open_apps
+        .get(&ext_key)
+        .filter(|app| !app.trim().is_empty() && Path::new(app).exists())
+        .cloned();
+
+    let raw = query_macos_apps(resolved_path);
+    let system_default = raw.as_ref().and_then(|r| r.default_app.clone());
+    let installed = scan_installed_macos_apps();
+
+    let mut rec_seen = HashSet::<String>::new();
+    let mut rec_entries: Vec<RawAppEntry> = Vec::new();
+    let mut all_seen = HashSet::<String>::new();
+    let mut all_entries: Vec<RawAppEntry> = Vec::new();
+
+    if let Some(ref cfg_app) = configured_app {
+        let entry = RawAppEntry {
+            name: app_display_name(cfg_app),
+            path: cfg_app.clone(),
+        };
+        if rec_seen.insert(cfg_app.clone()) {
+            rec_entries.push(RawAppEntry {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+            });
+        }
+        if all_seen.insert(cfg_app.clone()) {
+            all_entries.push(entry);
+        }
+    }
+
+    if let Some(payload) = raw {
+        for app in payload.apps {
+            if rec_seen.insert(app.path.clone()) {
+                rec_entries.push(RawAppEntry {
+                    name: app.name.clone(),
+                    path: app.path.clone(),
+                });
+            }
+            if all_seen.insert(app.path.clone()) {
+                all_entries.push(app);
+            }
+        }
+    }
+
+    for app in installed {
+        if is_common_editor_or_viewer(&app.name) && rec_seen.insert(app.path.clone()) {
+            rec_entries.push(RawAppEntry {
+                name: app.name.clone(),
+                path: app.path.clone(),
+            });
+        }
+        if all_seen.insert(app.path.clone()) {
+            all_entries.push(app);
+        }
+    }
+
+    let apps = to_open_with_apps(
+        rec_entries,
+        configured_app.as_deref(),
+        system_default.as_deref(),
+    );
+    let all_apps = to_open_with_apps(
+        all_entries,
+        configured_app.as_deref(),
+        system_default.as_deref(),
+    );
 
     FileOpenWithInfo {
         resolved_path: resolved_path.to_string_lossy().into_owned(),
         extension,
         configured_app,
         apps,
+        all_apps,
     }
 }
 
@@ -208,7 +340,6 @@ pub(crate) fn open_path_with_app(path: &Path, app_path: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     struct TestDir(PathBuf);
     impl TestDir {
@@ -264,18 +395,19 @@ mod tests {
     #[test]
     fn list_apps_for_file_returns_macos_candidates_and_marks_configured_default() {
         let dir = TestDir::new();
-        let sample = dir.path().join("sample.md");
-        std::fs::write(&sample, "# hello\n").unwrap();
+        let sample = dir.path().join("sample.go");
+        std::fs::write(&sample, "package main\n").unwrap();
         let fake_app = dir.path().join("CustomNotes.app");
         std::fs::create_dir(&fake_app).unwrap();
         let app_str = fake_app.to_string_lossy().into_owned();
 
         let mut map = HashMap::new();
-        map.insert("md".into(), app_str.clone());
+        map.insert("go".into(), app_str.clone());
         let info = list_apps_for_file(&sample, &map);
-        assert_eq!(info.extension.as_deref(), Some("md"));
+        assert_eq!(info.extension.as_deref(), Some("go"));
         assert_eq!(info.configured_app.as_deref(), Some(app_str.as_str()));
         assert!(!info.apps.is_empty());
+        assert!(info.all_apps.len() >= info.apps.len());
         assert_eq!(info.apps[0].path, app_str);
         assert!(info.apps[0].is_default);
     }

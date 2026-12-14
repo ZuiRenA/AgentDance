@@ -2518,6 +2518,7 @@ function Studio({
   );
   const [openWithLoading, setOpenWithLoading] = useState(false);
   const [openWithSetDefault, setOpenWithSetDefault] = useState(true);
+  const [openWithQuery, setOpenWithQuery] = useState("");
   const [error, setError] = useState("");
   const [streams, setStreams] = useState<Record<string, Stream[]>>({});
   const [progress, setProgress] = useState<Record<string, Progress>>({});
@@ -2631,6 +2632,7 @@ function Studio({
   useEffect(() => {
     setOpenWithOpen(false);
     setOpenWithSetDefault(true);
+    setOpenWithQuery("");
     setOpenWithInfo(null);
     const target = contextMenu?.filePath;
     if (!desktop || !target) {
@@ -5410,7 +5412,14 @@ function Studio({
               <div
                 className="context-submenu-wrap"
                 onMouseEnter={() => setOpenWithOpen(true)}
-                onMouseLeave={() => setOpenWithOpen(false)}
+                onMouseLeave={(event) => {
+                  if (
+                    !openWithQuery &&
+                    !event.currentTarget.contains(document.activeElement)
+                  ) {
+                    setOpenWithOpen(false);
+                  }
+                }}
               >
                 <button
                   type="button"
@@ -5455,6 +5464,15 @@ function Studio({
                           : t.openWithSetDefault}
                       </span>
                     </label>
+                    <input
+                      type="text"
+                      className="context-app-search"
+                      placeholder={t.openWithSearchPlaceholder}
+                      value={openWithQuery}
+                      onClick={(event) => event.stopPropagation()}
+                      onKeyDown={(event) => event.stopPropagation()}
+                      onChange={(event) => setOpenWithQuery(event.target.value)}
+                    />
                     <div className="context-sep" />
                     {openWithLoading && !openWithInfo ? (
                       <div className="context-submenu-note">
@@ -5462,34 +5480,54 @@ function Studio({
                       </div>
                     ) : (
                       <div className="context-submenu-list">
-                        {(openWithInfo?.apps ?? []).map((app) => (
-                          <button
-                            key={app.path}
-                            type="button"
-                            role="menuitem"
-                            className={app.is_default ? "is-default" : undefined}
-                            title={app.path}
-                            onClick={() =>
-                              openFileWithChoice(
-                                contextMenu.filePath!,
-                                app.path,
-                                openWithSetDefault,
+                        {(() => {
+                          const q = openWithQuery.trim().toLowerCase();
+                          const pool = q
+                            ? (openWithInfo?.all_apps ?? openWithInfo?.apps ?? [])
+                            : (openWithInfo?.apps ?? []);
+                          const filtered = q
+                            ? pool.filter(
+                                (app) =>
+                                  app.name.toLowerCase().includes(q) ||
+                                  app.path.toLowerCase().includes(q),
                               )
-                            }
-                          >
-                            <span className="context-app-check">
-                              {app.is_default ? <Check size={12} /> : null}
-                            </span>
-                            <span className="context-menu-label">
-                              {app.name}
-                            </span>
-                            {app.is_default && (
-                              <span className="context-app-tag">
-                                {t.openWithDefaultTag}
+                            : pool;
+                          if (filtered.length === 0) {
+                            return (
+                              <div className="context-submenu-note">
+                                {t.openWithNoMatch}
+                              </div>
+                            );
+                          }
+                          return filtered.map((app) => (
+                            <button
+                              key={app.path}
+                              type="button"
+                              role="menuitem"
+                              className={app.is_default ? "is-default" : undefined}
+                              title={app.path}
+                              onClick={() =>
+                                openFileWithChoice(
+                                  contextMenu.filePath!,
+                                  app.path,
+                                  openWithSetDefault,
+                                )
+                              }
+                            >
+                              <span className="context-app-check">
+                                {app.is_default ? <Check size={12} /> : null}
                               </span>
-                            )}
-                          </button>
-                        ))}
+                              <span className="context-menu-label">
+                                {app.name}
+                              </span>
+                              {app.is_default && (
+                                <span className="context-app-tag">
+                                  {t.openWithDefaultTag}
+                                </span>
+                              )}
+                            </button>
+                          ));
+                        })()}
                       </div>
                     )}
                     <div className="context-sep" />

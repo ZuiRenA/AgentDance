@@ -152,6 +152,8 @@ const en = {
   openWithDefaultTag: "Default",
   openWithResetDefault: "Reset to system default",
   openWithLoading: "Loading apps…",
+  openWithSearchPlaceholder: "Search installed apps…",
+  openWithNoMatch: "No matching apps",
   leadAgent: "Lead agent",
   leadTitle: "Lead",
   steerPlaceholder:
@@ -438,6 +440,8 @@ const zh: typeof en = {
   openWithDefaultTag: "默认",
   openWithResetDefault: "恢复系统默认",
   openWithLoading: "正在读取可用应用…",
+  openWithSearchPlaceholder: "搜索本机已安装应用…",
+  openWithNoMatch: "未找到匹配的应用",
   leadAgent: "主控智能体",
   leadTitle: "主控",
   steerPlaceholder:

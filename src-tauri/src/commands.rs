@@ -439,22 +439,25 @@ pub(crate) async fn open_file_with_app(
 
 #[tauri::command]
 pub(crate) async fn pick_open_with_app(title: Option<String>) -> CommandResult<Option<PathBuf>> {
-    let mut dialog = rfd::AsyncFileDialog::new();
-    let apps_dir = PathBuf::from("/Applications");
-    if apps_dir.is_dir() {
-        dialog = dialog.set_directory(&apps_dir);
-    }
-    if let Some(title) = title {
-        dialog = dialog.set_title(title);
-    }
     #[cfg(target_os = "macos")]
     {
-        dialog = dialog.add_filter("Applications", &["app"]);
-    }
-    Ok(dialog
-        .pick_file()
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::open_with::pick_app_dialog(title.as_deref())
+        })
         .await
-        .map(|handle| handle.path().to_path_buf()))
+        .map_err(error_text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if let Some(title) = title {
+            dialog = dialog.set_title(title);
+        }
+        Ok(dialog
+            .pick_file()
+            .await
+            .map(|handle| handle.path().to_path_buf()))
+    }
 }
 
 #[tauri::command]

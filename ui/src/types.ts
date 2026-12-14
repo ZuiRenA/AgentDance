@@ -188,6 +188,7 @@ export interface FileOpenWithInfo {
   extension?: string | null;
   configured_app?: string | null;
   apps: OpenWithApp[];
+  all_apps: OpenWithApp[];
 }
 
 export interface CliPreset {
