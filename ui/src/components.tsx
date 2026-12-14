@@ -14,9 +14,11 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Code2,
   Columns2,
   Copy,
   ExternalLink,
+  Eye,
   FileCode2,
   FileDiff,
   FileText,
@@ -49,6 +51,12 @@ import {
 } from "./Markdown";
 import { DiffModal, DiffViewer } from "./DiffViewer";
 import type { DiffViewMode } from "./DiffViewer";
+import {
+  HtmlSandboxFrame,
+  isHtmlArtifact,
+  isPreviewablePath,
+  LivePreviewPane,
+} from "./LivePreview";
 import { names, PresetIcon, ProviderIcon, ProviderMark } from "./ProviderMark";
 import { defaultProvider } from "./providerDefaults";
 import { providerKinds } from "./types";
@@ -209,6 +217,7 @@ export function Inspector({
   workspacePath,
   refreshKey,
   bootstrap,
+  previewRequest,
   onInsertReference,
   onStartResize,
   onResetWidth,
@@ -218,14 +227,21 @@ export function Inspector({
   workspacePath?: string;
   refreshKey?: string;
   bootstrap: Bootstrap | null;
+  previewRequest?: { path: string; seq: number } | null;
   onInsertReference?: (text: string) => void;
   onStartResize?: (event: React.PointerEvent<HTMLDivElement>) => void;
   onResetWidth?: () => void;
   close: () => void;
 }) {
   const t = useTranslations();
-  const [tab, setTab] = useState<"changes" | "artifacts" | "mcp">("changes");
+  const [tab, setTab] = useState<"changes" | "preview" | "artifacts" | "mcp">(
+    "changes",
+  );
   const [selected, setSelected] = useState("");
+  const [previewTargetPath, setPreviewTargetPath] = useState<string | null>(
+    null,
+  );
+  const [artifactHtmlMode, setArtifactHtmlMode] = useState<boolean>(true);
   const [changes, setChanges] = useState<WorkspaceChanges | null>(null);
   const [loadingChanges, setLoadingChanges] = useState(false);
   const [selectedFile, setSelectedFile] = useState<ChangedFile | null>(null);
@@ -270,6 +286,12 @@ export function Inspector({
       setLoadingChanges(false);
     }
   }
+
+  useEffect(() => {
+    if (!previewRequest?.path) return;
+    setPreviewTargetPath(previewRequest.path);
+    setTab("preview");
+  }, [previewRequest?.path, previewRequest?.seq]);
 
   useEffect(() => {
     void loadChanges();
@@ -336,7 +358,7 @@ export function Inspector({
       )}
       <div className="inspector-topbar">
         <div
-          className="inspector-tabs inspector-tabs-3"
+          className="inspector-tabs inspector-tabs-4"
           role="tablist"
           aria-label={t.inspector}
         >
@@ -359,6 +381,17 @@ export function Inspector({
             {(changes?.files.length ?? 0) > 0 && (
               <span>{changes?.files.length}</span>
             )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "preview"}
+            aria-pressed={tab === "preview"}
+            title={t.previewTab}
+            aria-label={t.previewTab}
+            onClick={() => setTab("preview")}
+          >
+            <Eye size={15} />
           </button>
           <button
             type="button"
@@ -518,6 +551,22 @@ export function Inspector({
                                   />
                                 </span>
                               </button>
+                              {isPreviewablePath(file.path) && (
+                                <button
+                                  type="button"
+                                  className="icon-button change-open"
+                                  title={t.previewTab}
+                                  aria-label={t.previewTab + " · " + file.path}
+                                  onClick={() => {
+                                    setPreviewTargetPath(
+                                      file.abs_path || file.path,
+                                    );
+                                    setTab("preview");
+                                  }}
+                                >
+                                  <Eye size={12} />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="icon-button change-open"
@@ -663,6 +712,14 @@ export function Inspector({
               <strong>{t.notGitRepo}</strong>
             </div>
           )
+        ) : tab === "preview" ? (
+          <LivePreviewPane
+            workspacePath={workspacePath}
+            changedFiles={changes?.files ?? []}
+            artifacts={visibleArtifacts}
+            requestedPath={previewTargetPath}
+            refreshKey={refreshKey}
+          />
         ) : tab === "artifacts" ? (
           artifact ? (
             <>
@@ -684,10 +741,32 @@ export function Inspector({
               <section className="artifact-preview">
                 <div className="section-heading">
                   <h3>{artifact.title}</h3>
-                  <CopyButton text={artifact.content} compact />
+                  <div className="artifact-heading-actions">
+                    {isHtmlArtifact(artifact) && (
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-pressed={artifactHtmlMode}
+                        title={artifactHtmlMode ? t.sourceMode : t.previewMode}
+                        aria-label={
+                          artifactHtmlMode ? t.sourceMode : t.previewMode
+                        }
+                        onClick={() => setArtifactHtmlMode((v) => !v)}
+                      >
+                        {artifactHtmlMode ? (
+                          <Code2 size={13} />
+                        ) : (
+                          <Eye size={13} />
+                        )}
+                      </button>
+                    )}
+                    <CopyButton text={artifact.content} compact />
+                  </div>
                 </div>
-                {artifact.kind === "code" &&
-                !/^(?:#{1,6}\s|\s*```)/m.test(artifact.content) ? (
+                {isHtmlArtifact(artifact) && artifactHtmlMode ? (
+                  <HtmlSandboxFrame html={artifact.content} />
+                ) : artifact.kind === "code" &&
+                  !/^(?:#{1,6}\s|\s*```)/m.test(artifact.content) ? (
                   <pre>
                     <code>{artifact.content}</code>
                   </pre>

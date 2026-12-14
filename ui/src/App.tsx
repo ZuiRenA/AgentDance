@@ -10,6 +10,7 @@ import {
   CornerDownRight,
   Crown,
   ExternalLink,
+  Eye,
   FolderPlus,
   Gauge,
   Languages,
@@ -69,6 +70,7 @@ import {
   Settings,
   WorkflowProgressCard,
 } from "./components";
+import { isPreviewablePath } from "./LivePreview";
 import {
   names,
   PresetIcon,
@@ -2486,6 +2488,10 @@ function Studio({
     Record<string, Record<number, number[]>>
   >({});
   const [inspector, setInspector] = useState(true);
+  const [previewRequest, setPreviewRequest] = useState<{
+    path: string;
+    seq: number;
+  } | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("agentdance:inspector-width"));
@@ -5311,6 +5317,7 @@ function Studio({
             }
             refreshKey={`${active?.updated_at ?? ""}:${active?.messages.length ?? 0}`}
             bootstrap={bootstrap}
+            previewRequest={previewRequest}
             onInsertReference={(text) => insertIntoComposer(text, false)}
             onStartResize={startInspectorResize}
             onResetWidth={resetInspectorWidth}
@@ -5390,6 +5397,26 @@ function Studio({
           )}
           {contextMenu.filePath && (
             <>
+              {isPreviewablePath(contextMenu.filePath) && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const targetPath = contextMenu.filePath!;
+                    setContextMenu(null);
+                    setInspector(true);
+                    setPreviewRequest((prev) => ({
+                      path: targetPath,
+                      seq: (prev?.seq ?? 0) + 1,
+                    }));
+                  }}
+                >
+                  <Eye size={13} />
+                  <span className="context-menu-label">
+                    {t.previewInSidePane}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"

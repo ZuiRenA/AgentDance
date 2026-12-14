@@ -191,6 +191,14 @@ export interface FileOpenWithInfo {
   all_apps: OpenWithApp[];
 }
 
+export interface PreviewFileData {
+  path: string;
+  name: string;
+  kind: "html" | "markdown";
+  content: string;
+  modified_ms: number;
+}
+
 export interface CliPreset {
   binary: string;
   args: string[];

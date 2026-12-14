@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { api, desktop } from "./api";
 import { parseChoicesJson } from "./choices";
+import { MermaidBlock } from "./MermaidBlock";
 import { names, ProviderMark } from "./ProviderMark";
 import {
   AlertCircle,
@@ -468,9 +469,12 @@ export function Markdown({
         }
         continue;
       }
+      const isMermaid = /^mermaid$/i.test(label);
       blocks.push(
         isDelegation ? (
           <DelegationBlock key={key} text={text} label={label} />
+        ) : isMermaid ? (
+          <MermaidBlock key={key} code={text} />
         ) : (
           <CodeBlock key={key} text={text} label={label || t.code} />
         ),

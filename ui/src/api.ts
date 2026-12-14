@@ -10,6 +10,7 @@ import type {
   DiscoveredSkill,
   FileOpenWithInfo,
   PipelineRun,
+  PreviewFileData,
   ProviderHealth,
   ProviderUsage,
   Session,
@@ -94,6 +95,11 @@ export const api = {
     invoke<WorkspaceChanges>("get_workspace_changes", { workspacePath }),
   listWorkspaceFiles: (workspacePath: string): Promise<string[]> =>
     invoke<string[]>("list_workspace_files", { workspacePath }),
+  readPreviewFile: (
+    target: string,
+    workspacePath?: string,
+  ): Promise<PreviewFileData> =>
+    invoke<PreviewFileData>("read_preview_file", { target, workspacePath }),
   listSkills: (workspacePath: string): Promise<DiscoveredSkill[]> =>
     invoke<DiscoveredSkill[]>("list_skills", { workspacePath }),
   getFileDiff: (workspacePath: string, relativePath: string): Promise<string> =>

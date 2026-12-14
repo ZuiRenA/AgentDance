@@ -646,6 +646,71 @@ pub(crate) async fn list_workspace_files(workspace_path: PathBuf) -> CommandResu
     .map_err(error_text)
 }
 
+#[derive(Serialize)]
+pub(crate) struct PreviewFileData {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub content: String,
+    pub modified_ms: u64,
+}
+
+#[tauri::command]
+pub(crate) async fn read_preview_file(
+    target: String,
+    workspace_path: Option<PathBuf>,
+) -> CommandResult<PreviewFileData> {
+    let path = resolve_local_path(&target, workspace_path.as_ref())?;
+    tauri::async_runtime::spawn_blocking(move || -> CommandResult<PreviewFileData> {
+        if !path.is_file() {
+            return Err(format!("Not a file: {}", path.display()));
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let kind = match ext.as_str() {
+            "html" | "htm" | "svg" => "html",
+            "md" | "markdown" | "mdx" => "markdown",
+            _ => {
+                return Err(format!(
+                    "Preview supports HTML and Markdown files (.html, .htm, .md), got .{ext}"
+                ))
+            }
+        };
+        let meta = std::fs::metadata(&path).map_err(error_text)?;
+        const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
+        if meta.len() > MAX_PREVIEW_BYTES {
+            return Err(format!(
+                "File too large to preview ({} bytes)",
+                meta.len()
+            ));
+        }
+        let content = std::fs::read_to_string(&path).map_err(error_text)?;
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("preview")
+            .to_owned();
+        Ok(PreviewFileData {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            kind: kind.to_owned(),
+            content,
+            modified_ms,
+        })
+    })
+    .await
+    .map_err(error_text)?
+}
+
 #[tauri::command]
 pub(crate) async fn list_skills(
     workspace_path: PathBuf,
