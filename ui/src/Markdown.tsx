@@ -213,11 +213,17 @@ function resolveRelativeFilePath(
 function isLocalFileLinkUrl(url: string): boolean {
   if (
     url.startsWith("file://") ||
-    url.startsWith("/") ||
     url.startsWith("./") ||
     url.startsWith("../")
   ) {
     return true;
+  }
+  if (url.startsWith("/")) {
+    return (
+      /^\/(?:Users|Volumes|Applications|Library|System|private|tmp|var|opt|etc|usr|bin|sbin|home|root|mnt|srv)\//.test(
+        url,
+      ) || /\.[a-z0-9]{1,8}(?:#[^\s]*)?(?::\d+(?:-\d+)?)?$/i.test(url)
+    );
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("#")) {
     return false;

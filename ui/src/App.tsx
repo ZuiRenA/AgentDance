@@ -1105,15 +1105,27 @@ function readAttachment(file: File): Promise<string> {
   });
 }
 
+const OS_ABS_PATH_ROOT_RE =
+  /^\/(?:Users|Volumes|Applications|Library|System|private|tmp|var|opt|etc|usr|bin|sbin|home|root|mnt|srv)\//;
+const FILE_EXT_SUFFIX_RE =
+  /\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?$/;
+
 function extractLikelyFilePath(raw: string): string | null {
   const cleaned = raw
     .trim()
     .replace(/^['"`(（\[]+|['"`.,;:)）\]]+$/g, "")
     .trim();
   if (!cleaned || cleaned.length > 512 || /[\r\n]/.test(cleaned)) return null;
-  if (/^https?:\/\/|^codex:\/\//i.test(cleaned)) return null;
+  if (/^https?:\/\/|^codex:\/\/|^agentdance:\/\//i.test(cleaned)) return null;
   if (cleaned.startsWith("file://") || cleaned.startsWith("~/")) return cleaned;
-  if (cleaned.startsWith("/") && cleaned.length > 2) return cleaned;
+  if (cleaned.startsWith("/")) {
+    // Reject HTTP/REST routes like `/api/operations/client/workbenches`:
+    // require either a real OS root prefix or a file extension.
+    if (cleaned.startsWith("//") || cleaned.length <= 2) return null;
+    if (OS_ABS_PATH_ROOT_RE.test(cleaned)) return cleaned;
+    if (!/\s/.test(cleaned) && FILE_EXT_SUFFIX_RE.test(cleaned)) return cleaned;
+    return null;
+  }
   if (/\s/.test(cleaned)) return null;
   if (
     cleaned.startsWith("./") ||
@@ -1121,7 +1133,8 @@ function extractLikelyFilePath(raw: string): string | null {
     (/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.@-]+)+(?::\d+(?:-\d+)?)?(?:#L\d+(?:-L?\d+)?)?$/.test(
       cleaned,
     ) &&
-      !cleaned.startsWith("//"))
+      !cleaned.startsWith("//") &&
+      FILE_EXT_SUFFIX_RE.test(cleaned))
   ) {
     return cleaned;
   }
@@ -5227,6 +5240,9 @@ function Studio({
                       .catch((error) => setError(explain(error)));
                     return;
                   }
+                  // Never hijack Cmd/Ctrl clicks while the user has an active text selection
+                  // (e.g. selecting `/api/...` text to copy with Cmd+C).
+                  if (window.getSelection()?.toString().trim()) return;
                   const codeEl = target.closest<HTMLElement>("code");
                   const codePath = codeEl?.textContent
                     ? extractLikelyFilePath(codeEl.textContent)
@@ -5235,17 +5251,9 @@ function Studio({
                     event.preventDefault();
                     void api
                       .revealInFolder(codePath, active?.workspace_path)
-                      .catch((error) => setError(explain(error)));
-                    return;
-                  }
-                  const selPath = extractLikelyFilePath(
-                    window.getSelection()?.toString() ?? "",
-                  );
-                  if (selPath) {
-                    event.preventDefault();
-                    void api
-                      .revealInFolder(selPath, active?.workspace_path)
-                      .catch((error) => setError(explain(error)));
+                      .catch(() => {
+                        /* Ignore non-existent heuristic paths inside inline code. */
+                      });
                   }
                 }}
                 onContextMenu={(event) => {
