@@ -1,6 +1,8 @@
 import { useTranslations } from "./i18n";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
+
+export const WorkspacePathContext = createContext<string | undefined>(undefined);
 import { api, desktop } from "./api";
 import { parseChoicesJson } from "./choices";
 import { MermaidBlock } from "./MermaidBlock";
@@ -183,18 +185,59 @@ function ThreadPill({
   );
 }
 
-function inline(text: string, depth = 0): ReactNode {
+function resolveRelativeFilePath(
+  rawPath: string,
+  workspacePath?: string,
+): string {
+  if (rawPath.startsWith("/") || !workspacePath) return rawPath;
+  const baseParts = workspacePath.replace(/\/+$/, "").split("/").filter(Boolean);
+  const relParts = rawPath.split("/");
+  const stack = [...baseParts];
+  for (const part of relParts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return "/" + stack.join("/");
+}
+
+function isLocalFileLinkUrl(url: string): boolean {
+  if (
+    url.startsWith("file://") ||
+    url.startsWith("/") ||
+    url.startsWith("./") ||
+    url.startsWith("../")
+  ) {
+    return true;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("#")) {
+    return false;
+  }
+  // Relative workspace file path like `docs/spec.md#L10` or `src/App.tsx:42`
+  return (
+    url.includes("/") ||
+    /\.[a-z0-9]{1,8}(?:#[^\s]*)?(?::\d+(?:-\d+)?)?$/i.test(url)
+  );
+}
+
+function inline(
+  text: string,
+  workspacePath?: string,
+  depth = 0,
+): ReactNode {
   return text
     .split(
-      /(`[^`]+`|\[[^\]]+\]\((?:agentdance:\/\/session\/|codex:\/\/threads\/|file:\/\/|https?:\/\/|\/)[^\n)]+?\)|\*\*(?:(?!\*\*).)+\*\*)/g,
+      /(\[[^\]]+\]\([^)\n]+?\)|`[^`]+`|\*\*(?:(?!\*\*).)+\*\*|~~(?:(?!~~).)+~~|\*(?!\s)(?:(?!\*).)+(?<!\s)\*)/g,
     )
     .map((part, key) => {
-      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-        return <code key={key}>{part.slice(1, -1)}</code>;
-      }
+      if (!part) return null;
       const link = part.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (link) {
-        const [, rawLabel, url] = link;
+        const [, rawLabel, rawUrl] = link;
+        const url = rawUrl.trim();
         const label = rawLabel.replace(/^`([^`]+)`$/, "$1");
         if (url.startsWith("agentdance://session/")) {
           const sessionId = url.slice("agentdance://session/".length).trim();
@@ -223,7 +266,7 @@ function inline(text: string, depth = 0): ReactNode {
         }
         if (url.startsWith("codex:") && url.match(codexThread)?.[0] !== url)
           return <Fragment key={key}>{part}</Fragment>;
-        if (url.startsWith("file://") || url.startsWith("/")) {
+        if (isLocalFileLinkUrl(url)) {
           const hashFragment = url.match(/#L(\d+)(?:-L?(\d+))?$/);
           const colonFragment = hashFragment
             ? null
@@ -239,30 +282,38 @@ function inline(text: string, depth = 0): ReactNode {
           } catch {
             /* Keep malformed paths readable. */
           }
-          const normalizedFileUrl = url.startsWith("/")
-            ? `file://${encodeURI(rawPath).replace(/#/g, "%23")}${hashFragment?.[0] ?? ""}`
+          const resolvedPath = resolveRelativeFilePath(
+            decodedPath,
+            workspacePath,
+          );
+          const normalizedFileUrl = resolvedPath.startsWith("/")
+            ? `file://${encodeURI(resolvedPath).replace(/#/g, "%23")}${hashFragment?.[0] ?? ""}`
             : colonFragment
-              ? `file://${rawPath}`
+              ? `file://${resolvedPath}`
               : url;
+          // Avoid duplicate line suffix if label already ends with `#L78` or `:78`.
+          const displayLabel = fragment
+            ? label.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, "") || label
+            : label;
           return (
             <button
               key={key}
               type="button"
               className="md-file-link"
-              data-file-path={decodedPath}
-              title={decodedPath}
+              data-file-path={resolvedPath}
+              title={resolvedPath}
               onClick={(event) => {
                 if (event.metaKey || event.ctrlKey) {
                   event.preventDefault();
                   event.stopPropagation();
-                  void api.revealInFolder(decodedPath);
+                  void api.revealInFolder(resolvedPath, workspacePath);
                   return;
                 }
                 void api.openExternalLink(normalizedFileUrl);
               }}
             >
               <FileCode2 size={13} />
-              <span>{label}</span>
+              <span>{displayLabel}</span>
               {fragment && (
                 <small>
                   :{fragment[1]}
@@ -287,12 +338,31 @@ function inline(text: string, depth = 0): ReactNode {
           </a>
         );
       }
+      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+        return <code key={key}>{part.slice(1, -1)}</code>;
+      }
       if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
         const inner = part.slice(2, -2);
         return (
           <strong key={key}>
-            {depth < 4 ? inline(inner, depth + 1) : inner}
+            {depth < 4 ? inline(inner, workspacePath, depth + 1) : inner}
           </strong>
+        );
+      }
+      if (part.startsWith("~~") && part.endsWith("~~") && part.length > 4) {
+        const inner = part.slice(2, -2);
+        return (
+          <del key={key}>
+            {depth < 4 ? inline(inner, workspacePath, depth + 1) : inner}
+          </del>
+        );
+      }
+      if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+        const inner = part.slice(1, -1);
+        return (
+          <em key={key}>
+            {depth < 4 ? inline(inner, workspacePath, depth + 1) : inner}
+          </em>
         );
       }
       return <Fragment key={key}>{part}</Fragment>;
@@ -301,7 +371,9 @@ function inline(text: string, depth = 0): ReactNode {
 
 const fence = /^\s*```\s*([^`]*)$/;
 const heading = /^\s*(#{1,6})\s+(.+)/;
-const list = /^\s*([-+*]|\d+\.)\s+(.+)/;
+const hrRule = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
+const blockquoteLine = /^\s*>\s?(.*)$/;
+const list = /^(\s*)([-+*]|\d+\.)\s+(.+)/;
 const tableSeparator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
 function splitTableRow(row: string): string[] {
@@ -445,11 +517,15 @@ function DelegationBlock({ text, label }: { text: string; label: string }) {
 export function Markdown({
   content,
   allowDelegation = true,
+  workspacePath: explicitWorkspacePath,
 }: {
   content: string;
   allowDelegation?: boolean;
+  workspacePath?: string;
 }) {
   const t = useTranslations();
+  const contextWorkspacePath = useContext(WorkspacePathContext);
+  const workspacePath = explicitWorkspacePath ?? contextWorkspacePath;
   const lines = content.split(/\r?\n/);
   const blocks = [];
 
@@ -508,31 +584,88 @@ export function Markdown({
       continue;
     }
 
+    if (hrRule.test(line)) {
+      blocks.push(<hr className="md-hr" key={key} />);
+      continue;
+    }
+
+    const quoteMatch = line.match(blockquoteLine);
+    if (quoteMatch) {
+      const quoteLines = [quoteMatch[1]];
+      while (index < lines.length) {
+        const nextQuote = lines[index].match(blockquoteLine);
+        if (!nextQuote) break;
+        quoteLines.push(nextQuote[1]);
+        index++;
+      }
+      blocks.push(
+        <blockquote className="md-quote" key={key}>
+          <Markdown
+            content={quoteLines.join("\n")}
+            allowDelegation={false}
+            workspacePath={workspacePath}
+          />
+        </blockquote>,
+      );
+      continue;
+    }
+
     const title = line.match(heading);
     if (title) {
       const Tag = (["h1", "h2", "h3", "h4", "h5", "h6"] as const)[
         title[1].length - 1
       ];
-      blocks.push(<Tag key={key}>{inline(title[2])}</Tag>);
+      blocks.push(<Tag key={key}>{inline(title[2], workspacePath)}</Tag>);
       continue;
     }
 
     const item = line.match(list);
     if (item) {
-      const ordered = item[1].endsWith(".");
+      const ordered = item[2].endsWith(".");
       const Tag = ordered ? "ol" : "ul";
-      const items = [item[2]];
+      const baseIndent = item[1].length;
+      const items: Array<{ text: string; indent: number }> = [
+        { text: item[3], indent: 0 },
+      ];
       while (index < lines.length) {
         const next = lines[index].match(list);
-        if (!next || next[1].endsWith(".") !== ordered) break;
-        items.push(next[2]);
+        if (!next || next[2].endsWith(".") !== ordered) break;
+        const level = Math.max(0, Math.min(3, Math.floor((next[1].length - baseIndent) / 2)));
+        items.push({ text: next[3], indent: level });
         index++;
       }
       blocks.push(
-        <Tag key={key} start={ordered ? parseInt(item[1], 10) : undefined}>
-          {items.map((value, i) => (
-            <li key={i}>{inline(value)}</li>
-          ))}
+        <Tag key={key} start={ordered ? parseInt(item[2], 10) : undefined}>
+          {items.map((entry, i) => {
+            const task = !ordered
+              ? entry.text.match(/^\[([ xX])\]\s+(.+)$/)
+              : null;
+            return (
+              <li
+                key={i}
+                className={task ? "md-task-item" : undefined}
+                style={
+                  entry.indent > 0
+                    ? { marginLeft: `${entry.indent * 16}px` }
+                    : undefined
+                }
+              >
+                {task ? (
+                  <>
+                    <input
+                      type="checkbox"
+                      className="md-task-checkbox"
+                      checked={task[1].toLowerCase() === "x"}
+                      readOnly
+                    />
+                    <span>{inline(task[2], workspacePath)}</span>
+                  </>
+                ) : (
+                  inline(entry.text, workspacePath)
+                )}
+              </li>
+            );
+          })}
         </Tag>,
       );
       continue;
@@ -547,7 +680,8 @@ export function Markdown({
         lines[index].trim() &&
         lines[index].includes("|") &&
         !fence.test(lines[index]) &&
-        !heading.test(lines[index])
+        !heading.test(lines[index]) &&
+        !hrRule.test(lines[index])
       ) {
         rows.push(splitTableRow(lines[index++]));
       }
@@ -563,7 +697,7 @@ export function Markdown({
               <tr>
                 {Array.from({ length: cols }, (_, c) => (
                   <th key={c} style={{ textAlign: alignments[c] }}>
-                    {inline(headers[c] ?? "")}
+                    {inline(headers[c] ?? "", workspacePath)}
                   </th>
                 ))}
               </tr>
@@ -574,7 +708,7 @@ export function Markdown({
                   <tr key={r}>
                     {Array.from({ length: cols }, (_, c) => (
                       <td key={c} style={{ textAlign: alignments[c] }}>
-                        {inline(row[c] ?? "")}
+                        {inline(row[c] ?? "", workspacePath)}
                       </td>
                     ))}
                   </tr>
@@ -593,12 +727,14 @@ export function Markdown({
       lines[index].trim() &&
       !fence.test(lines[index]) &&
       !heading.test(lines[index]) &&
+      !hrRule.test(lines[index]) &&
+      !blockquoteLine.test(lines[index]) &&
       !list.test(lines[index]) &&
       !isTableStart(lines, index)
     ) {
       paragraph.push(lines[index++]);
     }
-    blocks.push(<p key={key}>{inline(paragraph.join("\n"))}</p>);
+    blocks.push(<p key={key}>{inline(paragraph.join("\n"), workspacePath)}</p>);
   }
   return <div className="markdown">{blocks}</div>;
 }

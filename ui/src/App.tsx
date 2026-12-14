@@ -87,6 +87,7 @@ import {
   copyTextToClipboard,
   Markdown,
   readTextFromClipboard,
+  WorkspacePathContext,
 } from "./Markdown";
 import { providerKinds } from "./types";
 import type {
@@ -4479,10 +4480,15 @@ function Studio({
   }, []);
 
   return (
-    <div
-      className="app"
-      data-antigravity={bootstrap?.config.providers.gemini?.binary === "agy"}
+    <WorkspacePathContext.Provider
+      value={
+        active?.workspace_path ?? project?.path ?? config?.default_workspace
+      }
     >
+      <div
+        className="app"
+        data-antigravity={bootstrap?.config.providers.gemini?.binary === "agy"}
+      >
       <header ref={titlebarRef} className="titlebar" data-tauri-drag-region>
         <span className="brand" data-tauri-drag-region>
           <GitFork size={16} /> AgentDance
@@ -6407,6 +6413,7 @@ function Studio({
           save={saveConfig}
         />
       )}
-    </div>
+      </div>
+    </WorkspacePathContext.Provider>
   );
 }
