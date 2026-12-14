@@ -568,6 +568,17 @@ pub(crate) async fn list_workspace_files(workspace_path: PathBuf) -> CommandResu
 }
 
 #[tauri::command]
+pub(crate) async fn list_skills(
+    workspace_path: PathBuf,
+) -> CommandResult<Vec<agentdance_core::discovery::DiscoveredSkill>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        agentdance_core::discovery::discover_skills(&workspace_path)
+    })
+    .await
+    .map_err(error_text)
+}
+
+#[tauri::command]
 pub(crate) async fn get_file_diff(
     workspace_path: PathBuf,
     relative_path: String,

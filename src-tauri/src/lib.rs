@@ -54,6 +54,7 @@ pub fn run() {
             commands::compact_session,
             commands::get_workspace_changes,
             commands::list_workspace_files,
+            commands::list_skills,
             commands::get_file_diff,
             commands::save_attachment,
             commands::pick_attachment_files,

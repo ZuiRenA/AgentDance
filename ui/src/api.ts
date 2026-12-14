@@ -7,6 +7,7 @@ import type {
   Attachment,
   PendingAttachment,
   Bootstrap,
+  DiscoveredSkill,
   PipelineRun,
   ProviderHealth,
   ProviderUsage,
@@ -73,6 +74,8 @@ export const api = {
     invoke<WorkspaceChanges>("get_workspace_changes", { workspacePath }),
   listWorkspaceFiles: (workspacePath: string): Promise<string[]> =>
     invoke<string[]>("list_workspace_files", { workspacePath }),
+  listSkills: (workspacePath: string): Promise<DiscoveredSkill[]> =>
+    invoke<DiscoveredSkill[]>("list_skills", { workspacePath }),
   getFileDiff: (workspacePath: string, relativePath: string): Promise<string> =>
     invoke<string>("get_file_diff", { workspacePath, relativePath }),
   postBoardMessage: (

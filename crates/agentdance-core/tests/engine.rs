@@ -3888,3 +3888,119 @@ fn parse_mentions_ignores_file_paths_starting_with_provider_names() {
         vec![Gemini]
     );
 }
+
+#[test]
+fn discover_skills_merges_gemini_and_codex_roots_and_parses_frontmatter() {
+    use agentdance_core::discovery::discover_skills_at;
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("ws");
+
+    fs::create_dir_all(workspace.join(".agents/skills/local-helper")).unwrap();
+    fs::write(
+        workspace.join(".agents/skills/local-helper/SKILL.md"),
+        "---\nname: local-helper\ndescription: Workspace helper skill\n---\n# Local\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(home.join(".agents/skills/shared-skill")).unwrap();
+    fs::write(
+        home.join(".agents/skills/shared-skill/SKILL.md"),
+        "---\nname: shared-skill\ndescription: >\n  Line one\n  Line two\n---\n# Shared\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(home.join(".codex/skills/codex-only")).unwrap();
+    fs::write(
+        home.join(".codex/skills/codex-only/SKILL.md"),
+        "---\nname: codex-only\ndescription: \"Codex dedicated\"\n---\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(home.join(".gemini/antigravity/builtin/skills/agy-builtin")).unwrap();
+    fs::write(
+        home.join(".gemini/antigravity/builtin/skills/agy-builtin/SKILL.md"),
+        "---\nname: agy-builtin\ndescription: Built-in AGY guide\n---\n",
+    )
+    .unwrap();
+
+    let skills = discover_skills_at(&home, &workspace);
+    assert_eq!(skills.len(), 4);
+    assert_eq!(skills[0].name, "local-helper");
+    assert_eq!(skills[0].scope, "workspace");
+    assert_eq!(skills[0].providers, vec![Gemini, Codex]);
+
+    let shared = skills.iter().find(|s| s.name == "shared-skill").unwrap();
+    assert_eq!(shared.description, "Line one Line two");
+    assert_eq!(shared.providers, vec![Gemini, Codex]);
+
+    let codex_only = skills.iter().find(|s| s.name == "codex-only").unwrap();
+    assert_eq!(codex_only.description, "Codex dedicated");
+    assert_eq!(codex_only.providers, vec![Codex]);
+
+    let builtin = skills.iter().find(|s| s.name == "agy-builtin").unwrap();
+    assert_eq!(builtin.scope, "builtin");
+    assert_eq!(builtin.providers, vec![Gemini]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slash_skill_invocations_inject_skill_path_and_add_dir() {
+    use agentdance_core::board::parse_skill_invocations;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    assert_eq!(
+        parse_skill_invocations("/skill:kuikly-ui /skill:prompt-refiner 请优化"),
+        vec!["kuikly-ui".to_owned(), "prompt-refiner".to_owned()]
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let skill_dir = workspace.join(".codex/skills/my-custom-skill");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: my-custom-skill\ndescription: Custom workflow\n---\n",
+    )
+    .unwrap();
+
+    let args_file = temp.path().join("agy.args");
+    let agy = temp.path().join("agy");
+    fs::write(
+        &agy,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+printf '%s\n' '{{"event":"init","conversation_id":"skill-conv"}}'
+printf '%s\n' '{{"event":"result","result":{{"status":"SUCCESS","response":"Used skill"}}}}'
+"#,
+            args_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Gemini);
+    let g = config.providers.get_mut(&Gemini).unwrap();
+    g.enabled = true;
+    g.binary = agy.display().to_string();
+    g.args = vec!["-p".into(), "{prompt}".into()];
+    config.providers.get_mut(&Codex).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine.create_session("skill-test", workspace).unwrap();
+    let replies = engine
+        .post_message(&session.id, "/skill:my-custom-skill implement feature")
+        .await
+        .unwrap();
+    assert_eq!(replies[0].content, "Used skill");
+    let recorded = fs::read_to_string(&args_file).unwrap();
+    assert!(
+        recorded.contains("my-custom-skill ($my-custom-skill):") && recorded.contains("SKILL.md"),
+        "expected prompt to include resolved SKILL.md instruction, got:\n{recorded}"
+    );
+}

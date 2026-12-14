@@ -1,8 +1,12 @@
 //! Read-only desktop project discovery and workspace mapping.
-use crate::config::{AppConfig, ProjectWorkspace};
+use crate::{
+    config::{AppConfig, ProjectWorkspace},
+    models::ProviderKind,
+};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -642,4 +646,194 @@ pub fn parse_agy_models_output(stdout: &str) -> Vec<ModelOption> {
         }
     }
     models
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredSkill {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+    pub providers: Vec<ProviderKind>,
+    pub scope: String,
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+pub(crate) fn parse_skill_frontmatter(content: &str, fallback_name: &str) -> (String, String) {
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut lines = content.lines();
+    if lines.next().is_some_and(|line| line.trim() == "---") {
+        let mut active_multiline: Option<String> = None;
+        let mut multiline_parts: Vec<String> = Vec::new();
+        for line in lines {
+            if line.trim() == "---" {
+                break;
+            }
+            if let Some(ref field) = active_multiline {
+                if line.starts_with(' ') || line.starts_with('\t') || line.trim().is_empty() {
+                    let piece = line.trim();
+                    if !piece.is_empty() {
+                        multiline_parts.push(piece.to_owned());
+                    }
+                    continue;
+                }
+                if field == "description" && !multiline_parts.is_empty() {
+                    description = Some(multiline_parts.join(" "));
+                }
+                active_multiline = None;
+                multiline_parts.clear();
+            }
+            let Some((key, val)) = line.split_once(':') else {
+                continue;
+            };
+            let key = key.trim().to_ascii_lowercase();
+            let val = val.trim();
+            if key == "name" && !val.is_empty() {
+                name = Some(unquote_yaml_scalar(val));
+            } else if key == "description" {
+                if matches!(val, ">" | "|" | ">-" | "|-") {
+                    active_multiline = Some("description".into());
+                    multiline_parts.clear();
+                } else if !val.is_empty() {
+                    description = Some(unquote_yaml_scalar(val));
+                }
+            }
+        }
+        if active_multiline.as_deref() == Some("description") && !multiline_parts.is_empty() {
+            description = Some(multiline_parts.join(" "));
+        }
+    }
+    let final_name = name
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback_name.to_owned());
+    let final_desc = description.unwrap_or_default();
+    (final_name, final_desc)
+}
+
+fn scan_skill_root(
+    root: &Path,
+    providers: &[ProviderKind],
+    scope: &str,
+    skills: &mut HashMap<String, DiscoveredSkill>,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for entry_path in dirs {
+        let Some(dir_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if dir_name.starts_with('.') {
+            continue;
+        }
+        let skill_md = entry_path.join("SKILL.md");
+        if !skill_md.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&skill_md) else {
+            continue;
+        };
+        let (name, description) = parse_skill_frontmatter(&raw, dir_name);
+        let key = name.to_ascii_lowercase();
+        let resolved_path = std::fs::canonicalize(&skill_md).unwrap_or(skill_md);
+        if let Some(existing) = skills.get_mut(&key) {
+            for &provider in providers {
+                if !existing.providers.contains(&provider) {
+                    existing.providers.push(provider);
+                }
+            }
+            if existing.description.is_empty() && !description.is_empty() {
+                existing.description = description;
+            }
+        } else {
+            skills.insert(
+                key,
+                DiscoveredSkill {
+                    name,
+                    description,
+                    path: resolved_path,
+                    providers: providers.to_vec(),
+                    scope: scope.to_owned(),
+                },
+            );
+        }
+    }
+}
+
+pub fn discover_skills(workspace: &Path) -> Vec<DiscoveredSkill> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    discover_skills_at(&home, workspace)
+}
+
+pub fn discover_skills_at(home: &Path, workspace: &Path) -> Vec<DiscoveredSkill> {
+    let mut map: HashMap<String, DiscoveredSkill> = HashMap::new();
+    let both = [ProviderKind::Gemini, ProviderKind::Codex];
+    let gemini_only = [ProviderKind::Gemini];
+    let codex_only = [ProviderKind::Codex];
+
+    // Highest priority: workspace-local skills
+    if workspace.is_dir() {
+        scan_skill_root(&workspace.join(".agents/skills"), &both, "workspace", &mut map);
+        scan_skill_root(&workspace.join(".gemini/skills"), &gemini_only, "workspace", &mut map);
+        scan_skill_root(&workspace.join(".codex/skills"), &codex_only, "workspace", &mut map);
+    }
+
+    // User global skills
+    if !home.as_os_str().is_empty() {
+        scan_skill_root(&home.join(".agents/skills"), &both, "global", &mut map);
+        scan_skill_root(&home.join(".codex/skills"), &codex_only, "global", &mut map);
+        scan_skill_root(&home.join(".codex/skills/.system"), &codex_only, "builtin", &mut map);
+        scan_skill_root(&home.join(".gemini/skills"), &gemini_only, "global", &mut map);
+        scan_skill_root(
+            &home.join(".gemini/antigravity/skills"),
+            &gemini_only,
+            "global",
+            &mut map,
+        );
+        scan_skill_root(
+            &home.join(".gemini/antigravity-cli/skills"),
+            &gemini_only,
+            "global",
+            &mut map,
+        );
+        scan_skill_root(
+            &home.join(".gemini/antigravity/builtin/skills"),
+            &gemini_only,
+            "builtin",
+            &mut map,
+        );
+        scan_skill_root(
+            &home.join(".gemini/antigravity-cli/builtin/skills"),
+            &gemini_only,
+            "builtin",
+            &mut map,
+        );
+    }
+
+    let mut list: Vec<DiscoveredSkill> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        let rank = |scope: &str| match scope {
+            "workspace" => 0,
+            "global" => 1,
+            _ => 2,
+        };
+        rank(&a.scope)
+            .cmp(&rank(&b.scope))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    list
 }

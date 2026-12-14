@@ -304,7 +304,11 @@ impl ProviderRegistry {
                     == crate::discovery::normalized_path(&req.cwd)
             }) {
                 req.agy_project_id = workspace.agy_project_id.clone();
-                req.extra_dirs = workspace.extra_dirs.clone();
+                for dir in &workspace.extra_dirs {
+                    if !req.extra_dirs.contains(dir) {
+                        req.extra_dirs.push(dir.clone());
+                    }
+                }
             }
             let config = settings
                 .providers

@@ -24,6 +24,7 @@ import {
   Image as ImageIcon,
   ListEnd,
   Mic,
+  Minimize2,
   MoreHorizontal,
   Quote,
   Terminal,
@@ -82,7 +83,9 @@ import {
 import { providerKinds } from "./types";
 import type {
   AppConfig,
+  AutoCompactConfig,
   ChoiceQuestion,
+  DiscoveredSkill,
   PermissionMode,
   ProviderModelCatalog,
   ProviderUsage,
@@ -1130,6 +1133,310 @@ function PermissionPicker({
 
 const USAGE_CACHE_TTL_MS = 60_000;
 const WORKSPACE_FILES_TTL_MS = 15_000;
+const SKILLS_CACHE_TTL_MS = 30_000;
+
+type SlashCandidate =
+  | { kind: "compact"; key: string; command: string; label: string; description: string }
+  | { kind: "skill_prefix"; key: string; command: string; label: string; description: string }
+  | { kind: "skill"; key: string; skill: DiscoveredSkill };
+
+function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) ||
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjk++;
+    } else {
+      other++;
+    }
+  }
+  return Math.round(cjk * 1.2 + other / 4);
+}
+
+function formatCompactCount(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function ContextRingPicker({
+  session,
+  autoCompact,
+  running,
+  onCompact,
+}: {
+  session: Session | null;
+  autoCompact?: AutoCompactConfig;
+  running: boolean;
+  onCompact: () => void;
+}) {
+  const t = useTranslations();
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const metrics = useMemo(() => {
+    const charThreshold = autoCompact?.char_threshold ?? 30_000;
+    const msgThreshold = autoCompact?.message_threshold ?? 20;
+    if (!session) {
+      return {
+        pct: 0,
+        ratio: 0,
+        uncompactedChars: 0,
+        uncompactedMsgs: 0,
+        compactedCount: 0,
+        summaryChars: 0,
+        estTokens: 0,
+        charThreshold,
+        msgThreshold,
+        canCompact: false,
+      };
+    }
+    const compactedCount = Math.min(
+      session.compacted_message_count ?? 0,
+      session.messages.length,
+    );
+    const uncompacted = session.messages
+      .slice(compactedCount)
+      .filter((m) => m.author !== "system");
+    let uncompactedChars = 0;
+    let estTokens = estimateTextTokens(session.summary ?? "");
+    for (const msg of uncompacted) {
+      uncompactedChars += msg.content.length;
+      estTokens += estimateTextTokens(msg.content);
+    }
+    const summaryChars = session.summary?.length ?? 0;
+    const charRatio = charThreshold > 0 ? uncompactedChars / charThreshold : 0;
+    const msgRatio = msgThreshold > 0 ? uncompacted.length / msgThreshold : 0;
+    const ratio = Math.min(1, Math.max(charRatio, msgRatio));
+    const canCompact =
+      session.messages.length > 0 ||
+      Object.keys(session.provider_threads ?? {}).length > 0;
+    return {
+      pct: Math.round(ratio * 100),
+      ratio,
+      uncompactedChars,
+      uncompactedMsgs: uncompacted.length,
+      compactedCount,
+      summaryChars,
+      estTokens,
+      charThreshold,
+      msgThreshold,
+      canCompact,
+    };
+  }, [session, autoCompact]);
+
+  const tone =
+    metrics.pct >= 85 ? "low" : metrics.pct >= 60 ? "mid" : "ok";
+  const radius = 6.2;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset =
+    circumference * (1 - Math.max(metrics.ratio > 0 ? 0.04 : 0, metrics.ratio));
+  const charPct =
+    metrics.charThreshold > 0
+      ? Math.min(100, (metrics.uncompactedChars / metrics.charThreshold) * 100)
+      : 0;
+  const msgPct =
+    metrics.msgThreshold > 0
+      ? Math.min(100, (metrics.uncompactedMsgs / metrics.msgThreshold) * 100)
+      : 0;
+
+  const tooltip = `${t.contextTitle} ${metrics.pct}% · ${t.contextTokensEst.replace(
+    "{n}",
+    formatCompactCount(metrics.estTokens),
+  )} · ${metrics.uncompactedMsgs}/${metrics.msgThreshold}`;
+
+  return (
+    <div className="context-picker" ref={root}>
+      <button
+        type="button"
+        className={`attach-button context-trigger tone-${tone}${open ? " active" : ""}`}
+        disabled={!session}
+        aria-expanded={open}
+        aria-label={tooltip}
+        title={tooltip}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <svg
+          className="context-ring-svg"
+          width="16"
+          height="16"
+          viewBox="0 0 16 16"
+          aria-hidden="true"
+        >
+          <circle
+            className="context-ring-track"
+            cx="8"
+            cy="8"
+            r={radius}
+            fill="none"
+            strokeWidth="2"
+          />
+          <circle
+            className={`context-ring-arc tone-${tone}`}
+            cx="8"
+            cy="8"
+            r={radius}
+            fill="none"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray={circumference}
+            strokeDashoffset={dashOffset}
+            transform="rotate(-90 8 8)"
+          />
+        </svg>
+      </button>
+      {open && session && (
+        <div
+          className="context-popover"
+          role="dialog"
+          aria-label={t.contextTitle}
+        >
+          <div className="context-popover-head">
+            <span className="context-popover-title">
+              <strong>{t.contextTitle}</strong>
+              <span className="context-tokens-pill">
+                {t.contextTokensEst.replace(
+                  "{n}",
+                  formatCompactCount(metrics.estTokens),
+                )}
+              </span>
+            </span>
+            <span className={`context-pct-badge tone-${tone}`}>
+              {metrics.pct}%
+            </span>
+          </div>
+          <div className="context-metrics">
+            <div className="context-metric-row">
+              <div className="context-metric-labels">
+                <span>{t.contextChars}</span>
+                <span className="context-metric-val">
+                  {formatCompactCount(metrics.uncompactedChars)} /{" "}
+                  {formatCompactCount(metrics.charThreshold)}
+                </span>
+              </div>
+              <span className="usage-bar-track" aria-hidden="true">
+                <span
+                  className={`context-bar-fill tone-${tone}`}
+                  style={{ width: `${charPct}%` }}
+                />
+              </span>
+            </div>
+            <div className="context-metric-row">
+              <div className="context-metric-labels">
+                <span>{t.contextMessages}</span>
+                <span className="context-metric-val">
+                  {metrics.uncompactedMsgs} / {metrics.msgThreshold}
+                </span>
+              </div>
+              <span className="usage-bar-track" aria-hidden="true">
+                <span
+                  className={`context-bar-fill tone-${tone}`}
+                  style={{ width: `${msgPct}%` }}
+                />
+              </span>
+            </div>
+          </div>
+          {(metrics.compactedCount > 0 || metrics.summaryChars > 0) && (
+            <div className="context-compacted-meta">
+              {metrics.compactedCount > 0 && (
+                <span>
+                  {t.contextCompactedCount.replace(
+                    "{n}",
+                    String(metrics.compactedCount),
+                  )}
+                </span>
+              )}
+              {metrics.summaryChars > 0 && (
+                <span>
+                  {t.contextSummaryChars.replace(
+                    "{n}",
+                    formatCompactCount(metrics.summaryChars),
+                  )}
+                </span>
+              )}
+            </div>
+          )}
+          <button
+            type="button"
+            className="context-compact-btn"
+            disabled={running || !metrics.canCompact}
+            onClick={() => {
+              setOpen(false);
+              onCompact();
+            }}
+          >
+            <Minimize2 size={13} />
+            <span>{running ? t.contextRunning : t.contextCompactNow}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function rankSkills(
+  skills: DiscoveredSkill[],
+  rawQuery: string,
+  limit = 16,
+): DiscoveredSkill[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return skills.slice(0, limit);
+  const scored: Array<{ skill: DiscoveredSkill; score: number }> = [];
+  for (const skill of skills) {
+    const name = skill.name.toLowerCase();
+    const desc = skill.description.toLowerCase();
+    let score: number | null = null;
+    if (name === query) {
+      score = 1200;
+    } else if (name.startsWith(query)) {
+      score = 950 - name.length * 0.5;
+    } else {
+      const idx = name.indexOf(query);
+      if (idx >= 0) {
+        score = 700 - idx * 2 - name.length * 0.2;
+      } else {
+        const fuzzy = fuzzySubsequenceScore(name, query);
+        if (fuzzy !== null) {
+          score = 400 + fuzzy;
+        } else if (desc.includes(query)) {
+          score = 220;
+        }
+      }
+    }
+    if (score !== null) {
+      scored.push({ skill, score });
+    }
+  }
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.skill.name.toLowerCase().localeCompare(b.skill.name.toLowerCase()),
+  );
+  return scored.slice(0, limit).map((item) => item.skill);
+}
 
 type MentionCandidate =
   | { kind: "agent"; key: string; tag: Provider | "all"; label: string }
@@ -1721,16 +2028,19 @@ function WorkflowPicker({
 function ChoiceQuestionPanel({
   questions,
   interactive,
+  selected,
+  onChangeSelected,
   onInsert,
   onSubmit,
 }: {
   questions: ChoiceQuestion[];
   interactive: boolean;
+  selected: Record<number, number[]>;
+  onChangeSelected: (next: Record<number, number[]>) => void;
   onInsert: (text: string, quote?: boolean) => void;
   onSubmit: (text: string) => void;
 }) {
   const t = useTranslations();
-  const [selected, setSelected] = useState<Record<number, number[]>>({});
 
   if (!questions.length) return null;
 
@@ -1738,15 +2048,17 @@ function ChoiceQuestionPanel({
     questions.length === 1 && !questions[0].multi_select;
 
   function toggleOption(qIdx: number, optIdx: number, multi: boolean) {
-    setSelected((prev) => {
-      const current = prev[qIdx] ?? [];
-      if (multi) {
-        const next = current.includes(optIdx)
-          ? current.filter((i) => i !== optIdx)
-          : [...current, optIdx].sort((a, b) => a - b);
-        return { ...prev, [qIdx]: next };
-      }
-      return { ...prev, [qIdx]: current[0] === optIdx ? [] : [optIdx] };
+    const current = selected[qIdx] ?? [];
+    if (multi) {
+      const next = current.includes(optIdx)
+        ? current.filter((i) => i !== optIdx)
+        : [...current, optIdx].sort((a, b) => a - b);
+      onChangeSelected({ ...selected, [qIdx]: next });
+      return;
+    }
+    onChangeSelected({
+      ...selected,
+      [qIdx]: current[0] === optIdx ? [] : [optIdx],
     });
   }
 
@@ -1779,8 +2091,15 @@ function ChoiceQuestionPanel({
       <div className="quick-choices readonly">
         {questions.map((q, qIdx) => (
           <div className="quick-choice-group" key={qIdx}>
-            {q.question && (
-              <div className="quick-choice-question">{q.question}</div>
+            {(q.question || q.multi_select) && (
+              <div className="quick-choice-question">
+                {q.question && <span>{q.question}</span>}
+                {q.multi_select && (
+                  <span className="quick-choice-multi-badge">
+                    {t.multiSelectBadge}
+                  </span>
+                )}
+              </div>
             )}
             <div className="quick-choice-chips">
               {q.options.map((opt, oIdx) => (
@@ -1806,8 +2125,15 @@ function ChoiceQuestionPanel({
         const picked = selected[qIdx] ?? [];
         return (
           <div className="quick-choice-group" key={qIdx}>
-            {q.question && (
-              <div className="quick-choice-question">{q.question}</div>
+            {(q.question || multi) && (
+              <div className="quick-choice-question">
+                {q.question && <span>{q.question}</span>}
+                {multi && (
+                  <span className="quick-choice-multi-badge">
+                    {t.multiSelectBadge}
+                  </span>
+                )}
+              </div>
             )}
             {q.options.map((opt, oIdx) => {
               const isPicked = picked.includes(oIdx);
@@ -1920,7 +2246,7 @@ function ChoiceQuestionPanel({
             onClick={() => {
               const text = buildCombinedReply();
               if (text) {
-                setSelected({});
+                onChangeSelected({});
                 onSubmit(text);
               }
             }}
@@ -1937,12 +2263,16 @@ function ChoiceQuestionPanel({
 function MessageCard({
   message,
   isLatest = false,
+  choiceSelection,
+  onChangeChoiceSelection,
   onInsert,
   onOpenCli,
   onSelectChoice,
 }: {
   message: Message;
   isLatest?: boolean;
+  choiceSelection?: Record<number, number[]>;
+  onChangeChoiceSelection?: (next: Record<number, number[]>) => void;
   onInsert: (text: string, quote?: boolean) => void;
   onOpenCli?: (provider: Provider) => void;
   onSelectChoice?: (value: string) => void;
@@ -2068,6 +2398,8 @@ function MessageCard({
         <ChoiceQuestionPanel
           questions={structuredQuestions}
           interactive={Boolean(isLatest)}
+          selected={choiceSelection ?? {}}
+          onChangeSelected={(next) => onChangeChoiceSelection?.(next)}
           onInsert={onInsert}
           onSubmit={onSelectChoice}
         />
@@ -2140,6 +2472,16 @@ function Studio({
     Record<string, { files: string[]; fetchedAt: number }>
   >({});
   const mentionListRef = useRef<HTMLDivElement>(null);
+  const [skills, setSkills] = useState<DiscoveredSkill[]>([]);
+  const skillsCacheRef = useRef<
+    Record<string, { skills: DiscoveredSkill[]; fetchedAt: number }>
+  >({});
+  const [dismissedSlash, setDismissedSlash] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const slashListRef = useRef<HTMLDivElement>(null);
+  const [choiceSelections, setChoiceSelections] = useState<
+    Record<string, Record<number, number[]>>
+  >({});
   const [inspector, setInspector] = useState(true);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
@@ -2974,6 +3316,21 @@ function Studio({
     );
   }
 
+  function compactActiveSession() {
+    if (!active || runningRef.current[active.id]) return;
+    const session = active;
+    if (
+      !session.messages.length &&
+      !Object.keys(session.provider_threads ?? {}).length
+    ) {
+      return;
+    }
+    void runSession({ sessionId: session.id }, async () => {
+      const updated = await api.compactSession(session.id);
+      putSession(updated);
+    });
+  }
+
   function send(interruptNow = false) {
     if (voiceState !== "idle") {
       voiceSessionRef.current = null;
@@ -2982,6 +3339,17 @@ function Studio({
       if (desktop) void api.cancelVoiceInput();
     }
     const content = draft.trim();
+    if (
+      active &&
+      !pendingAttachments.length &&
+      (content.toLowerCase() === "/compact" ||
+        content.toLowerCase() === "/compat")
+    ) {
+      setDraft("");
+      setCaret(null);
+      compactActiveSession();
+      return;
+    }
     if (
       !active ||
       (!content && !pendingAttachments.length) ||
@@ -3152,6 +3520,61 @@ function Studio({
     });
   }
 
+  function applySlashCandidate(candidate: SlashCandidate) {
+    const field = composer.current;
+    if (!field || !slashToken) return;
+    const start = field.selectionStart - slashToken[1].length - 1;
+    const end =
+      field.selectionEnd +
+      (draft.slice(field.selectionEnd).match(/^[^\s/]*/)?.[0].length ?? 0);
+    const before = draft.slice(0, start);
+    const after = draft.slice(end);
+
+    if (candidate.kind === "compact") {
+      if (!before.trim() && !after.trim()) {
+        setDraft("");
+        setCaret(null);
+        setDismissedSlash(true);
+        compactActiveSession();
+        return;
+      }
+      const insert = "/compat ";
+      const nextCaret = start + insert.length;
+      setDraft(before + insert + after);
+      setCaret(null);
+      setDismissedSlash(true);
+      requestAnimationFrame(() => {
+        field.focus();
+        field.setSelectionRange(nextCaret, nextCaret);
+      });
+      return;
+    }
+
+    if (candidate.kind === "skill_prefix") {
+      const insert = "/skill:";
+      const nextCaret = start + insert.length;
+      setDraft(before + insert + after);
+      setDismissedSlash(false);
+      setSlashIndex(0);
+      setCaret(nextCaret);
+      requestAnimationFrame(() => {
+        field.focus();
+        field.setSelectionRange(nextCaret, nextCaret);
+      });
+      return;
+    }
+
+    const insert = `/skill:${candidate.skill.name} `;
+    const nextCaret = start + insert.length;
+    setDraft(before + insert + after);
+    setCaret(null);
+    setDismissedSlash(true);
+    requestAnimationFrame(() => {
+      field.focus();
+      field.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
+
   const theme = config?.theme ?? "system";
   const ThemeIcon =
     theme === "system" ? Monitor : theme === "light" ? Sun : Moon;
@@ -3239,6 +3662,105 @@ function Studio({
     );
     selected?.scrollIntoView({ block: "nearest" });
   }, [highlightedMention, mentionCandidates.length]);
+
+  const slashToken =
+    caret === null || dismissedSlash || mentionToken
+      ? null
+      : draft.slice(0, caret).match(/(?:^|\s)\/([^\s/]*)$/);
+  const slashOpen = Boolean(slashToken && active);
+
+  useEffect(() => {
+    if (!desktop || !activeWorkspacePath) {
+      setSkills([]);
+      return;
+    }
+    const cached = skillsCacheRef.current[activeWorkspacePath];
+    if (cached) {
+      setSkills(cached.skills);
+      if (Date.now() - cached.fetchedAt < SKILLS_CACHE_TTL_MS) {
+        return;
+      }
+    }
+    let cancelled = false;
+    void api
+      .listSkills(activeWorkspacePath)
+      .then((list) => {
+        if (cancelled) return;
+        skillsCacheRef.current[activeWorkspacePath] = {
+          skills: list,
+          fetchedAt: Date.now(),
+        };
+        setSkills(list);
+      })
+      .catch(() => {
+        /* ignore non-fatal skill discovery errors */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspacePath, slashOpen]);
+
+  const slashCandidates: SlashCandidate[] = useMemo(() => {
+    if (!slashToken || !active) return [];
+    const rawQuery = slashToken[1];
+    const query = rawQuery.toLowerCase();
+    if (query.startsWith("skill:")) {
+      const skillQuery = rawQuery.slice("skill:".length);
+      return rankSkills(skills, skillQuery, 16).map((skill) => ({
+        kind: "skill" as const,
+        key: `skill:${skill.name}`,
+        skill,
+      }));
+    }
+    const items: SlashCandidate[] = [];
+    if (
+      !query ||
+      "compact".startsWith(query) ||
+      "compat".startsWith(query) ||
+      "压缩".includes(query)
+    ) {
+      items.push({
+        kind: "compact",
+        key: "cmd:compact",
+        command: "/compat",
+        label: "/compat",
+        description: t.slashCompactDesc,
+      });
+    }
+    if (!query || "skill:".startsWith(query) || "技能".includes(query)) {
+      items.push({
+        kind: "skill_prefix",
+        key: "cmd:skill",
+        command: "/skill:",
+        label: "/skill:",
+        description: t.slashSkillDesc,
+      });
+    }
+    if (query) {
+      for (const skill of rankSkills(skills, rawQuery, 10)) {
+        items.push({
+          kind: "skill",
+          key: `skill:${skill.name}`,
+          skill,
+        });
+      }
+    }
+    return items;
+  }, [slashToken, active, skills, t.slashCompactDesc, t.slashSkillDesc]);
+
+  const highlightedSlash = slashCandidates.length
+    ? slashIndex % slashCandidates.length
+    : 0;
+
+  useEffect(() => {
+    if (!slashCandidates.length) return;
+    const container = slashListRef.current;
+    if (!container) return;
+    const selected = container.querySelector<HTMLElement>(
+      '[aria-selected="true"]',
+    );
+    selected?.scrollIntoView({ block: "nearest" });
+  }, [highlightedSlash, slashCandidates.length]);
 
   if (!desktop) {
     return (
@@ -3859,21 +4381,41 @@ function Studio({
                     className="content-width message-list"
                     aria-label={t.conversation}
                   >
-                    {active?.messages.map((message, index) => (
-                      <MessageCard
-                        key={message.id}
-                        message={message}
-                        isLatest={index === active.messages.length - 1}
-                        onInsert={insertIntoComposer}
-                        onSelectChoice={sendQuickReply}
-                        onOpenCli={(provider) => {
-                          if (!activeId) return;
-                          void api
-                            .openProviderCli(activeId, provider)
-                            .catch((error) => setError(explain(error)));
-                        }}
-                      />
-                    ))}
+                    {(() => {
+                      const msgs = active?.messages ?? [];
+                      let lastUserIndex = -1;
+                      for (let i = msgs.length - 1; i >= 0; i--) {
+                        if (msgs[i].author === "user") {
+                          lastUserIndex = i;
+                          break;
+                        }
+                      }
+                      return msgs.map((message, index) => (
+                        <MessageCard
+                          key={message.id}
+                          message={message}
+                          isLatest={
+                            index > lastUserIndex &&
+                            message.author !== "system"
+                          }
+                          choiceSelection={choiceSelections[message.id]}
+                          onChangeChoiceSelection={(next) =>
+                            setChoiceSelections((current) => ({
+                              ...current,
+                              [message.id]: next,
+                            }))
+                          }
+                          onInsert={insertIntoComposer}
+                          onSelectChoice={sendQuickReply}
+                          onOpenCli={(provider) => {
+                            if (!activeId) return;
+                            void api
+                              .openProviderCli(activeId, provider)
+                              .catch((error) => setError(explain(error)));
+                          }}
+                        />
+                      ));
+                    })()}
                     {runningWorkflowPreset && activeProgress && (
                       <WorkflowProgressCard
                         now={now}
@@ -4240,6 +4782,96 @@ function Studio({
                         })}
                       </div>
                     )}
+                    {slashToken && active && (
+                      <div
+                        className="mention-popover slash-popover"
+                        id="composer-slash"
+                        role="listbox"
+                        aria-label={t.slashCommands}
+                        ref={slashListRef}
+                      >
+                        {slashCandidates.length === 0 ? (
+                          <div className="slash-empty">{t.slashNoSkills}</div>
+                        ) : (
+                          slashCandidates.map((item, index) => {
+                            const prev =
+                              index > 0 ? slashCandidates[index - 1] : null;
+                            const isCmd = item.kind !== "skill";
+                            const prevIsCmd = prev ? prev.kind !== "skill" : null;
+                            const showSection =
+                              (!prev &&
+                                slashCandidates.some(
+                                  (c) => (c.kind !== "skill") !== isCmd,
+                                )) ||
+                              (prev !== null && prevIsCmd !== isCmd);
+                            return (
+                              <div key={item.key}>
+                                {showSection && (
+                                  <div className="mention-section-label">
+                                    {isCmd ? t.slashCommands : t.slashSkills}
+                                  </div>
+                                )}
+                                <button
+                                  className={`mention-option slash-option${item.kind === "skill" ? " skill" : ""}`}
+                                  id={`composer-slash-${index}`}
+                                  role="option"
+                                  aria-selected={index === highlightedSlash}
+                                  type="button"
+                                  tabIndex={-1}
+                                  onPointerDown={(event) => event.preventDefault()}
+                                  onClick={() => applySlashCandidate(item)}
+                                >
+                                  {item.kind === "compact" ? (
+                                    <>
+                                      <span className="slash-cmd-icon">
+                                        <Minimize2 size={14} />
+                                      </span>
+                                      <strong>{item.label}</strong>
+                                      <span className="slash-desc">
+                                        {item.description}
+                                      </span>
+                                    </>
+                                  ) : item.kind === "skill_prefix" ? (
+                                    <>
+                                      <span className="slash-cmd-icon skill">
+                                        <Sparkles size={14} />
+                                      </span>
+                                      <strong>{item.label}</strong>
+                                      <span className="slash-desc">
+                                        {item.description}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <span className="slash-skill-providers">
+                                        {item.skill.providers.map((p) => (
+                                          <span
+                                            key={p}
+                                            className={`slash-prov-dot ${p}`}
+                                            title={names[p]}
+                                          >
+                                            <ProviderIcon provider={p} size={12} />
+                                          </span>
+                                        ))}
+                                      </span>
+                                      <strong className="slash-skill-name">
+                                        {item.skill.name}
+                                      </strong>
+                                      <span
+                                        className="slash-desc"
+                                        title={item.skill.description}
+                                      >
+                                        {item.skill.description}
+                                      </span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
                     {pendingAttachments.length > 0 && (
                       <div className="attachment-list composer-attachments">
                         {pendingAttachments.map((attachment) => (
@@ -4294,6 +4926,8 @@ function Studio({
                           setCaret(position);
                           setDismissedMention(false);
                           setMentionIndex(0);
+                          setDismissedSlash(false);
+                          setSlashIndex(0);
                         }
                       }}
                       onChange={(event) => {
@@ -4301,6 +4935,8 @@ function Studio({
                         setCaret(event.target.selectionStart);
                         setDismissedMention(false);
                         setMentionIndex(0);
+                        setDismissedSlash(false);
+                        setSlashIndex(0);
                       }}
                       onPaste={(event) => {
                         const files = Array.from(event.clipboardData.files);
@@ -4356,6 +4992,33 @@ function Studio({
                             case "Escape":
                               event.preventDefault();
                               setDismissedMention(true);
+                              return;
+                          }
+                        }
+                        if (slashCandidates.length && plain) {
+                          switch (event.key) {
+                            case "ArrowDown":
+                            case "ArrowUp": {
+                              event.preventDefault();
+                              const count = slashCandidates.length;
+                              setSlashIndex(
+                                (highlightedSlash +
+                                  (event.key === "ArrowDown" ? 1 : count - 1)) %
+                                  count,
+                              );
+                              return;
+                            }
+                            case "Enter":
+                            case "Tab": {
+                              event.preventDefault();
+                              applySlashCandidate(
+                                slashCandidates[highlightedSlash],
+                              );
+                              return;
+                            }
+                            case "Escape":
+                              event.preventDefault();
+                              setDismissedSlash(true);
                               return;
                           }
                         }
@@ -4452,6 +5115,14 @@ function Studio({
                         )}
                       </div>
                       <div className="composer-right">
+                        {bootstrap && (
+                          <ContextRingPicker
+                            session={active ?? null}
+                            autoCompact={bootstrap.config.auto_compact}
+                            running={activeRunning}
+                            onCompact={compactActiveSession}
+                          />
+                        )}
                         {bootstrap && (
                           <UsagePicker
                             enabledProviders={enabledProviders}

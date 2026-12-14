@@ -167,6 +167,14 @@ export interface VoiceEvent {
   level: number;
 }
 
+export interface DiscoveredSkill {
+  name: string;
+  description: string;
+  path: string;
+  providers: Provider[];
+  scope: "workspace" | "global" | "builtin" | string;
+}
+
 export interface CliPreset {
   binary: string;
   args: string[];

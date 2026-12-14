@@ -46,6 +46,19 @@ pub fn parse_mentions(text: &str) -> Vec<ProviderKind> {
     result
 }
 
+pub fn parse_skill_invocations(text: &str) -> Vec<String> {
+    static SKILL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|\s)/skill:([^\s,;，；]+)").unwrap());
+    let mut result = Vec::new();
+    for captures in SKILL.captures_iter(text) {
+        let name = captures[1].trim();
+        if !name.is_empty() && !result.iter().any(|s: &String| s.eq_ignore_ascii_case(name)) {
+            result.push(name.to_owned());
+        }
+    }
+    result
+}
+
 pub fn is_default_session_title(title: &str) -> bool {
     static DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(?:new session|新会话|board|session [0-9]+|会话 [0-9]+)?$").unwrap()
@@ -962,8 +975,42 @@ impl AgentEngine {
             reminder.push_str(
                 "\nWhen asking the user to choose between concrete options, append a fenced ```choices \
                  JSON block at the end of your reply (do not duplicate the options as plain bullets): \
-                 {\"question\":\"...\",\"multi_select\":false,\"options\":[{\"label\":\"...\",\"detail\":\"...\",\"recommended\":true}]}.",
+                 {\"question\":\"...\",\"multi_select\":false,\"options\":[{\"label\":\"...\",\"detail\":\"...\",\"recommended\":true}]}. \
+                 Set \"multi_select\":true when multiple options can be selected together, or use {\"questions\":[...]} when asking multiple questions at once.",
             );
+            let requested_skills = parse_skill_invocations(&latest);
+            let mut skill_extra_dirs: Vec<PathBuf> = Vec::new();
+            if !requested_skills.is_empty() {
+                let discovered = crate::discovery::discover_skills(&session.workspace_path);
+                let mut matched_lines = Vec::new();
+                for requested in &requested_skills {
+                    if let Some(skill) = discovered
+                        .iter()
+                        .find(|s| s.name.eq_ignore_ascii_case(requested))
+                    {
+                        matched_lines.push(format!(
+                            "- {} (${}): {}",
+                            skill.name,
+                            skill.name,
+                            skill.path.display()
+                        ));
+                        if let Some(parent) = skill.path.parent() {
+                            let dir = parent.to_path_buf();
+                            if !skill_extra_dirs.contains(&dir) {
+                                skill_extra_dirs.push(dir);
+                            }
+                        }
+                    } else {
+                        matched_lines.push(format!("- {requested} (${requested})"));
+                    }
+                }
+                if !matched_lines.is_empty() {
+                    reminder.push_str(
+                        "\nExplicitly requested skills — read each SKILL.md and follow its instructions before acting:\n",
+                    );
+                    reminder.push_str(&matched_lines.join("\n"));
+                }
+            }
             let latest_prompt = if from_interrupt {
                 format!(
                     "The user interrupted the previous in-progress step to steer the conversation. \
@@ -1015,6 +1062,7 @@ impl AgentEngine {
                         let config = &config;
                         let cancel = &cancel;
                         let attachments = turn_attachments.clone();
+                        let skill_dirs = skill_extra_dirs.clone();
                         let full_prompt = &full_prompt;
                         let latest_prompt = &latest_prompt;
                         let reminder = &reminder;
@@ -1053,6 +1101,7 @@ impl AgentEngine {
                                         fresh_prompt,
                                         system_role: Some(task.role.clone()),
                                         cwd: session.workspace_path.clone(),
+                                        extra_dirs: skill_dirs.clone(),
                                         attachments: attachments.clone(),
                                         thread_id: thread_id.clone(),
                                         ..Default::default()
