@@ -51,7 +51,7 @@ impl Store {
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
         write_json(&self.root.join("config.json"), config)
     }
-    fn session_path(&self, id: &str) -> Result<PathBuf> {
+    pub(crate) fn session_path(&self, id: &str) -> Result<PathBuf> {
         let id = Uuid::parse_str(id).context("invalid session ID")?;
         Ok(self.root.join("sessions").join(format!("{id}.json")))
     }

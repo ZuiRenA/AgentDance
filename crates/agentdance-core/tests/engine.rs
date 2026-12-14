@@ -945,6 +945,56 @@ async fn regenerate_session_title_updates_title_and_marks_ai_source() {
 }
 
 #[tokio::test]
+async fn cross_project_shared_session_reference_injects_context_into_prompt() {
+    use agentdance_core::board::parse_shared_session_ids;
+    let temp = tempfile::tempdir().unwrap();
+    let project_a = temp.path().join("project-a");
+    let project_b = temp.path().join("project-b");
+    std::fs::create_dir_all(&project_a).unwrap();
+    std::fs::create_dir_all(&project_b).unwrap();
+
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let source = engine
+        .create_session("Auth API Design", project_a.clone())
+        .unwrap();
+    engine
+        .post_message(&source.id, "@codex Use JWT RS256 for service auth")
+        .await
+        .unwrap();
+
+    let share_link = format!("[Auth API Design](agentdance://session/{})", source.id);
+    assert_eq!(parse_shared_session_ids(&share_link), vec![source.id.clone()]);
+    assert_eq!(
+        parse_shared_session_ids(&format!("check @session:{}", source.id)),
+        vec![source.id.clone()]
+    );
+
+    let target = engine
+        .create_session("Frontend Integration", project_b)
+        .unwrap();
+    let replies = engine
+        .post_message(
+            &target.id,
+            format!("@codex Follow the plan from {share_link}"),
+        )
+        .await
+        .unwrap();
+    let reply_text = replies
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        reply_text.contains("Shared Session Reference: Auth API Design"),
+        "expected shared session context in prompt echo, got: {reply_text}"
+    );
+    assert!(
+        reply_text.contains("Use JWT RS256 for service auth"),
+        "expected referenced session message in prompt echo, got: {reply_text}"
+    );
+}
+
+#[tokio::test]
 async fn pipeline_titles_session_before_agent_execution() {
     let temp = tempfile::tempdir().unwrap();
     let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());

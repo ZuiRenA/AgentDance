@@ -60,6 +60,28 @@ pub fn parse_skill_invocations(text: &str) -> Vec<String> {
     result
 }
 
+pub fn parse_shared_session_ids(text: &str) -> Vec<String> {
+    static SHARED_SESSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:agentdance://session/|(?:\b|@)session:)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+        )
+        .unwrap()
+    });
+    let mut result = Vec::new();
+    for captures in SHARED_SESSION.captures_iter(text) {
+        if let Ok(uuid) = Uuid::parse_str(&captures[1]) {
+            let normalized = uuid.to_string();
+            if !result.contains(&normalized) {
+                result.push(normalized);
+                if result.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    result
+}
+
 pub fn is_default_session_title(title: &str) -> bool {
     static DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^(?:new session|新会话|board|session [0-9]+|会话 [0-9]+)?$").unwrap()
@@ -72,11 +94,18 @@ pub fn derive_session_title(content: &str, attachments: &[Attachment]) -> Option
         LazyLock::new(|| Regex::new(r"(?i)(^|[^\w@])@(gemini|codex|claude|all)\b").unwrap());
     static SLASH_CMD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(?:^|\s)/(?:skill:[^\s,;，；]+|compa(?:ct|t))\b").unwrap());
+    static SESSION_LINK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\[([^\]]*)\]\(agentdance://session/[0-9a-f-]+\)|(?:agentdance://session/|(?:\b|@)session:)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        )
+        .unwrap()
+    });
     static FILE_MENTION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:^|\s)@([^\s,;，；]+/[^\s,;，；]+)").unwrap());
 
     let stripped = MENTION.replace_all(content, "$1");
     let stripped = SLASH_CMD.replace_all(&stripped, " ");
+    let stripped = SESSION_LINK.replace_all(&stripped, "$1");
 
     // If the prompt has file mentions like `@src/foo/bar.ts 请修这个`, strip them when
     // descriptive text remains; otherwise keep the file basename.
@@ -1218,6 +1247,92 @@ impl AgentEngine {
         }
     }
 
+    fn build_shared_session_context(
+        &self,
+        current_session_id: &str,
+        text: &str,
+    ) -> (String, Vec<PathBuf>) {
+        let ids = parse_shared_session_ids(text);
+        if ids.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let mut sections = Vec::new();
+        let mut extra_dirs = Vec::new();
+        for id in ids {
+            if id.eq_ignore_ascii_case(current_session_id) {
+                continue;
+            }
+            let Ok(ref_session) = self.store.load_session(&id) else {
+                continue;
+            };
+            let mut block = format!(
+                "\n--- Shared Session Reference: {} ---\nSession ID: {}\nWorkspace: {}",
+                ref_session.title,
+                ref_session.id,
+                ref_session.workspace_path.display()
+            );
+            if let Ok(path) = self.store.session_path(&ref_session.id) {
+                block.push_str(&format!("\nSession Transcript JSON: {}", path.display()));
+                if let Some(parent) = path.parent() {
+                    let dir = parent.to_path_buf();
+                    if dir.is_dir() && !extra_dirs.contains(&dir) {
+                        extra_dirs.push(dir);
+                    }
+                }
+            }
+            if ref_session.workspace_path.is_dir() && !extra_dirs.contains(&ref_session.workspace_path)
+            {
+                extra_dirs.push(ref_session.workspace_path.clone());
+            }
+            if let Some(summary) = ref_session
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                block.push_str("\nSummary:\n");
+                block.push_str(&truncate_title(summary, 2200));
+            }
+            let real_messages: Vec<&Message> = ref_session
+                .messages
+                .iter()
+                .filter(|m| !matches!(m.author, Author::System))
+                .collect();
+            if !real_messages.is_empty() {
+                let tail_start = real_messages.len().saturating_sub(8);
+                block.push_str("\nRecent Messages:");
+                for msg in &real_messages[tail_start..] {
+                    let who = match msg.author {
+                        Author::User => "User".to_owned(),
+                        Author::Agent(p) => format!("Agent({p})"),
+                        Author::System => "System".to_owned(),
+                    };
+                    let body = msg.content.trim();
+                    if !body.is_empty() {
+                        block.push_str(&format!("\n- {who}: {}", truncate_title(body, 600)));
+                    }
+                }
+            }
+            let artifact_titles: Vec<&str> = ref_session
+                .artifacts
+                .iter()
+                .filter(|a| !a.title.eq_ignore_ascii_case("delegate"))
+                .map(|a| a.title.as_str())
+                .take(8)
+                .collect();
+            if !artifact_titles.is_empty() {
+                block.push_str(&format!("\nArtifacts: {}", artifact_titles.join(", ")));
+            }
+            block.push_str("\n--- End Shared Session Reference ---");
+            sections.push(block);
+        }
+        if sections.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        let header = "\nCross-project shared session context referenced by the user (use this context deliberately to coordinate across projects; inspect the referenced workspace or transcript JSON if deeper detail is needed):";
+        (format!("{header}{}", sections.join("\n")), extra_dirs)
+    }
+
     pub async fn post_message_with_attachments(
         &self,
         session_id: &str,
@@ -1347,6 +1462,16 @@ impl AgentEngine {
                         "\nExplicitly requested skills — read each SKILL.md and follow its instructions before acting:\n",
                     );
                     reminder.push_str(&matched_lines.join("\n"));
+                }
+            }
+            let (shared_context, shared_dirs) =
+                self.build_shared_session_context(&session.id, &latest);
+            if !shared_context.is_empty() {
+                reminder.push_str(&shared_context);
+                for dir in shared_dirs {
+                    if !skill_extra_dirs.contains(&dir) {
+                        skill_extra_dirs.push(dir);
+                    }
                 }
             }
             let latest_prompt = if from_interrupt {

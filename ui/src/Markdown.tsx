@@ -11,6 +11,7 @@ import {
   Copy,
   FileCode2,
   ExternalLink,
+  MessageSquare,
   Terminal,
 } from "lucide-react";
 
@@ -185,7 +186,7 @@ function ThreadPill({
 function inline(text: string, depth = 0): ReactNode {
   return text
     .split(
-      /(`[^`]+`|\[[^\]]+\]\((?:codex:\/\/threads\/|file:\/\/|https?:\/\/|\/)[^\n)]+?\)|\*\*(?:(?!\*\*).)+\*\*)/g,
+      /(`[^`]+`|\[[^\]]+\]\((?:agentdance:\/\/session\/|codex:\/\/threads\/|file:\/\/|https?:\/\/|\/)[^\n)]+?\)|\*\*(?:(?!\*\*).)+\*\*)/g,
     )
     .map((part, key) => {
       if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
@@ -195,6 +196,31 @@ function inline(text: string, depth = 0): ReactNode {
       if (link) {
         const [, rawLabel, url] = link;
         const label = rawLabel.replace(/^`([^`]+)`$/, "$1");
+        if (url.startsWith("agentdance://session/")) {
+          const sessionId = url.slice("agentdance://session/".length).trim();
+          const shortId = sessionId.slice(0, 8);
+          return (
+            <button
+              key={key}
+              type="button"
+              className="md-file-link md-session-link"
+              title={url}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                window.dispatchEvent(
+                  new CustomEvent("agentdance:open-session", {
+                    detail: { sessionId },
+                  }),
+                );
+              }}
+            >
+              <MessageSquare size={12} />
+              <span>{label}</span>
+              <small>#{shortId}</small>
+            </button>
+          );
+        }
         if (url.startsWith("codex:") && url.match(codexThread)?.[0] !== url)
           return <Fragment key={key}>{part}</Fragment>;
         if (url.startsWith("file://") || url.startsWith("/")) {

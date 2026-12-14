@@ -14,6 +14,7 @@ import {
   FolderPlus,
   Gauge,
   Languages,
+  Link2,
   Loader2,
   Square,
   Check,
@@ -349,35 +350,87 @@ function SessionRow({
   regenerateTitle: () => void;
 }) {
   const t = useTranslations();
-  const [confirming, setConfirming] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(
+    null,
+  );
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [copiedKind, setCopiedKind] = useState<"share" | "id" | null>(null);
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(session.title);
   const root = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const editOpen = useRef(false);
+
+  const menuOpen = menuPos !== null;
+
   useEffect(() => {
-    if (!confirming) return;
+    if (!menuOpen) return;
     const outside = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setConfirming(false);
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (menuRef.current?.contains(target) ||
+          triggerRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setMenuPos(null);
+      setConfirmDelete(false);
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setConfirming(false);
+      if (event.key === "Escape") {
+        setMenuPos(null);
+        setConfirmDelete(false);
+      }
+    };
+    const onScroll = () => {
+      setMenuPos(null);
+      setConfirmDelete(false);
     };
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("keydown", escape);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [confirming]);
+  }, [menuOpen]);
+
   useEffect(() => {
     if (editing) {
       input.current?.focus();
       input.current?.select();
     }
   }, [editing]);
+
+  function openMenu(event: React.MouseEvent<HTMLButtonElement>) {
+    event.stopPropagation();
+    if (menuOpen) {
+      setMenuPos(null);
+      setConfirmDelete(false);
+      return;
+    }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const menuWidth = 216;
+    const menuHeight = 200;
+    const left = Math.min(
+      Math.max(8, rect.left),
+      Math.max(8, window.innerWidth - menuWidth - 8),
+    );
+    const top =
+      rect.bottom + 6 + menuHeight > window.innerHeight
+        ? Math.max(8, rect.top - menuHeight - 6)
+        : rect.bottom + 6;
+    setConfirmDelete(false);
+    setMenuPos({ left, top });
+  }
+
   function startRename() {
-    setConfirming(false);
+    setMenuPos(null);
+    setConfirmDelete(false);
     setTitle(session.title);
     editOpen.current = true;
     setEditing(true);
@@ -389,6 +442,22 @@ function SessionRow({
     const next = title.trim();
     if (save && next && next !== session.title) rename(next);
   }
+
+  async function copyShare(kind: "share" | "id") {
+    const safeTitle = session.title.replace(/[\[\]()\r\n]/g, " ").trim() || t.sessionName;
+    const payload =
+      kind === "share"
+        ? `[${safeTitle}](agentdance://session/${session.id})`
+        : session.id;
+    if (await copyTextToClipboard(payload)) {
+      setCopiedKind(kind);
+      window.setTimeout(() => {
+        setCopiedKind((current) => (current === kind ? null : current));
+        setMenuPos(null);
+      }, 650);
+    }
+  }
+
   const lastAt = sessionLastActivityAt(session);
   const relativeTime = formatSessionRelativeTime(lastAt, t, nowMs);
   const hasMessages = session.messages.some((m) => m.author !== "system");
@@ -398,6 +467,7 @@ function SessionRow({
       className={
         "session-row" +
         (active ? " active" : "") +
+        (menuOpen ? " menu-open" : "") +
         (regenerating ? " regenerating" : "")
       }
     >
@@ -434,73 +504,125 @@ function SessionRow({
             <MessageSquare size={15} />
           )}
           <span onDoubleClick={startRename}>{session.title}</span>
-          {!confirming && relativeTime && (
+          {relativeTime && (
             <small className="session-time">{relativeTime}</small>
           )}
         </button>
       )}
-      {confirming ? (
-        <div className="session-confirm">
+      {!editing && (
+        <div className="session-row-actions">
           <button
-            className="icon-button confirm-delete-icon"
-            title={t.confirmDeleteAction}
-            aria-label={t.confirmDeleteAction}
-            disabled={running}
-            onClick={remove}
+            ref={triggerRef}
+            type="button"
+            className="icon-button session-more-trigger"
+            title={regenerating ? t.regeneratingTitle : t.sessionMoreActions}
+            aria-label={
+              regenerating ? t.regeneratingTitle : t.sessionMoreActions
+            }
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            onClick={openMenu}
           >
-            <Check size={13} />
-          </button>
-          <button
-            className="icon-button"
-            title={t.cancelDelete}
-            aria-label={t.cancelDelete}
-            onClick={() => setConfirming(false)}
-          >
-            <X size={13} />
+            {regenerating ? (
+              <Loader2 size={13} className="spinning" />
+            ) : (
+              <MoreHorizontal size={14} />
+            )}
           </button>
         </div>
-      ) : (
-        !editing && (
-          <div className="session-row-actions">
-            {hasMessages && (
+      )}
+      {menuPos && (
+        <div
+          ref={menuRef}
+          className="session-more-menu"
+          role="menu"
+          style={{ left: menuPos.left, top: menuPos.top }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {hasMessages && (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={regenerating}
+              onClick={() => {
+                setMenuPos(null);
+                regenerateTitle();
+              }}
+            >
+              {regenerating ? (
+                <Loader2 size={13} className="spinning" />
+              ) : (
+                <Sparkles size={13} />
+              )}
+              <span>
+                {regenerating ? t.regeneratingTitle : t.regenerateTitle}
+              </span>
+            </button>
+          )}
+          <button type="button" role="menuitem" onClick={startRename}>
+            <Pencil size={13} />
+            <span>{t.renameSession}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => void copyShare("share")}
+          >
+            {copiedKind === "share" ? <Check size={13} /> : <Link2 size={13} />}
+            <span>
+              {copiedKind === "share"
+                ? t.copiedSessionShare
+                : t.shareSessionLink}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => void copyShare("id")}
+          >
+            {copiedKind === "id" ? <Check size={13} /> : <Copy size={13} />}
+            <span>
+              {copiedKind === "id" ? t.copiedSessionId : t.copySessionId}
+            </span>
+            <small className="session-id-hint">{session.id.slice(0, 8)}</small>
+          </button>
+          <div className="session-more-sep" role="separator" />
+          {confirmDelete ? (
+            <div className="session-more-confirm">
               <button
                 type="button"
-                className="icon-button session-ai-title"
-                title={regenerating ? t.regeneratingTitle : t.regenerateTitle}
-                aria-label={
-                  regenerating ? t.regeneratingTitle : t.regenerateTitle
-                }
-                disabled={regenerating}
-                onClick={regenerateTitle}
+                className="danger"
+                disabled={running}
+                onClick={() => {
+                  setMenuPos(null);
+                  setConfirmDelete(false);
+                  remove();
+                }}
               >
-                {regenerating ? (
-                  <Loader2 size={13} className="spinning" />
-                ) : (
-                  <Sparkles size={13} />
-                )}
+                <Check size={13} />
+                <span>{t.confirmDeleteAction}</span>
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+              >
+                <X size={13} />
+                <span>{t.cancelDelete}</span>
+              </button>
+            </div>
+          ) : (
             <button
               type="button"
-              className="icon-button session-rename"
-              title={t.renameSession}
-              aria-label={t.renameSession}
-              onClick={startRename}
-            >
-              <Pencil size={13} />
-            </button>
-            <button
-              type="button"
-              className="icon-button delete"
-              title={t.deleteSession}
-              aria-label={t.deletePrefix + session.title}
+              role="menuitem"
+              className="danger"
               disabled={running}
-              onClick={() => setConfirming(true)}
+              onClick={() => setConfirmDelete(true)}
             >
               <Trash2 size={13} />
+              <span>{t.deleteSession}</span>
             </button>
-          </div>
-        )
+          )}
+        </div>
       )}
     </div>
   );
@@ -4325,6 +4447,31 @@ function Studio({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatFindOpen, chatFindQuery, active?.id, active?.messages.length]);
+
+  useEffect(() => {
+    const onOpenSharedSession = (event: Event) => {
+      const targetId = (event as CustomEvent<{ sessionId?: string }>).detail
+        ?.sessionId;
+      if (!targetId) return;
+      const target = sessions.find((s) => s.id === targetId);
+      if (target && config) {
+        const ws = config.workspaces.find(
+          (w) => w.path === target.workspace_path,
+        );
+        if (ws && ws.id !== config.active_workspace_id) {
+          void persistConfig({ ...config, active_workspace_id: ws.id });
+        }
+      }
+      selectSession(targetId);
+    };
+    window.addEventListener("agentdance:open-session", onOpenSharedSession);
+    return () =>
+      window.removeEventListener(
+        "agentdance:open-session",
+        onOpenSharedSession,
+      );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessions, config, activeId]);
 
   useEffect(() => {
     return () => clearChatFindHighlights();
