@@ -10,9 +10,10 @@ use chrono::Utc;
 use futures::stream::{FuturesUnordered, StreamExt};
 use regex::Regex;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, LazyLock, Mutex, Weak},
+    time::Duration,
 };
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
@@ -69,12 +70,43 @@ pub fn is_default_session_title(title: &str) -> bool {
 pub fn derive_session_title(content: &str, attachments: &[Attachment]) -> Option<String> {
     static MENTION: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)(^|[^\w@])@(gemini|codex|claude|all)\b").unwrap());
+    static SLASH_CMD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)(?:^|\s)/(?:skill:[^\s,;，；]+|compa(?:ct|t))\b").unwrap());
+    static FILE_MENTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|\s)@([^\s,;，；]+/[^\s,;，；]+)").unwrap());
+
     let stripped = MENTION.replace_all(content, "$1");
-    let title = stripped
+    let stripped = SLASH_CMD.replace_all(&stripped, " ");
+
+    // If the prompt has file mentions like `@src/foo/bar.ts 请修这个`, strip them when
+    // descriptive text remains; otherwise keep the file basename.
+    let without_files = FILE_MENTION.replace_all(&stripped, " ");
+    let base_text = if without_files.trim().is_empty() {
+        FILE_MENTION
+            .captures(&stripped)
+            .and_then(|c| c.get(1))
+            .map(|m| {
+                let raw = m.as_str();
+                raw.rsplit(['/', '\\']).next().unwrap_or(raw).to_owned()
+            })
+            .unwrap_or_else(|| stripped.into_owned())
+    } else {
+        without_files.into_owned()
+    };
+
+    let collapsed = base_text
         .trim_start_matches(|ch: char| ch.is_whitespace() || "#-*>`".contains(ch))
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+
+    let cleaned = strip_conversational_prefix(&collapsed);
+    let title = if cleaned.is_empty() {
+        collapsed
+    } else {
+        cleaned.to_owned()
+    };
+
     let title = if title.is_empty() {
         attachments.first()?.name.trim().to_owned()
     } else {
@@ -83,12 +115,205 @@ pub fn derive_session_title(content: &str, attachments: &[Attachment]) -> Option
     if title.is_empty() {
         return None;
     }
-    let mut chars = title.chars();
-    let mut title: String = chars.by_ref().take(28).collect();
-    if chars.next().is_some() {
-        title.push('…');
+    Some(truncate_title(&title, 28))
+}
+
+fn strip_conversational_prefix(text: &str) -> &str {
+    const ZH_PREFIXES: &[&str] = &[
+        "请问一下",
+        "我想问一下",
+        "我想问下",
+        "问一下",
+        "问下",
+        "请问",
+        "麻烦帮我",
+        "请帮我",
+        "可以帮我",
+        "能不能帮我",
+        "能否帮我",
+        "帮我看一下",
+        "帮我看下",
+        "帮我",
+        "麻烦",
+        "帮忙",
+        "看一下",
+        "看下",
+        "能不能",
+        "能否",
+        "可以",
+    ];
+    const EN_PREFIXES: &[&str] = &[
+        "please help me ",
+        "could you please ",
+        "can you please ",
+        "would you please ",
+        "could you ",
+        "can you ",
+        "would you ",
+        "help me ",
+        "please ",
+    ];
+
+    let mut current = text.trim();
+    for _ in 0..2 {
+        let before = current;
+        let mut matched = false;
+        for prefix in ZH_PREFIXES {
+            if let Some(rest) = current.strip_prefix(prefix) {
+                let trimmed = rest.trim_start_matches(|ch: char| {
+                    ch.is_whitespace() || "，,:：、-—".contains(ch)
+                });
+                if !trimmed.is_empty() {
+                    current = trimmed;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            let lower = current.to_ascii_lowercase();
+            for prefix in EN_PREFIXES {
+                if lower.starts_with(prefix) && current.is_char_boundary(prefix.len()) {
+                    let trimmed = current[prefix.len()..].trim_start_matches(|ch: char| {
+                        ch.is_whitespace() || ",:-—".contains(ch)
+                    });
+                    if !trimmed.is_empty() {
+                        current = trimmed;
+                        break;
+                    }
+                }
+            }
+        }
+        if current == before {
+            break;
+        }
     }
-    Some(title)
+    current
+}
+
+fn truncate_title(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+pub fn sanitize_ai_session_title(raw: &str) -> Option<String> {
+    const LABEL_PREFIXES: &[&str] = &[
+        "会话标题：",
+        "会话标题:",
+        "标题：",
+        "标题:",
+        "session title:",
+        "title:",
+    ];
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("```") {
+            continue;
+        }
+        let mut candidate = trimmed
+            .trim_start_matches(|ch: char| ch.is_whitespace() || "#-*>`•".contains(ch))
+            .trim();
+        let lower = candidate.to_ascii_lowercase();
+        for prefix in LABEL_PREFIXES {
+            if lower.starts_with(prefix) && candidate.is_char_boundary(prefix.len()) {
+                candidate = candidate[prefix.len()..].trim();
+                break;
+            }
+        }
+        let candidate = candidate
+            .trim_end_matches(|ch: char| "。.！!？?；;：:".contains(ch) || ch.is_whitespace())
+            .trim_matches(|ch: char| {
+                "\"'`「」『』《》“”‘’【】".contains(ch) || ch.is_whitespace()
+            })
+            .trim_end_matches(|ch: char| "。.！!？?；;：:".contains(ch) || ch.is_whitespace())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if candidate.is_empty() || is_default_session_title(&candidate) {
+            continue;
+        }
+        return Some(truncate_title(&candidate, 32));
+    }
+    None
+}
+
+fn should_auto_ai_title(session: &Session) -> bool {
+    let eligible_source = match session.title_source {
+        TitleSource::Heuristic => true,
+        TitleSource::Default => is_default_session_title(&session.title),
+        TitleSource::Ai | TitleSource::Manual => false,
+    };
+    if !eligible_source {
+        return false;
+    }
+    let has_user = session
+        .messages
+        .iter()
+        .any(|message| matches!(message.author, Author::User));
+    let has_agent = session.messages.iter().any(|message| {
+        matches!(message.author, Author::Agent(_)) && !message.content.trim().is_empty()
+    });
+    has_user && has_agent
+}
+
+fn build_title_prompt(session: &Session) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut user_count = 0usize;
+    let mut agent_count = 0usize;
+    for message in &session.messages {
+        match message.author {
+            Author::User if user_count < 2 => {
+                let text = message.content.trim();
+                let mut entry = String::new();
+                if !text.is_empty() {
+                    entry.push_str(&truncate_title(text, 420));
+                }
+                if !message.attachments.is_empty() {
+                    let names: Vec<&str> = message
+                        .attachments
+                        .iter()
+                        .take(3)
+                        .map(|a| a.name.as_str())
+                        .collect();
+                    if !entry.is_empty() {
+                        entry.push(' ');
+                    }
+                    entry.push_str(&format!("[Attachments: {}]", names.join(", ")));
+                }
+                if !entry.is_empty() {
+                    lines.push(format!("User: {entry}"));
+                    user_count += 1;
+                }
+            }
+            Author::Agent(_) if agent_count < 2 => {
+                let text = message.content.trim();
+                if !text.is_empty() {
+                    lines.push(format!("Assistant: {}", truncate_title(text, 420)));
+                    agent_count += 1;
+                }
+            }
+            _ => {}
+        }
+        if user_count >= 2 && agent_count >= 2 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Generate a concise, searchable topic title for this coding/AI session.\n\
+         Rules:\n\
+         - Output ONLY the title on a single line (no quotes, no prefix, no markdown, no trailing period).\n\
+         - Match the user's primary language: 6-14 Chinese characters for Chinese, or 3-6 words for English.\n\
+         - Focus on the concrete feature, bug, or topic (skip greetings or filler words).\n\n\
+         Conversation:\n{}",
+        lines.join("\n\n")
+    ))
 }
 
 struct SessionRunControl {
@@ -106,6 +331,7 @@ pub struct AgentEngine {
     events: broadcast::Sender<WorkflowEvent>,
     active_runs: Mutex<HashMap<String, SessionRunControl>>,
     bg_compact_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    bg_title_tasks: Mutex<HashSet<String>>,
     board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     sleep_inhibitor: SleepInhibitor,
 }
@@ -361,6 +587,7 @@ impl AgentEngine {
             board_turns: Mutex::default(),
             active_runs: Mutex::default(),
             bg_compact_cancels: Mutex::default(),
+            bg_title_tasks: Mutex::default(),
             sleep_inhibitor: SleepInhibitor::new(prevent_sleep),
         }
     }
@@ -400,9 +627,16 @@ impl AgentEngine {
         workspace_path: PathBuf,
     ) -> Result<Session> {
         let now = Utc::now();
+        let title = title.into();
+        let title_source = if is_default_session_title(&title) {
+            TitleSource::Default
+        } else {
+            TitleSource::Manual
+        };
         let session = Session {
             id: Uuid::new_v4().to_string(),
-            title: title.into(),
+            title,
+            title_source,
             workspace_path,
             messages: Vec::new(),
             artifacts: Vec::new(),
@@ -435,6 +669,7 @@ impl AgentEngine {
         let _guard = self.store.lock_sessions()?;
         let mut session = self.get_session(id)?;
         session.title = title.clone();
+        session.title_source = TitleSource::Manual;
         session.updated_at = Utc::now();
         self.store.save_session(&session)?;
         self.emit(WorkflowEvent::SessionUpdated {
@@ -446,9 +681,11 @@ impl AgentEngine {
     pub(crate) fn auto_title_session(&self, id: &str, content: &str) -> Result<()> {
         let _guard = self.store.lock_sessions()?;
         let mut session = self.get_session(id)?;
-        if is_default_session_title(&session.title) {
+        if session.title_source == TitleSource::Default && is_default_session_title(&session.title)
+        {
             if let Some(title) = derive_session_title(content, &[]) {
                 session.title = title.clone();
+                session.title_source = TitleSource::Heuristic;
                 session.updated_at = Utc::now();
                 self.store.save_session(&session)?;
                 self.emit(WorkflowEvent::SessionUpdated {
@@ -481,16 +718,18 @@ impl AgentEngine {
     ) -> Result<Session> {
         let _guard = self.store.lock_sessions()?;
         let mut session = self.get_session(id)?;
-        let title = if is_default_session_title(&session.title) {
-            messages
-                .iter()
-                .find(|message| matches!(message.author, Author::User))
-                .and_then(|message| derive_session_title(&message.content, &message.attachments))
-        } else {
-            None
-        };
+        let title =
+            if session.title_source == TitleSource::Default && is_default_session_title(&session.title) {
+                messages
+                    .iter()
+                    .find(|message| matches!(message.author, Author::User))
+                    .and_then(|message| derive_session_title(&message.content, &message.attachments))
+            } else {
+                None
+            };
         if let Some(title) = &title {
             session.title = title.clone();
+            session.title_source = TitleSource::Heuristic;
         }
         session.messages.extend(messages.iter().cloned());
         session.artifacts.extend(artifacts.iter().cloned());
@@ -639,6 +878,105 @@ impl AgentEngine {
         tokio::spawn(async move {
             let _ = engine.auto_compact_if_needed(&session_id).await;
         });
+    }
+
+    pub fn maybe_spawn_auto_title(self: &Arc<Self>, session_id: String) {
+        let Ok(session) = self.get_session(&session_id) else {
+            return;
+        };
+        if !should_auto_ai_title(&session) {
+            return;
+        }
+        {
+            let mut active = self
+                .bg_title_tasks
+                .lock()
+                .expect("bg title lock poisoned");
+            if !active.insert(session_id.clone()) {
+                return;
+            }
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = engine.generate_session_title_inner(&session_id, true).await;
+            engine
+                .bg_title_tasks
+                .lock()
+                .expect("bg title lock poisoned")
+                .remove(&session_id);
+        });
+    }
+
+    pub async fn regenerate_session_title(&self, session_id: &str) -> Result<Session> {
+        self.generate_session_title_inner(session_id, false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Could not generate a title for this session"))
+    }
+
+    async fn generate_session_title_inner(
+        &self,
+        session_id: &str,
+        automatic: bool,
+    ) -> Result<Option<Session>> {
+        let session = self.get_session(session_id)?;
+        if automatic && !should_auto_ai_title(&session) {
+            return Ok(None);
+        }
+        let Some(prompt) = build_title_prompt(&session) else {
+            if automatic {
+                return Ok(None);
+            }
+            anyhow::bail!("Session has no messages to summarize yet");
+        };
+        let config = self.config();
+        let Some(provider) = config.effective_lead().or_else(|| {
+            ProviderKind::ALL
+                .into_iter()
+                .find(|p| config.providers.get(p).is_some_and(|cfg| cfg.enabled))
+        }) else {
+            if automatic {
+                return Ok(None);
+            }
+            anyhow::bail!("No enabled CLI provider available to generate title");
+        };
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(45),
+            self.registry.execute(
+                provider,
+                AgentRequest {
+                    prompt,
+                    system_role: Some("TitleGenerator".into()),
+                    cwd: session.workspace_path.clone(),
+                    thread_id: None,
+                    ..Default::default()
+                },
+                &broadcast::channel(1).0,
+                session_id,
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Title generation timed out"))??;
+
+        let Some(title) = sanitize_ai_session_title(&response.content) else {
+            return Ok(None);
+        };
+
+        let _guard = self.store.lock_sessions()?;
+        let mut current = self.get_session(session_id)?;
+        if automatic && matches!(current.title_source, TitleSource::Manual | TitleSource::Ai) {
+            return Ok(None);
+        }
+        current.title = title.clone();
+        current.title_source = TitleSource::Ai;
+        current.updated_at = Utc::now();
+        self.store.save_session(&current)?;
+        self.emit(WorkflowEvent::SessionUpdated {
+            session_id: session_id.into(),
+            title,
+        });
+        Ok(Some(current))
     }
 
     async fn summarize_shared_board(

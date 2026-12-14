@@ -1,7 +1,7 @@
 use agentdance_core::{
     board::parse_mentions,
     config::AppConfig,
-    models::{ProviderKind, WorkflowEvent},
+    models::{ProviderKind, TitleSource, WorkflowEvent},
     pipeline::interpolate_template,
     store::Store,
     AgentEngine,
@@ -874,6 +874,74 @@ fn title_derivation_handles_mentions_unicode_and_attachments() {
         derive_session_title("@all", &[file]).as_deref(),
         Some("设计图.png")
     );
+    assert_eq!(
+        derive_session_title("/skill:kuikly 请帮我看一下右侧 HTML 预览", &[]).as_deref(),
+        Some("右侧 HTML 预览")
+    );
+    assert_eq!(
+        derive_session_title("@src/App.tsx please help me fix titlebar zoom", &[]).as_deref(),
+        Some("fix titlebar zoom")
+    );
+    assert_eq!(
+        derive_session_title("@src/LivePreview.tsx", &[]).as_deref(),
+        Some("LivePreview.tsx")
+    );
+}
+
+#[test]
+fn sanitize_ai_title_strips_labels_quotes_and_rejects_defaults() {
+    use agentdance_core::board::sanitize_ai_session_title;
+    assert_eq!(
+        sanitize_ai_session_title("标题：《右侧 HTML 实时预览》。").as_deref(),
+        Some("右侧 HTML 实时预览")
+    );
+    assert_eq!(
+        sanitize_ai_session_title("```\nTitle: \"Stage Manager Maximize\"\n```").as_deref(),
+        Some("Stage Manager Maximize")
+    );
+    assert_eq!(sanitize_ai_session_title("New session"), None);
+    assert_eq!(sanitize_ai_session_title("   "), None);
+}
+
+#[tokio::test]
+async fn list_sessions_sorts_by_latest_message_not_rename() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let older = engine
+        .create_session("Older", temp.path().into())
+        .unwrap();
+    engine.post_message(&older.id, "@codex first").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let newer = engine
+        .create_session("Newer", temp.path().into())
+        .unwrap();
+    engine.post_message(&newer.id, "@codex second").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Renaming the older session must NOT push it above the session with a newer message.
+    let renamed = engine.rename_session(&older.id, "Renamed Older").unwrap();
+    assert_eq!(renamed.title_source, TitleSource::Manual);
+
+    let ordered = engine.list_sessions().unwrap();
+    assert_eq!(ordered[0].id, newer.id);
+    assert_eq!(ordered[1].id, older.id);
+}
+
+#[tokio::test]
+async fn regenerate_session_title_updates_title_and_marks_ai_source() {
+    let temp = tempfile::tempdir().unwrap();
+    let engine = AgentEngine::new(Store::new(temp.path().into()), fixture_config());
+    let session = engine.create_session("Board", temp.path().into()).unwrap();
+    engine
+        .post_message(&session.id, "@codex 帮我看一下预览问题")
+        .await
+        .unwrap();
+    let after_post = engine.get_session(&session.id).unwrap();
+    assert_eq!(after_post.title_source, TitleSource::Heuristic);
+
+    let updated = engine.regenerate_session_title(&session.id).await.unwrap();
+    assert_eq!(updated.title_source, TitleSource::Ai);
+    assert!(!updated.title.trim().is_empty());
 }
 
 #[tokio::test]

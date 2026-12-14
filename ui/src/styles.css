@@ -407,6 +407,7 @@ svg {
 }
 
 .center {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -5196,4 +5197,170 @@ td.diff-empty-cell {
   50% {
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--danger) 0%, transparent);
   }
+}
+
+/* Session sidebar search, relative time, and hover actions */
+.session-heading-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.session-heading-actions .new-session-icon.active {
+  color: var(--accent);
+  background: var(--raised);
+}
+.session-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 2px 6px;
+  padding: 4px 7px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--dim);
+}
+.session-search-bar:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+}
+.session-search-bar input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  padding: 0;
+  outline: none;
+}
+.session-search-bar input::placeholder {
+  color: var(--dim);
+}
+.session-search-clear {
+  width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+}
+.session-row {
+  position: relative;
+}
+.session-select small.session-time {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: opacity 120ms ease;
+}
+.session-row-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding-left: 14px;
+  background: linear-gradient(90deg, transparent, var(--raised) 22%);
+  border-radius: 0 8px 8px 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+.session-row-actions .icon-button,
+.session-row-actions .session-rename,
+.session-row-actions .delete {
+  opacity: 1;
+  margin: 0;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+.session-row:hover .session-row-actions,
+.session-row:focus-within .session-row-actions,
+.session-row.regenerating .session-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.session-row:hover .session-select small.session-time,
+.session-row:focus-within .session-select small.session-time,
+.session-row.regenerating .session-select small.session-time {
+  opacity: 0;
+}
+.session-ai-title:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+/* Keep LivePreviewPane mounted for instant tab switching */
+.preview-keepalive {
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+
+/* Floating in-session search bar (Cmd/Ctrl+F) */
+.chat-find-bar {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 7px 5px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  max-width: min(380px, calc(100% - 32px));
+}
+.chat-find-icon {
+  color: var(--dim);
+  flex-shrink: 0;
+}
+.chat-find-input {
+  width: 190px;
+  min-width: 100px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  padding: 2px 4px;
+  outline: none;
+}
+.chat-find-input::placeholder {
+  color: var(--dim);
+}
+.chat-find-count {
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding: 0 4px;
+}
+.chat-find-count.empty {
+  color: var(--danger);
+}
+.chat-find-nav {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+}
+::highlight(session-find-match) {
+  background-color: rgba(250, 204, 21, 0.34);
+  color: inherit;
+}
+::highlight(session-find-active) {
+  background-color: rgba(249, 115, 22, 0.78);
+  color: #ffffff;
+}
+article.chat-find-active-msg {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+  border-radius: 10px;
 }

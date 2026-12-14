@@ -63,6 +63,8 @@ export const api = {
     invoke<Session>("get_session", { sessionId }),
   renameSession: (sessionId: string, title: string) =>
     invoke<Session>("rename_session", { sessionId, title }),
+  regenerateSessionTitle: (sessionId: string) =>
+    invoke<Session>("regenerate_session_title", { sessionId }),
   deleteSession: (sessionId: string) =>
     invoke<void>("delete_session", { sessionId }),
   updateWorkspace: (sessionId: string, workspacePath: string) =>
@@ -98,8 +100,21 @@ export const api = {
   readPreviewFile: (
     target: string,
     workspacePath?: string,
+    knownModifiedMs?: number,
   ): Promise<PreviewFileData> =>
-    invoke<PreviewFileData>("read_preview_file", { target, workspacePath }),
+    invoke<PreviewFileData>("read_preview_file", {
+      target,
+      workspacePath,
+      knownModifiedMs,
+    }),
+  filterExistingPreviewFiles: (
+    targets: string[],
+    workspacePath?: string,
+  ): Promise<string[]> =>
+    invoke<string[]>("filter_existing_preview_files", {
+      targets,
+      workspacePath,
+    }),
   listSkills: (workspacePath: string): Promise<DiscoveredSkill[]> =>
     invoke<DiscoveredSkill[]>("list_skills", { workspacePath }),
   getFileDiff: (workspacePath: string, relativePath: string): Promise<string> =>
@@ -154,6 +169,8 @@ export const api = {
     invoke<void>("start_voice_input", { locale }),
   stopVoiceInput: (): Promise<void> => invoke<void>("stop_voice_input"),
   cancelVoiceInput: (): Promise<void> => invoke<void>("cancel_voice_input"),
+  toggleSmartMaximize: (): Promise<boolean> =>
+    invoke<boolean>("toggle_smart_maximize"),
   onVoiceEvent: (onEvent: (event: VoiceEvent) => void) =>
     listen<VoiceEvent>("agentdance://voice", ({ payload }) => onEvent(payload)),
   onEvent: (onEvent: (event: WorkflowEvent) => void) =>

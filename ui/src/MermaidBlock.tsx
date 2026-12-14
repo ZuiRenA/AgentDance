@@ -5,27 +5,65 @@ import { useTranslations } from "./i18n";
 
 let mermaidQueue: Promise<unknown> = Promise.resolve();
 let mermaidCounter = 0;
+let lastInitializedTheme: "dark" | "light" | null = null;
+const MERMAID_SVG_CACHE = new Map<string, string>();
+const MAX_MERMAID_CACHE = 80;
 
 function readResolvedTheme(): "dark" | "light" {
   return document.documentElement.dataset.theme === "light" ? "light" : "dark";
+}
+
+function cacheKey(code: string, theme: "dark" | "light"): string {
+  return `${theme}\n${code}`;
+}
+
+function getCachedSvg(code: string, theme: "dark" | "light"): string | null {
+  const key = cacheKey(code, theme);
+  const hit = MERMAID_SVG_CACHE.get(key);
+  if (!hit) return null;
+  // Refresh LRU order.
+  MERMAID_SVG_CACHE.delete(key);
+  MERMAID_SVG_CACHE.set(key, hit);
+  return hit;
+}
+
+function setCachedSvg(code: string, theme: "dark" | "light", svg: string) {
+  const key = cacheKey(code, theme);
+  if (MERMAID_SVG_CACHE.has(key)) {
+    MERMAID_SVG_CACHE.delete(key);
+  } else if (MERMAID_SVG_CACHE.size >= MAX_MERMAID_CACHE) {
+    const oldest = MERMAID_SVG_CACHE.keys().next().value;
+    if (oldest !== undefined) MERMAID_SVG_CACHE.delete(oldest);
+  }
+  MERMAID_SVG_CACHE.set(key, svg);
 }
 
 function renderMermaidSvg(
   code: string,
   theme: "dark" | "light",
 ): Promise<string> {
+  const trimmed = code.trim();
+  const cached = getCachedSvg(trimmed, theme);
+  if (cached) return Promise.resolve(cached);
+
   const job = mermaidQueue.then(async () => {
+    const cachedAgain = getCachedSvg(trimmed, theme);
+    if (cachedAgain) return cachedAgain;
     const { default: mermaid } = await import("mermaid");
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: "strict",
-      theme: theme === "dark" ? "dark" : "default",
-      flowchart: { htmlLabels: true, curve: "basis" },
-      suppressErrorRendering: true,
-    });
+    if (lastInitializedTheme !== theme) {
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: theme === "dark" ? "dark" : "default",
+        flowchart: { htmlLabels: true, curve: "basis" },
+        suppressErrorRendering: true,
+      });
+      lastInitializedTheme = theme;
+    }
     const id = `agy-mermaid-${++mermaidCounter}`;
     try {
-      const { svg } = await mermaid.render(id, code.trim());
+      const { svg } = await mermaid.render(id, trimmed);
+      setCachedSvg(trimmed, theme, svg);
       return svg;
     } finally {
       document.getElementById(`d${id}`)?.remove();
@@ -39,7 +77,9 @@ export function MermaidBlock({ code }: { code: string }) {
   const t = useTranslations();
   const blockId = useId();
   const [theme, setTheme] = useState<"dark" | "light">(readResolvedTheme);
-  const [svg, setSvg] = useState<string>("");
+  const [svg, setSvg] = useState<string>(
+    () => getCachedSvg(code.trim(), readResolvedTheme()) ?? "",
+  );
   const [failed, setFailed] = useState(false);
   const [showSource, setShowSource] = useState(false);
   const [zoomed, setZoomed] = useState(false);
@@ -59,6 +99,12 @@ export function MermaidBlock({ code }: { code: string }) {
     const trimmed = code.trim();
     if (!trimmed) {
       setSvg("");
+      setFailed(false);
+      return;
+    }
+    const cached = getCachedSvg(trimmed, theme);
+    if (cached) {
+      setSvg(cached);
       setFailed(false);
       return;
     }

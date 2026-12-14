@@ -65,6 +65,7 @@ import type {
   Artifact,
   ChangedFile,
   CliPreset,
+  Message,
   Preset,
   Provider,
   ProviderConfig,
@@ -214,6 +215,7 @@ function DiffStatBar({
 
 export function Inspector({
   artifacts,
+  messages,
   workspacePath,
   refreshKey,
   bootstrap,
@@ -224,6 +226,7 @@ export function Inspector({
   close,
 }: {
   artifacts: Artifact[];
+  messages: Message[];
   workspacePath?: string;
   refreshKey?: string;
   bootstrap: Bootstrap | null;
@@ -237,6 +240,7 @@ export function Inspector({
   const [tab, setTab] = useState<"changes" | "preview" | "artifacts" | "mcp">(
     "changes",
   );
+  const [previewMounted, setPreviewMounted] = useState(false);
   const [selected, setSelected] = useState("");
   const [previewTargetPath, setPreviewTargetPath] = useState<string | null>(
     null,
@@ -288,8 +292,15 @@ export function Inspector({
   }
 
   useEffect(() => {
+    if (tab === "preview" && !previewMounted) {
+      setPreviewMounted(true);
+    }
+  }, [tab, previewMounted]);
+
+  useEffect(() => {
     if (!previewRequest?.path) return;
     setPreviewTargetPath(previewRequest.path);
+    setPreviewMounted(true);
     setTab("preview");
   }, [previewRequest?.path, previewRequest?.seq]);
 
@@ -712,15 +723,7 @@ export function Inspector({
               <strong>{t.notGitRepo}</strong>
             </div>
           )
-        ) : tab === "preview" ? (
-          <LivePreviewPane
-            workspacePath={workspacePath}
-            changedFiles={changes?.files ?? []}
-            artifacts={visibleArtifacts}
-            requestedPath={previewTargetPath}
-            refreshKey={refreshKey}
-          />
-        ) : tab === "artifacts" ? (
+        ) : tab === "preview" ? null : tab === "artifacts" ? (
           artifact ? (
             <>
               <div className="artifact-list">
@@ -808,6 +811,21 @@ export function Inspector({
                 </section>
               ))}
           </>
+        )}
+        {previewMounted && (
+          <div
+            className="preview-keepalive"
+            style={{ display: tab === "preview" ? "flex" : "none" }}
+          >
+            <LivePreviewPane
+              active={tab === "preview"}
+              workspacePath={workspacePath}
+              messages={messages}
+              artifacts={visibleArtifacts}
+              requestedPath={previewTargetPath}
+              refreshKey={refreshKey}
+            />
+          </div>
         )}
       </div>
     </aside>

@@ -128,8 +128,9 @@ impl Store {
             }
         }
         sessions.sort_by(|a, b| {
-            b.updated_at
-                .cmp(&a.updated_at)
+            b.last_activity_at()
+                .cmp(&a.last_activity_at())
+                .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| a.id.cmp(&b.id))
         });
         Ok(sessions)

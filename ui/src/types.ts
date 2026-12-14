@@ -49,9 +49,12 @@ export interface Artifact {
   created_at: string;
 }
 
+export type TitleSource = "default" | "heuristic" | "ai" | "manual";
+
 export interface Session {
   id: string;
   title: string;
+  title_source?: TitleSource;
   workspace_path: string;
   messages: Message[];
   artifacts: Artifact[];
@@ -197,6 +200,7 @@ export interface PreviewFileData {
   kind: "html" | "markdown";
   content: string;
   modified_ms: number;
+  unchanged?: boolean;
 }
 
 export interface CliPreset {

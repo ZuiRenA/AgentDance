@@ -47,6 +47,7 @@ pub fn run() {
             commands::get_session,
             commands::delete_session,
             commands::rename_session,
+            commands::regenerate_session_title,
             commands::update_session_workspace,
             commands::post_board_message,
             commands::cancel_session_run,
@@ -59,6 +60,7 @@ pub fn run() {
             commands::get_workspace_changes,
             commands::list_workspace_files,
             commands::read_preview_file,
+            commands::filter_existing_preview_files,
             commands::list_skills,
             commands::get_file_diff,
             commands::save_attachment,
@@ -70,6 +72,7 @@ pub fn run() {
             commands::start_voice_input,
             commands::stop_voice_input,
             commands::cancel_voice_input,
+            commands::toggle_smart_maximize,
         ])
         .run(tauri::generate_context!())
         .expect("running AgentDance desktop");

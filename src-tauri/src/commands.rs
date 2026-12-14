@@ -118,7 +118,8 @@ pub(crate) async fn post_board_message(
         .await
         .map_err(error_text)?;
     let session = engine.get_session(&session_id).map_err(error_text)?;
-    engine.inner().maybe_spawn_auto_compact(session_id);
+    engine.inner().maybe_spawn_auto_compact(session_id.clone());
+    engine.inner().maybe_spawn_auto_title(session_id);
     Ok(session)
 }
 
@@ -200,8 +201,21 @@ pub(crate) async fn run_pipeline(
     session_id: String,
     cwd: PathBuf,
 ) -> CommandResult<PipelineRun> {
-    engine
+    let run = engine
         .run_pipeline(&preset_id, &goal, cwd, Some(&session_id))
+        .await
+        .map_err(error_text)?;
+    engine.inner().maybe_spawn_auto_title(session_id);
+    Ok(run)
+}
+
+#[tauri::command]
+pub(crate) async fn regenerate_session_title(
+    engine: Engine<'_>,
+    session_id: String,
+) -> CommandResult<Session> {
+    engine
+        .regenerate_session_title(&session_id)
         .await
         .map_err(error_text)
 }
@@ -224,7 +238,8 @@ pub(crate) async fn run_board_workflow(
         .await
         .map_err(error_text)?;
     let session = engine.get_session(&session_id).map_err(error_text)?;
-    engine.inner().maybe_spawn_auto_compact(session_id);
+    engine.inner().maybe_spawn_auto_compact(session_id.clone());
+    engine.inner().maybe_spawn_auto_title(session_id);
     Ok(session)
 }
 
@@ -653,12 +668,14 @@ pub(crate) struct PreviewFileData {
     pub kind: String,
     pub content: String,
     pub modified_ms: u64,
+    pub unchanged: bool,
 }
 
 #[tauri::command]
 pub(crate) async fn read_preview_file(
     target: String,
     workspace_path: Option<PathBuf>,
+    known_modified_ms: Option<u64>,
 ) -> CommandResult<PreviewFileData> {
     let path = resolve_local_path(&target, workspace_path.as_ref())?;
     tauri::async_runtime::spawn_blocking(move || -> CommandResult<PreviewFileData> {
@@ -687,7 +704,6 @@ pub(crate) async fn read_preview_file(
                 meta.len()
             ));
         }
-        let content = std::fs::read_to_string(&path).map_err(error_text)?;
         let modified_ms = meta
             .modified()
             .ok()
@@ -699,16 +715,62 @@ pub(crate) async fn read_preview_file(
             .and_then(|n| n.to_str())
             .unwrap_or("preview")
             .to_owned();
+        if known_modified_ms.is_some_and(|known| known == modified_ms && modified_ms > 0) {
+            return Ok(PreviewFileData {
+                path: path.to_string_lossy().into_owned(),
+                name,
+                kind: kind.to_owned(),
+                content: String::new(),
+                modified_ms,
+                unchanged: true,
+            });
+        }
+        let content = std::fs::read_to_string(&path).map_err(error_text)?;
         Ok(PreviewFileData {
             path: path.to_string_lossy().into_owned(),
             name,
             kind: kind.to_owned(),
             content,
             modified_ms,
+            unchanged: false,
         })
     })
     .await
     .map_err(error_text)?
+}
+
+#[tauri::command]
+pub(crate) async fn filter_existing_preview_files(
+    targets: Vec<String>,
+    workspace_path: Option<PathBuf>,
+) -> CommandResult<Vec<String>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut seen = std::collections::HashSet::new();
+        let mut existing = Vec::new();
+        for target in targets {
+            if let Ok(path) = resolve_local_path(&target, workspace_path.as_ref()) {
+                if !path.is_file() {
+                    continue;
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(ext.as_str(), "html" | "htm" | "svg" | "md" | "markdown" | "mdx") {
+                    continue;
+                }
+                let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+                let text = canonical.to_string_lossy().into_owned();
+                if seen.insert(text.clone()) {
+                    existing.push(text);
+                }
+            }
+        }
+        existing
+    })
+    .await
+    .map_err(error_text)
 }
 
 #[tauri::command]
@@ -773,4 +835,38 @@ pub(crate) async fn open_provider_cli(
     })
     .await
     .map_err(error_text)?
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn agentdance_macos_toggle_smart_maximize(ns_window_ptr: *mut std::ffi::c_void) -> bool;
+}
+
+#[tauri::command]
+pub(crate) async fn toggle_smart_maximize(window: tauri::WebviewWindow) -> CommandResult<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let win = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let result = win.ns_window().map_err(error_text).map(|ptr| unsafe {
+                    agentdance_macos_toggle_smart_maximize(ptr)
+                });
+                let _ = tx.send(result);
+            })
+            .map_err(error_text)?;
+        rx.await.map_err(error_text)?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let maximized = window.is_maximized().map_err(error_text)?;
+        if maximized {
+            window.unmaximize().map_err(error_text)?;
+            Ok(false)
+        } else {
+            window.maximize().map_err(error_text)?;
+            Ok(true)
+        }
+    }
 }

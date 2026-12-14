@@ -14,10 +14,12 @@ import {
   FolderPlus,
   Gauge,
   Languages,
+  Loader2,
   Square,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Monitor,
   Moon,
   Sun,
@@ -41,6 +43,7 @@ import {
   Plus,
   Pencil,
   RefreshCw,
+  Search,
   Settings2,
   Shield,
   ShieldAlert,
@@ -268,20 +271,82 @@ function ActivityTrace({
   );
 }
 
+function sessionLastActivityAt(session: Session): string {
+  let latest = "";
+  for (const message of session.messages) {
+    if (message.author === "system") continue;
+    if (message.created_at > latest) latest = message.created_at;
+  }
+  return latest || session.created_at;
+}
+
+function compareSessionsByActivity(a: Session, b: Session): number {
+  const actCmp = sessionLastActivityAt(b).localeCompare(
+    sessionLastActivityAt(a),
+  );
+  if (actCmp !== 0) return actCmp;
+  const createdCmp = b.created_at.localeCompare(a.created_at);
+  if (createdCmp !== 0) return createdCmp;
+  return a.id.localeCompare(b.id);
+}
+
+function formatSessionRelativeTime(
+  iso: string,
+  t: ReturnType<typeof useTranslations>,
+  nowMs: number,
+): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return t.timeJustNow;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const date = new Date(ts);
+  const nowDate = new Date(nowMs);
+  const sameDay =
+    date.getFullYear() === nowDate.getFullYear() &&
+    date.getMonth() === nowDate.getMonth() &&
+    date.getDate() === nowDate.getDate();
+  if (sameDay) {
+    return `${Math.floor(diffMin / 60)}h`;
+  }
+  const yesterday = new Date(nowDate);
+  yesterday.setDate(nowDate.getDate() - 1);
+  if (
+    date.getFullYear() === yesterday.getFullYear() &&
+    date.getMonth() === yesterday.getMonth() &&
+    date.getDate() === yesterday.getDate()
+  ) {
+    return t.timeYesterday;
+  }
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  if (date.getFullYear() === nowDate.getFullYear()) {
+    return `${m}-${d}`;
+  }
+  return `${String(date.getFullYear()).slice(-2)}-${m}-${d}`;
+}
+
 function SessionRow({
   session,
   active,
   running,
+  regenerating,
+  nowMs,
   select,
   remove,
   rename,
+  regenerateTitle,
 }: {
   session: Session;
   active: boolean;
   running: boolean;
+  regenerating: boolean;
+  nowMs: number;
   select: () => void;
   remove: () => void;
   rename: (title: string) => void;
+  regenerateTitle: () => void;
 }) {
   const t = useTranslations();
   const [confirming, setConfirming] = useState(false);
@@ -324,8 +389,18 @@ function SessionRow({
     const next = title.trim();
     if (save && next && next !== session.title) rename(next);
   }
+  const lastAt = sessionLastActivityAt(session);
+  const relativeTime = formatSessionRelativeTime(lastAt, t, nowMs);
+  const hasMessages = session.messages.some((m) => m.author !== "system");
   return (
-    <div ref={root} className={"session-row " + (active ? "active" : "")}>
+    <div
+      ref={root}
+      className={
+        "session-row" +
+        (active ? " active" : "") +
+        (regenerating ? " regenerating" : "")
+      }
+    >
       {editing ? (
         <input
           ref={input}
@@ -346,6 +421,7 @@ function SessionRow({
         <button
           className="session-select"
           aria-current={active ? "true" : undefined}
+          title={`${session.title} · ${session.messages.length}`}
           onClick={select}
         >
           {running ? (
@@ -358,7 +434,9 @@ function SessionRow({
             <MessageSquare size={15} />
           )}
           <span onDoubleClick={startRename}>{session.title}</span>
-          {!confirming && <small>{session.messages.length}</small>}
+          {!confirming && relativeTime && (
+            <small className="session-time">{relativeTime}</small>
+          )}
         </button>
       )}
       {confirming ? (
@@ -383,25 +461,45 @@ function SessionRow({
         </div>
       ) : (
         !editing && (
-          <>
+          <div className="session-row-actions">
+            {hasMessages && (
+              <button
+                type="button"
+                className="icon-button session-ai-title"
+                title={regenerating ? t.regeneratingTitle : t.regenerateTitle}
+                aria-label={
+                  regenerating ? t.regeneratingTitle : t.regenerateTitle
+                }
+                disabled={regenerating}
+                onClick={regenerateTitle}
+              >
+                {regenerating ? (
+                  <Loader2 size={13} className="spinning" />
+                ) : (
+                  <Sparkles size={13} />
+                )}
+              </button>
+            )}
             <button
+              type="button"
               className="icon-button session-rename"
               title={t.renameSession}
               aria-label={t.renameSession}
               onClick={startRename}
             >
-              <Pencil size={14} />
+              <Pencil size={13} />
             </button>
             <button
+              type="button"
               className="icon-button delete"
               title={t.deleteSession}
               aria-label={t.deletePrefix + session.title}
               disabled={running}
               onClick={() => setConfirming(true)}
             >
-              <Trash2 size={14} />
+              <Trash2 size={13} />
             </button>
-          </>
+          </div>
         )
       )}
     </div>
@@ -2464,7 +2562,30 @@ function Studio({
 }) {
   const t = useTranslations();
   const language = useContext(LanguageContext);
+  const titlebarRef = useRef<HTMLElement | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
+  const [sessionQuery, setSessionQuery] = useState("");
+  const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const [chatFindOpen, setChatFindOpen] = useState(false);
+  const [chatFindQuery, setChatFindQuery] = useState("");
+  const [chatFindIndex, setChatFindIndex] = useState(0);
+  const [chatFindTotal, setChatFindTotal] = useState(0);
+  const chatFindInputRef = useRef<HTMLInputElement | null>(null);
+  const chatFindRangesRef = useRef<Range[]>([]);
+  const [regeneratingTitleIds, setRegeneratingTitleIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [clockNowMs, setClockNowMs] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setClockNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  useEffect(() => {
+    if (sessionSearchOpen) {
+      sessionSearchInputRef.current?.focus();
+    }
+  }, [sessionSearchOpen]);
   const [activeId, setActiveId] = useState("");
   const [usageVersion, setUsageVersion] = useState(0);
   const [voiceState, setVoiceState] = useState<"idle" | "starting" | "listening">("idle");
@@ -2589,9 +2710,23 @@ function Studio({
   const project = config?.workspaces.find(
     (item) => item.id === config.active_workspace_id,
   );
-  const visibleSessions = project
-    ? sessions.filter((session) => session.workspace_path === project.path)
-    : sessions;
+  const visibleSessions = useMemo(() => {
+    const scoped = project
+      ? sessions.filter((session) => session.workspace_path === project.path)
+      : sessions;
+    return [...scoped].sort(compareSessionsByActivity);
+  }, [project, sessions]);
+  const filteredSessions = useMemo(() => {
+    const q = sessionQuery.trim().toLowerCase();
+    if (!q) return visibleSessions;
+    return visibleSessions.filter(
+      (session) =>
+        session.title.toLowerCase().includes(q) ||
+        session.messages.some((message) =>
+          message.content.toLowerCase().includes(q),
+        ),
+    );
+  }, [visibleSessions, sessionQuery]);
   const active = visibleSessions.find((session) => session.id === activeId);
   const activeRunning = Boolean(activeId && runningSessions[activeId]);
   const runningCount = Object.keys(runningSessions).length;
@@ -2809,7 +2944,7 @@ function Studio({
           }
         : session;
       return [merged, ...current.filter((item) => item.id !== session.id)].sort(
-        (a, b) => b.updated_at.localeCompare(a.updated_at),
+        compareSessionsByActivity,
       );
     });
   }
@@ -2958,29 +3093,41 @@ function Studio({
           return;
         }
         if (event.type === "message_added" || event.type === "artifact_added") {
-          setSessions((current) =>
-            current.map((session) => {
+          setSessions((current) => {
+            let changed = false;
+            const next = current.map((session) => {
               if (session.id !== sessionId) return session;
               if (event.type === "message_added") {
-                return session.messages.some(
-                  (item) => item.id === event.message.id,
-                )
-                  ? session
-                  : {
-                      ...session,
-                      messages: [...session.messages, event.message],
-                    };
+                if (
+                  session.messages.some((item) => item.id === event.message.id)
+                ) {
+                  return session;
+                }
+                changed = true;
+                return {
+                  ...session,
+                  messages: [...session.messages, event.message],
+                  updated_at:
+                    event.message.created_at > session.updated_at
+                      ? event.message.created_at
+                      : session.updated_at,
+                };
               }
-              return session.artifacts.some(
-                (item) => item.id === event.artifact.id,
-              )
-                ? session
-                : {
-                    ...session,
-                    artifacts: [...session.artifacts, event.artifact],
-                  };
-            }),
-          );
+              if (
+                session.artifacts.some((item) => item.id === event.artifact.id)
+              ) {
+                return session;
+              }
+              changed = true;
+              return {
+                ...session,
+                artifacts: [...session.artifacts, event.artifact],
+              };
+            });
+            return changed && event.type === "message_added"
+              ? next.sort(compareSessionsByActivity)
+              : next;
+          });
           return;
         }
         if (!runningRef.current[sessionId]) return;
@@ -3881,16 +4028,330 @@ function Studio({
       ? (effectivePresets.find((p) => p.id === activeProgress.presetId) ?? null)
       : null;
 
+  useEffect(() => {
+    const el = titlebarRef.current;
+    if (!el) return;
+    let downX = 0;
+    let downY = 0;
+    let armed = false;
+
+    const isInteractive = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      return Boolean(
+        target.closest(
+          "button, a, input, select, textarea, label, [role='button'], .titlebar-actions",
+        ),
+      );
+    };
+
+    const onMouseDown = (event: MouseEvent) => {
+      if (
+        event.button !== 0 ||
+        event.detail !== 2 ||
+        isInteractive(event.target)
+      ) {
+        armed = false;
+        return;
+      }
+      downX = event.clientX;
+      downY = event.clientY;
+      armed = true;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+
+    const onMouseUp = (event: MouseEvent) => {
+      if (
+        event.button !== 0 ||
+        event.detail !== 2 ||
+        isInteractive(event.target)
+      ) {
+        armed = false;
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const moved =
+        Math.abs(event.clientX - downX) > 4 ||
+        Math.abs(event.clientY - downY) > 4;
+      if (armed && !moved) {
+        void api.toggleSmartMaximize();
+      }
+      armed = false;
+    };
+
+    el.addEventListener("mousedown", onMouseDown);
+    el.addEventListener("mouseup", onMouseUp);
+    return () => {
+      el.removeEventListener("mousedown", onMouseDown);
+      el.removeEventListener("mouseup", onMouseUp);
+    };
+  }, []);
+
+  function clearChatFindHighlights() {
+    const cssApi = (
+      globalThis as unknown as {
+        CSS?: {
+          highlights?: {
+            set(name: string, h: unknown): void;
+            delete(name: string): boolean;
+          };
+        };
+      }
+    ).CSS?.highlights;
+    cssApi?.delete("session-find-match");
+    cssApi?.delete("session-find-active");
+    timeline.current
+      ?.querySelectorAll(".chat-find-active-msg")
+      .forEach((node) => node.classList.remove("chat-find-active-msg"));
+  }
+
+  function applyActiveChatFindMatch(index: number, shouldScroll: boolean) {
+    const ranges = chatFindRangesRef.current;
+    const cssApi = (
+      globalThis as unknown as {
+        CSS?: {
+          highlights?: {
+            set(name: string, h: unknown): void;
+            delete(name: string): boolean;
+          };
+        };
+        Highlight?: new (...ranges: Range[]) => unknown;
+      }
+    ).CSS?.highlights;
+    const HighlightCtor = (
+      globalThis as unknown as {
+        Highlight?: new (...ranges: Range[]) => unknown;
+      }
+    ).Highlight;
+
+    timeline.current
+      ?.querySelectorAll(".chat-find-active-msg")
+      .forEach((node) => node.classList.remove("chat-find-active-msg"));
+
+    if (!ranges.length || index < 0 || index >= ranges.length) {
+      cssApi?.delete("session-find-active");
+      return;
+    }
+
+    const activeRange = ranges[index];
+    if (cssApi && HighlightCtor) {
+      try {
+        cssApi.set("session-find-active", new HighlightCtor(activeRange));
+      } catch {
+        // Ignore stale range errors if DOM changed mid-frame.
+      }
+    }
+
+    const startEl =
+      activeRange.startContainer instanceof Element
+        ? activeRange.startContainer
+        : activeRange.startContainer.parentElement;
+    const article = startEl?.closest<HTMLElement>("article[data-message-id]");
+    article?.classList.add("chat-find-active-msg");
+
+    if (shouldScroll && timeline.current) {
+      const container = timeline.current;
+      const rangeRect = activeRange.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      if (rangeRect.height > 0 || rangeRect.width > 0) {
+        const targetTop =
+          container.scrollTop +
+          (rangeRect.top - containerRect.top) -
+          container.clientHeight * 0.38;
+        follow.current = false;
+        container.scrollTo({
+          top: Math.max(0, targetTop),
+          behavior: "smooth",
+        });
+      } else {
+        follow.current = false;
+        article?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
+  }
+
+  function openChatFind() {
+    if (!active) return;
+    setChatFindOpen(true);
+    requestAnimationFrame(() => {
+      const input = chatFindInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+  }
+
+  function closeChatFind() {
+    setChatFindOpen(false);
+    chatFindRangesRef.current = [];
+    setChatFindTotal(0);
+    setChatFindIndex(0);
+    clearChatFindHighlights();
+  }
+
+  function stepChatFind(delta: 1 | -1) {
+    const total = chatFindRangesRef.current.length;
+    if (!total) return;
+    const next = (chatFindIndex + delta + total) % total;
+    setChatFindIndex(next);
+    applyActiveChatFindMatch(next, true);
+  }
+
+  useEffect(() => {
+    const onGlobalKeyDown = (event: KeyboardEvent) => {
+      if (settings) return;
+      const isMod = event.metaKey || event.ctrlKey;
+      const key = event.key.toLowerCase();
+      if (isMod && !event.altKey && !event.shiftKey && key === "f") {
+        if (!active) return;
+        event.preventDefault();
+        openChatFind();
+        return;
+      }
+      if (!chatFindOpen) return;
+      if ((isMod && !event.altKey && key === "g") || event.key === "F3") {
+        event.preventDefault();
+        stepChatFind(event.shiftKey ? -1 : 1);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeChatFind();
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings, active, chatFindOpen, chatFindIndex]);
+
+  useEffect(() => {
+    if (!chatFindOpen) {
+      chatFindRangesRef.current = [];
+      setChatFindTotal(0);
+      setChatFindIndex(0);
+      clearChatFindHighlights();
+      return;
+    }
+    const query = chatFindQuery.trim();
+    if (!query || !timeline.current) {
+      chatFindRangesRef.current = [];
+      setChatFindTotal(0);
+      setChatFindIndex(0);
+      clearChatFindHighlights();
+      return;
+    }
+
+    const frame = requestAnimationFrame(() => {
+      const container = timeline.current;
+      if (!container) return;
+      const lowerQuery = query.toLowerCase();
+      const queryLen = query.length;
+      const ranges: Range[] = [];
+      const MAX_MATCHES = 500;
+      const articles = container.querySelectorAll<HTMLElement>(
+        "article[data-message-id]",
+      );
+
+      for (const article of articles) {
+        if (ranges.length >= MAX_MATCHES) break;
+        const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+          if (ranges.length >= MAX_MATCHES) break;
+          const textNode = node as Text;
+          const raw = textNode.data;
+          if (!raw || raw.length < queryLen) continue;
+          const parent = textNode.parentElement;
+          if (
+            !parent ||
+            parent.closest(
+              "button, svg, .message-actions, .choice-card-actions, [aria-hidden='true']",
+            )
+          ) {
+            continue;
+          }
+          // Skip collapsed/hidden disclosure content.
+          if (parent.offsetParent === null && getComputedStyle(parent).position !== "fixed") {
+            continue;
+          }
+          const lowerText = raw.toLowerCase();
+          let pos = 0;
+          while (ranges.length < MAX_MATCHES) {
+            const hit = lowerText.indexOf(lowerQuery, pos);
+            if (hit === -1) break;
+            const range = document.createRange();
+            range.setStart(textNode, hit);
+            range.setEnd(textNode, hit + queryLen);
+            ranges.push(range);
+            pos = hit + queryLen;
+          }
+        }
+      }
+
+      chatFindRangesRef.current = ranges;
+      setChatFindTotal(ranges.length);
+
+      const cssApi = (
+        globalThis as unknown as {
+          CSS?: {
+            highlights?: {
+              set(name: string, h: unknown): void;
+              delete(name: string): boolean;
+            };
+          };
+        }
+      ).CSS?.highlights;
+      const HighlightCtor = (
+        globalThis as unknown as {
+          Highlight?: new (...ranges: Range[]) => unknown;
+        }
+      ).Highlight;
+
+      if (cssApi && HighlightCtor) {
+        if (ranges.length) {
+          cssApi.set("session-find-match", new HighlightCtor(...ranges));
+        } else {
+          cssApi.delete("session-find-match");
+        }
+      }
+
+      const nextIndex = ranges.length ? 0 : 0;
+      setChatFindIndex(nextIndex);
+      applyActiveChatFindMatch(nextIndex, ranges.length > 0);
+    });
+
+    return () => {
+      cancelAnimationFrame(frame);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatFindOpen, chatFindQuery, active?.id, active?.messages.length]);
+
+  useEffect(() => {
+    return () => clearChatFindHighlights();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   return (
     <div
       className="app"
       data-antigravity={bootstrap?.config.providers.gemini?.binary === "agy"}
     >
-      <header className="titlebar" data-tauri-drag-region>
+      <header ref={titlebarRef} className="titlebar" data-tauri-drag-region>
         <span className="brand" data-tauri-drag-region>
           <GitFork size={16} /> AgentDance
         </span>
         <div className="titlebar-actions">
+          <button
+            type="button"
+            className="icon-button"
+            title={t.findInSession}
+            aria-label={t.findInSession}
+            aria-pressed={chatFindOpen}
+            disabled={!active || settings}
+            onClick={() => (chatFindOpen ? closeChatFind() : openChatFind())}
+          >
+            <Search size={15} />
+          </button>
           <button
             className="icon-button"
             title={t.theme + " · " + t[theme]}
@@ -4198,26 +4659,85 @@ function Studio({
             <div className="section-heading session-heading">
               <span className="session-heading-icon" title={t.sessions}>
                 <MessageSquare size={13} />
-                <span className="session-count">{visibleSessions.length}</span>
+                <span className="session-count">{filteredSessions.length}</span>
               </span>
-              <button
-                type="button"
-                className="icon-button new-session-icon"
-                title={t.newSession}
-                aria-label={t.newSession}
-                disabled={!bootstrap}
-                onClick={() => createSession()}
-              >
-                <Plus size={15} />
-              </button>
+              <div className="session-heading-actions">
+                <button
+                  type="button"
+                  className={
+                    "icon-button new-session-icon" +
+                    (sessionSearchOpen || sessionQuery ? " active" : "")
+                  }
+                  title={t.searchSessions}
+                  aria-label={t.searchSessions}
+                  aria-pressed={sessionSearchOpen || Boolean(sessionQuery)}
+                  disabled={!bootstrap}
+                  onClick={() => {
+                    if (sessionSearchOpen && !sessionQuery) {
+                      setSessionSearchOpen(false);
+                    } else if (sessionSearchOpen && sessionQuery) {
+                      setSessionQuery("");
+                      setSessionSearchOpen(false);
+                    } else {
+                      setSessionSearchOpen(true);
+                    }
+                  }}
+                >
+                  <Search size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button new-session-icon"
+                  title={t.newSession}
+                  aria-label={t.newSession}
+                  disabled={!bootstrap}
+                  onClick={() => createSession()}
+                >
+                  <Plus size={15} />
+                </button>
+              </div>
             </div>
-            {visibleSessions.length ? (
-              visibleSessions.map((session) => (
+            {(sessionSearchOpen || sessionQuery) && (
+              <div className="session-search-bar">
+                <Search size={12} />
+                <input
+                  ref={sessionSearchInputRef}
+                  type="text"
+                  value={sessionQuery}
+                  placeholder={t.searchSessions}
+                  aria-label={t.searchSessions}
+                  onChange={(event) => setSessionQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      setSessionQuery("");
+                      setSessionSearchOpen(false);
+                    }
+                  }}
+                />
+                {sessionQuery && (
+                  <button
+                    type="button"
+                    className="icon-button session-search-clear"
+                    aria-label={t.cancelDelete}
+                    onClick={() => {
+                      setSessionQuery("");
+                      sessionSearchInputRef.current?.focus();
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+            )}
+            {filteredSessions.length ? (
+              filteredSessions.map((session) => (
                 <SessionRow
                   key={session.id}
                   session={session}
                   active={activeId === session.id}
                   running={Boolean(runningSessions[session.id])}
+                  regenerating={Boolean(regeneratingTitleIds[session.id])}
+                  nowMs={clockNowMs}
                   select={() => selectSession(session.id)}
                   remove={() => deleteSession(session)}
                   rename={(title) =>
@@ -4232,6 +4752,7 @@ function Studio({
                             ? {
                                 ...item,
                                 title: updated.title,
+                                title_source: updated.title_source,
                                 updated_at: updated.updated_at,
                               }
                             : item,
@@ -4239,15 +4760,49 @@ function Studio({
                       );
                     })
                   }
+                  regenerateTitle={() => {
+                    if (regeneratingTitleIds[session.id]) return;
+                    setRegeneratingTitleIds((prev) => ({
+                      ...prev,
+                      [session.id]: true,
+                    }));
+                    void change(async () => {
+                      try {
+                        const updated = await api.regenerateSessionTitle(
+                          session.id,
+                        );
+                        setSessions((current) =>
+                          current.map((item) =>
+                            item.id === session.id
+                              ? {
+                                  ...item,
+                                  title: updated.title,
+                                  title_source: updated.title_source,
+                                  updated_at: updated.updated_at,
+                                }
+                              : item,
+                          ),
+                        );
+                      } finally {
+                        setRegeneratingTitleIds((prev) => {
+                          const next = { ...prev };
+                          delete next[session.id];
+                          return next;
+                        });
+                      }
+                    });
+                  }}
                 />
               ))
             ) : (
               <p className="muted">
-                {bootstrap
-                  ? t.noSessions
-                  : error
-                    ? t.sessionsUnavailable
-                    : t.loadingSessions}
+                {sessionQuery.trim()
+                  ? t.noMatchingSessions
+                  : bootstrap
+                    ? t.noSessions
+                    : error
+                      ? t.sessionsUnavailable
+                      : t.loadingSessions}
               </p>
             )}
           </div>
@@ -4379,6 +4934,75 @@ function Studio({
           </footer>
         </aside>
         <main className="center">
+          {chatFindOpen && (
+            <div
+              className="chat-find-bar"
+              role="search"
+              aria-label={t.findInSession}
+            >
+              <Search size={13} className="chat-find-icon" />
+              <input
+                ref={chatFindInputRef}
+                type="text"
+                className="chat-find-input"
+                value={chatFindQuery}
+                placeholder={t.findInSessionPlaceholder}
+                aria-label={t.findInSessionPlaceholder}
+                onChange={(event) => setChatFindQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229)
+                    return;
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    stepChatFind(event.shiftKey ? -1 : 1);
+                  } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    closeChatFind();
+                  }
+                }}
+              />
+              {chatFindQuery.trim() && (
+                <span
+                  className={
+                    "chat-find-count" + (chatFindTotal === 0 ? " empty" : "")
+                  }
+                >
+                  {chatFindTotal > 0
+                    ? `${chatFindIndex + 1} / ${chatFindTotal}`
+                    : t.findNoMatches}
+                </span>
+              )}
+              <button
+                type="button"
+                className="icon-button chat-find-nav"
+                title={t.findPrevMatch}
+                aria-label={t.findPrevMatch}
+                disabled={chatFindTotal === 0}
+                onClick={() => stepChatFind(-1)}
+              >
+                <ChevronUp size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-button chat-find-nav"
+                title={t.findNextMatch}
+                aria-label={t.findNextMatch}
+                disabled={chatFindTotal === 0}
+                onClick={() => stepChatFind(1)}
+              >
+                <ChevronDown size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-button chat-find-nav"
+                title={t.closeFind}
+                aria-label={t.closeFind}
+                onClick={closeChatFind}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
           {error && (
             <div className="error app-error" role="alert">
               {error}
@@ -5310,6 +5934,7 @@ function Studio({
           <Inspector
             key={activeId}
             artifacts={active?.artifacts ?? []}
+            messages={active?.messages ?? []}
             workspacePath={
               active?.workspace_path ??
               project?.path ??

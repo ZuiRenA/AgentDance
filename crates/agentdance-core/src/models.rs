@@ -143,10 +143,22 @@ pub struct Artifact {
     pub created_by: Author,
     pub created_at: DateTime<Utc>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleSource {
+    #[default]
+    Default,
+    Heuristic,
+    Ai,
+    Manual,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub title: String,
+    #[serde(default)]
+    pub title_source: TitleSource,
     pub workspace_path: PathBuf,
     pub messages: Vec<Message>,
     pub artifacts: Vec<Artifact>,
@@ -158,6 +170,20 @@ pub struct Session {
     pub compacted_message_count: usize,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl Session {
+    /// Latest timestamp of a real conversation message (user or agent), ignoring
+    /// system maintenance notices (e.g. auto-compaction). Falls back to `created_at`
+    /// for freshly created empty sessions.
+    pub fn last_activity_at(&self) -> DateTime<Utc> {
+        self.messages
+            .iter()
+            .filter(|message| !matches!(message.author, Author::System))
+            .map(|message| message.created_at)
+            .max()
+            .unwrap_or(self.created_at)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
