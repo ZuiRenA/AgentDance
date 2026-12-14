@@ -1576,6 +1576,15 @@ const CODEX_WORKSPACE_APPROVAL: [&str; 4] = [
     "sandbox_mode=\"workspace-write\"",
 ];
 
+const CODEX_AUTO_REVIEW_RESUME: [&str; 6] = [
+    "-c",
+    "approval_policy=\"on-request\"",
+    "-c",
+    "approvals_reviewer=\"auto_review\"",
+    "-c",
+    "sandbox_mode=\"workspace-write\"",
+];
+
 fn has_option(config: &ProviderConfig, options: &[&str]) -> bool {
     config
         .args
@@ -1675,10 +1684,13 @@ fn codex_resume_args(
     }
     if config.auto_approve && !custom_approval {
         match permission_mode {
-            Some(PermissionMode::FullAccess) => {
+            Some(PermissionMode::FullAccess) | None => {
                 args.insert(2, "--dangerously-bypass-approvals-and-sandbox".into());
             }
-            Some(PermissionMode::Sandbox | PermissionMode::AutoReview) | None => {
+            Some(PermissionMode::AutoReview) => {
+                args.splice(2..2, CODEX_AUTO_REVIEW_RESUME.map(str::to_owned));
+            }
+            Some(PermissionMode::Sandbox) => {
                 args.splice(2..2, CODEX_WORKSPACE_APPROVAL.map(str::to_owned));
             }
         }
@@ -1937,13 +1949,13 @@ async fn invocation_args(
             )
         {
             match permission_mode {
-                Some(PermissionMode::FullAccess) => {
+                Some(PermissionMode::FullAccess) | None => {
                     options.push("--dangerously-bypass-approvals-and-sandbox".into());
                 }
                 Some(PermissionMode::AutoReview) => {
                     options.extend(codex_exec_auto_review(binary, cwd, proxy_env).await);
                 }
-                Some(PermissionMode::Sandbox) | None => {
+                Some(PermissionMode::Sandbox) => {
                     options.extend(codex_exec_approval(binary, cwd, proxy_env).await);
                 }
             }

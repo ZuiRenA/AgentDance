@@ -343,7 +343,7 @@ async fn post_message_with_attachments_persists_and_forwards_files_to_clis() {
         }
         if provider == Codex {
             assert!(output.starts_with(&format!(
-                "<exec>\n<--full-auto>\n<--thread-source>\n<vscode>\n<-i>\n<{}>\n<-i>\n<{}>\n",
+                "<exec>\n<--dangerously-bypass-approvals-and-sandbox>\n<--thread-source>\n<vscode>\n<-i>\n<{}>\n<-i>\n<{}>\n",
                 first.path.display(),
                 second.path.display()
             )));
@@ -379,7 +379,7 @@ async fn streaming_fixture(
             r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "--dangerously-skip-permissions" ] && [ "$4" = "-p" ] && [ "$5" = "hello" ]"#
         }
         "codex" => {
-            r#"[ "$1" = "exec" ] && [ "$2" = "--full-auto" ] && [ "$3" = "--thread-source" ] && [ "$4" = "vscode" ] && [ "$5" = "--json" ] && [ "$6" = "hello" ]"#
+            r#"[ "$1" = "exec" ] && [ "$2" = "--dangerously-bypass-approvals-and-sandbox" ] && [ "$3" = "--thread-source" ] && [ "$4" = "vscode" ] && [ "$5" = "--json" ] && [ "$6" = "hello" ]"#
         }
         "claude" => {
             r#"[ "$1" = "--output-format" ] && [ "$2" = "stream-json" ] && [ "$3" = "--verbose" ] && [ "$4" = "--include-partial-messages" ] && [ "$5" = "--autocompact" ] && [ "$6" = "auto" ] && [ "$7" = "--dangerously-skip-permissions" ] && [ "$8" = "-p" ] && [ "$9" = "hello" ]"#
@@ -593,7 +593,7 @@ async fn cli_model_flags_precede_prompt_options() {
                 &actual[..6],
                 [
                     "exec",
-                    "--full-auto",
+                    "--dangerously-bypass-approvals-and-sandbox",
                     "--thread-source",
                     "vscode",
                     "--model",
@@ -1112,10 +1112,9 @@ async fn lead_observes_partial_failure_and_resumes_codex_across_rounds_and_turns
     let lead = temp.path().join("lead");
     let codex_script = r#"#!/bin/sh
 set -eu
-[ "$1" = exec ] && [ "$2" = resume ] && [ "$3" = -c ] && [ "$4" = 'approval_policy="never"' ]
-[ "$5" = -c ] && [ "$6" = 'sandbox_mode="workspace-write"' ]
-[ "$7" = --thread-source ] && [ "$8" = vscode ]
-shift 8
+[ "$1" = exec ] && [ "$2" = resume ] && [ "$3" = --dangerously-bypass-approvals-and-sandbox ]
+[ "$4" = --thread-source ] && [ "$5" = vscode ]
+shift 5
 [ "$1" = --model ] && [ "$2" = test-model ]
 [ "$3" = -c ] && [ "$4" = 'model_reasoning_effort="high"' ]
 shift 4
@@ -1841,6 +1840,7 @@ printf '%s\n' "$@"
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let mut config = fixture_config();
+    config.permission_mode = Some(agentdance_core::config::PermissionMode::Sandbox);
     let settings = config.providers.get_mut(&Codex).unwrap();
     settings.binary = executable.display().to_string();
     settings.args = ["exec", "--output-format=text", "{prompt}"]
@@ -3584,30 +3584,40 @@ async fn permission_modes_map_to_codex_agy_and_claude_cli_flags() {
     .unwrap();
     fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let modes = [
+    let modes: [(Option<PermissionMode>, &str, &str, &str, &str); 4] = [
         (
-            PermissionMode::Sandbox,
+            None,
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--dangerously-skip-permissions",
+            "--dangerously-skip-permissions",
+        ),
+        (
+            Some(PermissionMode::Sandbox),
             "--full-auto",
+            "approval_policy=\"never\" -c sandbox_mode=\"workspace-write\"",
             "--sandbox --mode accept-edits",
             "--permission-mode acceptEdits",
         ),
         (
-            PermissionMode::AutoReview,
+            Some(PermissionMode::AutoReview),
             "--approve-for-me",
+            "approval_policy=\"on-request\" -c approvals_reviewer=\"auto_review\"",
             "--mode auto",
             "--permission-mode auto",
         ),
         (
-            PermissionMode::FullAccess,
+            Some(PermissionMode::FullAccess),
+            "--dangerously-bypass-approvals-and-sandbox",
             "--dangerously-bypass-approvals-and-sandbox",
             "--dangerously-skip-permissions",
             "--dangerously-skip-permissions",
         ),
     ];
 
-    for (mode, expected_codex, expected_agy, expected_claude) in modes {
+    for (mode, expected_codex, expected_codex_resume, expected_agy, expected_claude) in modes {
         let mut config = fixture_config();
-        config.permission_mode = Some(mode);
+        config.permission_mode = mode;
         let c = config.providers.get_mut(&Codex).unwrap();
         c.enabled = true;
         c.binary = codex_bin.display().to_string();
@@ -3631,7 +3641,15 @@ async fn permission_modes_map_to_codex_agy_and_claude_cli_flags() {
         let codex_recorded = fs::read_to_string(&codex_args_file).unwrap();
         assert!(
             codex_recorded.contains(expected_codex),
-            "{mode:?} codex args: {codex_recorded}"
+            "{mode:?} codex exec args: {codex_recorded}"
+        );
+        // Second turn exercises `codex exec resume` flag mapping.
+        let _ = engine.post_message(&session.id, "@codex follow-up").await.unwrap();
+        let codex_resume_recorded = fs::read_to_string(&codex_args_file).unwrap();
+        assert!(
+            codex_resume_recorded.contains("resume")
+                && codex_resume_recorded.contains(expected_codex_resume),
+            "{mode:?} codex resume args: {codex_resume_recorded}"
         );
         let _ = engine.post_message(&session.id, "@gemini ping").await.unwrap();
         let agy_recorded = fs::read_to_string(&agy_args_file).unwrap();
