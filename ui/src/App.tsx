@@ -2,6 +2,7 @@ import { formatDuration } from "./duration";
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppWindow,
+  ArrowDown,
   ArrowUp,
   AtSign,
   Brain,
@@ -2501,6 +2502,203 @@ function ChoiceQuestionPanel({
   );
 }
 
+interface ConversationTurn {
+  id: string;
+  index: number;
+  preview: string;
+  createdAt: string;
+  replyCount: number;
+  providers: Provider[];
+  substantial: boolean;
+}
+
+function summarizeTurnPreview(message: Message): string {
+  const cleaned = message.content
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[[^\]]*\]\([^)\n]+\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)\n]+\)/g, "$1")
+    .replace(/^\s*#+\s*/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned) {
+    return cleaned.length > 96 ? cleaned.slice(0, 96) + "…" : cleaned;
+  }
+  const att = message.attachments?.[0]?.name;
+  return att ? `[${att}]` : "…";
+}
+
+function buildConversationTurns(messages: Message[]): ConversationTurn[] {
+  const turns: ConversationTurn[] = [];
+  let current: {
+    id: string;
+    preview: string;
+    createdAt: string;
+    replyCount: number;
+    providers: Provider[];
+    totalChars: number;
+  } | null = null;
+
+  for (const msg of messages) {
+    if (msg.author === "system") continue;
+    if (msg.author === "user" || !current) {
+      if (current) {
+        turns.push({
+          id: current.id,
+          index: turns.length + 1,
+          preview: current.preview,
+          createdAt: current.createdAt,
+          replyCount: current.replyCount,
+          providers: current.providers,
+          substantial: current.replyCount >= 2 || current.totalChars >= 1200,
+        });
+      }
+      current = {
+        id: msg.id,
+        preview: summarizeTurnPreview(msg),
+        createdAt: msg.created_at,
+        replyCount: msg.author === "user" ? 0 : 1,
+        providers:
+          typeof msg.author === "object" ? [msg.author.agent] : [],
+        totalChars: msg.content.length + (msg.thinking?.length ?? 0),
+      };
+    } else if (typeof msg.author === "object") {
+      current.replyCount += 1;
+      current.totalChars += msg.content.length + (msg.thinking?.length ?? 0);
+      if (!current.providers.includes(msg.author.agent)) {
+        current.providers.push(msg.author.agent);
+      }
+    }
+  }
+  if (current) {
+    turns.push({
+      id: current.id,
+      index: turns.length + 1,
+      preview: current.preview,
+      createdAt: current.createdAt,
+      replyCount: current.replyCount,
+      providers: current.providers,
+      substantial: current.replyCount >= 2 || current.totalChars >= 1200,
+    });
+  }
+  return turns;
+}
+
+function formatTurnClock(iso: string): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function TurnTimelineRail({
+  turns,
+  activeTurnId,
+  onJump,
+}: {
+  turns: ConversationTurn[];
+  activeTurnId: string;
+  onJump: (messageId: string) => void;
+}) {
+  const t = useTranslations();
+  const [hovered, setHovered] = useState<{
+    turn: ConversationTurn;
+    top: number;
+  } | null>(null);
+  const railRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setHovered(null);
+  }, [turns.length]);
+
+  if (turns.length < 2) return null;
+
+  const activeId = activeTurnId || turns[turns.length - 1]?.id || "";
+  const compact = turns.length > 26;
+
+  return (
+    <nav
+      ref={railRef}
+      className={"turn-rail" + (compact ? " compact" : "")}
+      aria-label={t.turnTimeline}
+      onMouseLeave={() => setHovered(null)}
+    >
+      <div className="turn-rail-track">
+        {turns.map((turn) => {
+          const isActive = turn.id === activeId;
+          const isHovered = hovered?.turn.id === turn.id;
+          return (
+            <button
+              key={turn.id}
+              type="button"
+              className={
+                "turn-rail-item" +
+                (turn.substantial ? " pill" : " dot") +
+                (isActive ? " active" : "") +
+                (isHovered ? " hovered" : "")
+              }
+              aria-label={`#${turn.index} ${turn.preview}`}
+              aria-current={isActive ? "step" : undefined}
+              onMouseEnter={(event) => {
+                const railRect = railRef.current?.getBoundingClientRect();
+                const btnRect = event.currentTarget.getBoundingClientRect();
+                const relTop = railRect
+                  ? btnRect.top + btnRect.height / 2 - railRect.top
+                  : 0;
+                setHovered({ turn, top: relTop });
+              }}
+              onFocus={(event) => {
+                const railRect = railRef.current?.getBoundingClientRect();
+                const btnRect = event.currentTarget.getBoundingClientRect();
+                const relTop = railRect
+                  ? btnRect.top + btnRect.height / 2 - railRect.top
+                  : 0;
+                setHovered({ turn, top: relTop });
+              }}
+              onBlur={() => setHovered(null)}
+              onClick={() => onJump(turn.id)}
+            >
+              <span className="turn-rail-mark" aria-hidden="true" />
+            </button>
+          );
+        })}
+      </div>
+      {hovered && (
+        <div
+          className="turn-rail-popover"
+          role="tooltip"
+          style={{
+            top: `${Math.max(24, hovered.top)}px`,
+          }}
+        >
+          <div className="turn-rail-popover-head">
+            <span className="turn-rail-index">#{hovered.turn.index}</span>
+            {formatTurnClock(hovered.turn.createdAt) && (
+              <span className="turn-rail-clock">
+                {formatTurnClock(hovered.turn.createdAt)}
+              </span>
+            )}
+            {hovered.turn.providers.length > 0 && (
+              <span className="turn-rail-providers">
+                {hovered.turn.providers.map((p) => (
+                  <i key={p} className={`turn-rail-prov-dot ${p}`} />
+                ))}
+              </span>
+            )}
+            {hovered.turn.replyCount > 0 && (
+              <span className="turn-rail-replies">
+                {hovered.turn.replyCount} {t.turnReplies}
+              </span>
+            )}
+          </div>
+          <p className="turn-rail-popover-text">{hovered.turn.preview}</p>
+        </div>
+      )}
+    </nav>
+  );
+}
+
 function MessageCard({
   message,
   isLatest = false,
@@ -2751,6 +2949,10 @@ function Studio({
   const [chatFindTotal, setChatFindTotal] = useState(0);
   const chatFindInputRef = useRef<HTMLInputElement | null>(null);
   const chatFindRangesRef = useRef<Range[]>([]);
+  const [activeTurnId, setActiveTurnId] = useState("");
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const scrollSyncRafRef = useRef<number | null>(null);
+  const turnFlashTimerRef = useRef<number | null>(null);
   const [regeneratingTitleIds, setRegeneratingTitleIds] = useState<
     Record<string, boolean>
   >({});
@@ -4529,8 +4731,112 @@ function Studio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions, config, activeId]);
 
+  const conversationTurns = useMemo(
+    () => buildConversationTurns(active?.messages ?? []),
+    [active?.messages],
+  );
+
+  function syncTimelinePosition() {
+    const pane = timeline.current;
+    if (!pane) return;
+    const distFromBottom =
+      pane.scrollHeight - pane.scrollTop - pane.clientHeight;
+    follow.current = distFromBottom < 96;
+    setShowScrollBottom(
+      distFromBottom > 120 && pane.scrollHeight > pane.clientHeight + 120,
+    );
+    if (conversationTurns.length < 2) {
+      setActiveTurnId(conversationTurns[0]?.id ?? "");
+      return;
+    }
+    if (distFromBottom < 48) {
+      setActiveTurnId(conversationTurns[conversationTurns.length - 1].id);
+      return;
+    }
+    const paneRect = pane.getBoundingClientRect();
+    const anchorY = paneRect.top + Math.min(180, paneRect.height * 0.32);
+    let currentId = conversationTurns[0].id;
+    for (const turn of conversationTurns) {
+      const el = pane.querySelector<HTMLElement>(
+        `article[data-message-id="${turn.id}"]`,
+      );
+      if (!el) continue;
+      if (el.getBoundingClientRect().top <= anchorY) {
+        currentId = turn.id;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnId(currentId);
+  }
+
+  function scheduleTimelineSync() {
+    if (scrollSyncRafRef.current !== null) return;
+    scrollSyncRafRef.current = window.requestAnimationFrame(() => {
+      scrollSyncRafRef.current = null;
+      syncTimelinePosition();
+    });
+  }
+
+  function jumpToTurn(messageId: string) {
+    const pane = timeline.current;
+    if (!pane) return;
+    const article = pane.querySelector<HTMLElement>(
+      `article[data-message-id="${messageId}"]`,
+    );
+    if (!article) return;
+    follow.current = false;
+    setActiveTurnId(messageId);
+    const paneRect = pane.getBoundingClientRect();
+    const articleRect = article.getBoundingClientRect();
+    const targetTop = Math.max(
+      0,
+      pane.scrollTop + (articleRect.top - paneRect.top) - 20,
+    );
+    pane.scrollTo({ top: targetTop, behavior: "smooth" });
+    pane
+      .querySelectorAll(".turn-jump-flash")
+      .forEach((node) => node.classList.remove("turn-jump-flash"));
+    article.classList.add("turn-jump-flash");
+    if (turnFlashTimerRef.current !== null) {
+      window.clearTimeout(turnFlashTimerRef.current);
+    }
+    turnFlashTimerRef.current = window.setTimeout(() => {
+      article.classList.remove("turn-jump-flash");
+      turnFlashTimerRef.current = null;
+    }, 950);
+  }
+
+  function scrollToBottom() {
+    const pane = timeline.current;
+    if (!pane) return;
+    follow.current = true;
+    pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
+    setShowScrollBottom(false);
+    if (conversationTurns.length) {
+      setActiveTurnId(conversationTurns[conversationTurns.length - 1].id);
+    }
+  }
+
   useEffect(() => {
-    return () => clearChatFindHighlights();
+    const frame = window.requestAnimationFrame(() => syncTimelinePosition());
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (scrollSyncRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollSyncRafRef.current);
+        scrollSyncRafRef.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active?.id, active?.messages.length, activeStreams?.length]);
+
+  useEffect(() => {
+    return () => {
+      clearChatFindHighlights();
+      if (turnFlashTimerRef.current !== null) {
+        window.clearTimeout(turnFlashTimerRef.current);
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -5219,14 +5525,19 @@ function Studio({
               </button>
             </div>
           )}
-          <div
-            ref={timeline}
-            className="scroll-pane timeline"
-                onScroll={(event) => {
-                  const pane = event.currentTarget;
-                  follow.current =
-                    pane.scrollHeight - pane.scrollTop - pane.clientHeight < 96;
-                }}
+          <div className="timeline-stage">
+            <TurnTimelineRail
+              turns={conversationTurns}
+              activeTurnId={activeTurnId}
+              onJump={jumpToTurn}
+            />
+            <div
+              ref={timeline}
+              className={
+                "scroll-pane timeline" +
+                (conversationTurns.length >= 2 ? " has-turn-rail" : "")
+              }
+              onScroll={() => scheduleTimelineSync()}
                 onClick={(event) => {
                   if (!event.metaKey && !event.ctrlKey) return;
                   const target = event.target as HTMLElement | null;
@@ -5470,6 +5781,22 @@ function Studio({
                   </div>
                 )}
               </div>
+            <button
+              type="button"
+              className={
+                "scroll-bottom-btn" +
+                (showScrollBottom ? " visible" : "") +
+                (activeRunning ? " streaming-below" : "")
+              }
+              title={t.scrollToBottom}
+              aria-label={t.scrollToBottom}
+              aria-hidden={!showScrollBottom}
+              tabIndex={showScrollBottom ? 0 : -1}
+              onClick={scrollToBottom}
+            >
+              <ArrowDown size={16} />
+            </button>
+          </div>
               <div className="composer-wrap">
                 <div className="composer-shell content-width">
                   {activePreset &&
