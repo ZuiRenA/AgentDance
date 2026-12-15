@@ -452,6 +452,9 @@ svg {
 }
 .timeline {
   position: relative;
+  padding-inline: 28px;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 .board-empty {
   min-height: 100%;
@@ -480,13 +483,15 @@ svg {
 }
 .message-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
-  padding: 34px 28px 24px;
+  padding: 34px 0 24px;
 }
 .message {
   border-bottom: 1px solid var(--line);
   padding: 18px 0 24px;
   min-width: 0;
+  max-width: 100%;
 }
 .message > header {
   display: flex;
@@ -550,7 +555,7 @@ summary {
 }
 
 .composer-wrap {
-  padding: 12px 24px 24px;
+  padding: 12px 28px 24px;
 }
 .composer {
   border: 1px solid var(--line-strong);
@@ -950,6 +955,8 @@ summary {
   font-size: 13px;
   line-height: 1.55;
   overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
 }
 .markdown > * + * {
   margin-top: 8px;
@@ -985,6 +992,7 @@ summary {
 }
 .code-block {
   min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--code-bg);
@@ -1011,6 +1019,7 @@ summary {
   background: var(--raised);
 }
 pre {
+  max-width: 100%;
   overflow: auto;
   padding: 8px;
   margin: 0;
@@ -1147,7 +1156,7 @@ pre {
     box-shadow: -12px 0 40px var(--shadow);
   }
   .composer-wrap {
-    padding: 0 10px 10px;
+    padding: 8px 28px 12px;
   }
   .send kbd {
     display: none;
@@ -2519,6 +2528,7 @@ pre {
 /* GFM Markdown Tables */
 .md-table-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -5676,12 +5686,9 @@ article.chat-find-active-msg {
   display: flex;
   flex-direction: column;
 }
-.timeline.has-turn-rail {
-  padding-left: 26px;
-}
 .turn-rail {
   position: absolute;
-  left: 10px;
+  left: 6px;
   top: 50%;
   transform: translateY(-50%);
   z-index: 20;
@@ -5761,7 +5768,7 @@ article.chat-find-active-msg {
 }
 .turn-rail-popover {
   position: absolute;
-  left: 28px;
+  left: 26px;
   transform: translateY(-50%);
   width: 248px;
   padding: 8px 10px;
@@ -5884,7 +5891,10 @@ article.turn-jump-flash {
   .turn-rail {
     display: none;
   }
-  .timeline.has-turn-rail {
-    padding-left: 0;
+  .timeline {
+    padding-inline: 14px;
+  }
+  .composer-wrap {
+    padding: 8px 14px 10px;
   }
 }
