@@ -887,15 +887,15 @@ export function Settings({
     ...config,
     auto_compact: config.auto_compact ?? {
       enabled: true,
-      message_threshold: 20,
-      char_threshold: 30000,
+      message_threshold: 120,
+      char_threshold: 500_000,
     },
     prevent_sleep_while_running: config.prevent_sleep_while_running ?? true,
   }));
   const autoCompact = draft.auto_compact ?? {
     enabled: true,
-    message_threshold: 20,
-    char_threshold: 30000,
+    message_threshold: 120,
+    char_threshold: 500_000,
   };
   const preventSleep = draft.prevent_sleep_while_running ?? true;
   const [args, setArgs] = useState(() =>
@@ -1137,7 +1137,7 @@ export function Settings({
                 <input
                   type="number"
                   min={6}
-                  max={500}
+                  max={2000}
                   disabled={!autoCompact.enabled}
                   value={autoCompact.message_threshold}
                   onChange={(event) =>
@@ -1147,7 +1147,7 @@ export function Settings({
                         ...autoCompact,
                         message_threshold: Math.max(
                           6,
-                          Number(event.target.value) || 20,
+                          Number(event.target.value) || 120,
                         ),
                       },
                     })
@@ -1159,8 +1159,8 @@ export function Settings({
                 <input
                   type="number"
                   min={4000}
-                  max={1000000}
-                  step={2000}
+                  max={2000000}
+                  step={10000}
                   disabled={!autoCompact.enabled}
                   value={autoCompact.char_threshold}
                   onChange={(event) =>
@@ -1170,7 +1170,7 @@ export function Settings({
                         ...autoCompact,
                         char_threshold: Math.max(
                           4000,
-                          Number(event.target.value) || 30000,
+                          Number(event.target.value) || 500000,
                         ),
                       },
                     })

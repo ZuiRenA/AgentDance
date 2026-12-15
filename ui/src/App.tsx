@@ -1440,8 +1440,8 @@ function ContextRingPicker({
   }, [open]);
 
   const metrics = useMemo(() => {
-    const charThreshold = autoCompact?.char_threshold ?? 30_000;
-    const msgThreshold = autoCompact?.message_threshold ?? 20;
+    const charThreshold = autoCompact?.char_threshold ?? 500_000;
+    const msgThreshold = autoCompact?.message_threshold ?? 120;
     if (!session) {
       return {
         pct: 0,

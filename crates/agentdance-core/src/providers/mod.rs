@@ -243,7 +243,10 @@ impl ProviderRegistry {
         self.config.read().expect("config lock poisoned").clone()
     }
 
-    pub(crate) fn update_config(&self, store: &Store, config: AppConfig) -> Result<AppConfig> {
+    pub(crate) fn update_config(&self, store: &Store, mut config: AppConfig) -> Result<AppConfig> {
+        config.config_version = config
+            .config_version
+            .max(crate::config::CURRENT_CONFIG_VERSION);
         let mut current = self.config.write().expect("config lock poisoned");
         store.save_config(&config)?;
         *current = config.clone();

@@ -44,8 +44,15 @@ impl Store {
     }
 
     pub fn load_config(&self) -> Result<AppConfig> {
-        let mut config: AppConfig = read_json(&self.root.join("config.json"))?.unwrap_or_default();
+        let config_path = self.root.join("config.json");
+        let existing: Option<AppConfig> = read_json(&config_path)?;
+        let existed = existing.is_some();
+        let mut config = existing.unwrap_or_default();
+        let migrated = config.migrate_legacy_defaults();
         config.ensure_default_workspace();
+        if existed && migrated {
+            let _ = self.save_config(&config);
+        }
         Ok(config)
     }
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
@@ -156,4 +163,61 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     file.persist(path)
         .with_context(|| format!("saving {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        CURRENT_CONFIG_VERSION, DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD,
+        DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD,
+    };
+
+    #[test]
+    fn load_config_migrates_legacy_30k_config_on_disk_and_respects_later_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+
+        // Missing config.json returns new defaults without writing to disk.
+        let fresh = store.load_config().unwrap();
+        assert_eq!(
+            fresh.auto_compact.char_threshold,
+            DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD
+        );
+        assert_eq!(
+            fresh.auto_compact.message_threshold,
+            DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD
+        );
+        assert!(!dir.path().join("config.json").exists());
+
+        // Write a legacy v0 config with untouched 30k / 20 defaults.
+        fs::write(
+            dir.path().join("config.json"),
+            r#"{
+                "default_workspace": "/tmp/demo",
+                "auto_compact": {
+                    "enabled": true,
+                    "message_threshold": 20,
+                    "char_threshold": 30000
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let migrated = store.load_config().unwrap();
+        assert_eq!(migrated.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(migrated.auto_compact.char_threshold, 500_000);
+        assert_eq!(migrated.auto_compact.message_threshold, 120);
+
+        // If user explicitly saves 30_000 / 20 after migration, reload must preserve it.
+        let mut custom = migrated;
+        custom.auto_compact.char_threshold = 30_000;
+        custom.auto_compact.message_threshold = 20;
+        store.save_config(&custom).unwrap();
+
+        let reloaded = store.load_config().unwrap();
+        assert_eq!(reloaded.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(reloaded.auto_compact.char_threshold, 30_000);
+        assert_eq!(reloaded.auto_compact.message_threshold, 20);
+    }
 }

@@ -113,6 +113,7 @@ export interface AutoCompactConfig {
 }
 
 export interface AppConfig {
+  config_version?: number;
   proxy_url?: string | null;
   lead_provider?: Provider | null;
   theme: ThemeMode;

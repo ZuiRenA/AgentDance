@@ -61,6 +61,16 @@ pub struct ProjectWorkspace {
     pub extra_dirs: Vec<PathBuf>,
 }
 
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const LEGACY_DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD: usize = 20;
+pub const LEGACY_DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD: usize = 30_000;
+pub const DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD: usize = 120;
+pub const DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD: usize = 500_000;
+
+fn legacy_config_version() -> u32 {
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AutoCompactConfig {
@@ -72,8 +82,8 @@ impl Default for AutoCompactConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            message_threshold: 20,
-            char_threshold: 30_000,
+            message_threshold: DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD,
+            char_threshold: DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD,
         }
     }
 }
@@ -81,6 +91,8 @@ impl Default for AutoCompactConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
     #[serde(default)]
     pub proxy_url: Option<String>,
     #[serde(default)]
@@ -137,6 +149,7 @@ impl Default for AppConfig {
             })
             .collect();
         let mut config = Self {
+            config_version: CURRENT_CONFIG_VERSION,
             proxy_url: None,
             providers,
             lead_provider: None,
@@ -155,6 +168,23 @@ impl Default for AppConfig {
     }
 }
 impl AppConfig {
+    /// One-time migration for persisted config files written with the old 30k / 20 defaults.
+    /// Preserves any customized thresholds and never overwrites values once `config_version >= 2`.
+    pub fn migrate_legacy_defaults(&mut self) -> bool {
+        if self.config_version >= CURRENT_CONFIG_VERSION {
+            return false;
+        }
+        if self.auto_compact.char_threshold == LEGACY_DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD {
+            self.auto_compact.char_threshold = DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD;
+            if self.auto_compact.message_threshold == LEGACY_DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD
+            {
+                self.auto_compact.message_threshold = DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD;
+            }
+        }
+        self.config_version = CURRENT_CONFIG_VERSION;
+        true
+    }
+
     pub fn enabled_providers(&self) -> Vec<ProviderKind> {
         ProviderKind::ALL
             .into_iter()
@@ -240,6 +270,14 @@ mod tests {
         assert_eq!(config.theme, ThemeMode::System);
         assert_eq!(config.language, LanguageMode::System);
         assert_eq!(config.auto_compact, AutoCompactConfig::default());
+        assert_eq!(
+            config.auto_compact.char_threshold,
+            DEFAULT_AUTO_COMPACT_CHAR_THRESHOLD
+        );
+        assert_eq!(
+            config.auto_compact.message_threshold,
+            DEFAULT_AUTO_COMPACT_MESSAGE_THRESHOLD
+        );
         assert!(config.prevent_sleep_while_running);
         config.ensure_default_workspace();
         config.ensure_default_workspace();
@@ -249,5 +287,47 @@ mod tests {
         assert_eq!(workspace.name, "legacy-project");
         assert_eq!(workspace.path, config.default_workspace);
         assert_eq!(config.active_workspace_id.as_ref(), Some(&workspace.id));
+    }
+
+    #[test]
+    fn migrates_untouched_legacy_30k_default_to_500k_once() {
+        let mut config: AppConfig = serde_json::from_value(json!({
+            "default_workspace": "/tmp/project",
+            "auto_compact": {
+                "enabled": true,
+                "message_threshold": 20,
+                "char_threshold": 30000
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.config_version, 0);
+        assert!(config.migrate_legacy_defaults());
+        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(config.auto_compact.char_threshold, 500_000);
+        assert_eq!(config.auto_compact.message_threshold, 120);
+        // Second call is a no-op even if the user later chooses 30_000 intentionally.
+        config.auto_compact.char_threshold = 30_000;
+        config.auto_compact.message_threshold = 20;
+        assert!(!config.migrate_legacy_defaults());
+        assert_eq!(config.auto_compact.char_threshold, 30_000);
+        assert_eq!(config.auto_compact.message_threshold, 20);
+    }
+
+    #[test]
+    fn migration_preserves_custom_auto_compact_thresholds() {
+        let mut config: AppConfig = serde_json::from_value(json!({
+            "default_workspace": "/tmp/project",
+            "auto_compact": {
+                "enabled": false,
+                "message_threshold": 40,
+                "char_threshold": 80000
+            }
+        }))
+        .unwrap();
+        assert!(config.migrate_legacy_defaults());
+        assert_eq!(config.config_version, CURRENT_CONFIG_VERSION);
+        assert!(!config.auto_compact.enabled);
+        assert_eq!(config.auto_compact.message_threshold, 40);
+        assert_eq!(config.auto_compact.char_threshold, 80_000);
     }
 }
