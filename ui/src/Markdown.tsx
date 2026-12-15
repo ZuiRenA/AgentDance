@@ -1,6 +1,16 @@
 import { useTranslations } from "./i18n";
-import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  Fragment,
+  memo,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 export const WorkspacePathContext = createContext<string | undefined>(undefined);
 import { api, desktop } from "./api";
@@ -261,7 +271,7 @@ export function extractLinkedImagePaths(
   content: string,
   workspacePath?: string,
 ): Array<{ label: string; src: string }> {
-  if (!content) return [];
+  if (!content || !content.includes("](")) return [];
   const embedded = new Set<string>();
   const linked: Array<{ label: string; src: string }> = [];
   const seen = new Set<string>();
@@ -465,58 +475,60 @@ export function MarkdownImage({
           </span>
         </figcaption>
       </figure>
-      {zoomed && (
-        <div
-          className="md-image-lightbox"
-          role="dialog"
-          aria-modal="true"
-          aria-label={caption}
-          onClick={() => setZoomed(false)}
-        >
+      {zoomed &&
+        createPortal(
           <div
-            className="md-image-lightbox-inner"
-            onClick={(event) => event.stopPropagation()}
+            className="md-image-lightbox"
+            role="dialog"
+            aria-modal="true"
+            aria-label={caption}
+            onClick={() => setZoomed(false)}
           >
-            <div className="md-image-lightbox-bar">
-              <span title={displayPath}>{caption}</span>
-              <div className="md-image-lightbox-actions">
-                {localPath && (
+            <div
+              className="md-image-lightbox-inner"
+              onClick={(event) => event.stopPropagation()}
+            >
+              <div className="md-image-lightbox-bar">
+                <span title={displayPath}>{caption}</span>
+                <div className="md-image-lightbox-actions">
+                  {localPath && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      title={t.revealInFolder}
+                      aria-label={t.revealInFolder}
+                      onClick={() =>
+                        void api.revealInFolder(displayPath, workspacePath)
+                      }
+                    >
+                      <FolderOpen size={14} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="icon-button"
-                    title={t.revealInFolder}
-                    aria-label={t.revealInFolder}
-                    onClick={() =>
-                      void api.revealInFolder(displayPath, workspacePath)
-                    }
+                    title={t.openFile}
+                    aria-label={t.openFile}
+                    onClick={() => void api.openExternalLink(openUrl)}
                   >
-                    <FolderOpen size={14} />
+                    <ExternalLink size={14} />
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="icon-button"
-                  title={t.openFile}
-                  aria-label={t.openFile}
-                  onClick={() => void api.openExternalLink(openUrl)}
-                >
-                  <ExternalLink size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="icon-button"
-                  title={t.closeDialog}
-                  aria-label={t.closeDialog}
-                  onClick={() => setZoomed(false)}
-                >
-                  <X size={15} />
-                </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    title={t.closeDialog}
+                    aria-label={t.closeDialog}
+                    onClick={() => setZoomed(false)}
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
               </div>
+              <img src={imgSrc} alt={caption} />
             </div>
-            <img src={imgSrc} alt={caption} />
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </>
   );
 }
@@ -925,7 +937,7 @@ function DelegationBlock({ text, label }: { text: string; label: string }) {
   );
 }
 
-export function Markdown({
+export const Markdown = memo(function Markdown({
   content,
   allowDelegation = true,
   workspacePath: explicitWorkspacePath,
@@ -937,229 +949,236 @@ export function Markdown({
   const t = useTranslations();
   const contextWorkspacePath = useContext(WorkspacePathContext);
   const workspacePath = explicitWorkspacePath ?? contextWorkspacePath;
-  const lines = content.split(/\r?\n/);
-  const blocks = [];
+  const codeLabel = t.code;
+  const blocks = useMemo(() => {
+    const lines = content.split(/\r?\n/);
+    const out: ReactNode[] = [];
 
-  for (let index = 0; index < lines.length;) {
-    const key = index;
-    const line = lines[index++];
-    if (!line.trim()) continue;
+    for (let index = 0; index < lines.length; ) {
+      const key = index;
+      const line = lines[index++];
+      if (!line.trim()) continue;
 
-    const opening = line.match(fence);
-    if (opening) {
-      const label = opening[1].trim();
-      const isDelegation =
-        allowDelegation && /^(?:json\s+)?delegate$/i.test(label);
-      const isChoices = /^(?:json\s+)?choices$/i.test(label);
-      const closingFence =
-        isDelegation || isChoices ? /^\s*```/ : /^\s*```\s*$/;
-      const code = [];
-      while (index < lines.length && !closingFence.test(lines[index]))
-        code.push(lines[index++]);
-      if (index < lines.length) index++;
-      const text = code.join("\n");
-      if (isChoices) {
-        const preview = parseChoicesJson(text);
-        if (preview.length > 0) {
-          blocks.push(
-            <div className="quick-choices readonly" key={key}>
-              {preview.map((q, qi) => (
-                <div className="quick-choice-group" key={qi}>
-                  {q.question && (
-                    <div className="quick-choice-question">{q.question}</div>
-                  )}
-                  <div className="quick-choice-chips">
-                    {q.options.map((opt, oi) => (
-                      <span className="quick-choice-chip" key={oi}>
-                        {opt.label}
-                      </span>
-                    ))}
+      const opening = line.match(fence);
+      if (opening) {
+        const label = opening[1].trim();
+        const isDelegation =
+          allowDelegation && /^(?:json\s+)?delegate$/i.test(label);
+        const isChoices = /^(?:json\s+)?choices$/i.test(label);
+        const closingFence =
+          isDelegation || isChoices ? /^\s*```/ : /^\s*```\s*$/;
+        const code = [];
+        while (index < lines.length && !closingFence.test(lines[index]))
+          code.push(lines[index++]);
+        if (index < lines.length) index++;
+        const text = code.join("\n");
+        if (isChoices) {
+          const preview = parseChoicesJson(text);
+          if (preview.length > 0) {
+            out.push(
+              <div className="quick-choices readonly" key={key}>
+                {preview.map((q, qi) => (
+                  <div className="quick-choice-group" key={qi}>
+                    {q.question && (
+                      <div className="quick-choice-question">{q.question}</div>
+                    )}
+                    <div className="quick-choice-chips">
+                      {q.options.map((opt, oi) => (
+                        <span className="quick-choice-chip" key={oi}>
+                          {opt.label}
+                        </span>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              ))}
-            </div>,
-          );
+                ))}
+              </div>,
+            );
+          }
+          continue;
         }
+        const isMermaid = /^mermaid$/i.test(label);
+        out.push(
+          isDelegation ? (
+            <DelegationBlock key={key} text={text} label={label} />
+          ) : isMermaid ? (
+            <MermaidBlock key={key} code={text} />
+          ) : (
+            <CodeBlock key={key} text={text} label={label || codeLabel} />
+          ),
+        );
         continue;
       }
-      const isMermaid = /^mermaid$/i.test(label);
-      blocks.push(
-        isDelegation ? (
-          <DelegationBlock key={key} text={text} label={label} />
-        ) : isMermaid ? (
-          <MermaidBlock key={key} code={text} />
-        ) : (
-          <CodeBlock key={key} text={text} label={label || t.code} />
-        ),
-      );
-      continue;
-    }
 
-    if (hrRule.test(line)) {
-      blocks.push(<hr className="md-hr" key={key} />);
-      continue;
-    }
-
-    const directive = line.match(directiveLine);
-    if (directive) {
-      blocks.push(
-        <DirectiveCard
-          key={key}
-          name={directive[1]}
-          rawAttrs={directive[2]}
-          workspacePath={workspacePath}
-        />,
-      );
-      continue;
-    }
-
-    const quoteMatch = line.match(blockquoteLine);
-    if (quoteMatch) {
-      const quoteLines = [quoteMatch[1]];
-      while (index < lines.length) {
-        const nextQuote = lines[index].match(blockquoteLine);
-        if (!nextQuote) break;
-        quoteLines.push(nextQuote[1]);
-        index++;
+      if (hrRule.test(line)) {
+        out.push(<hr className="md-hr" key={key} />);
+        continue;
       }
-      blocks.push(
-        <blockquote className="md-quote" key={key}>
-          <Markdown
-            content={quoteLines.join("\n")}
-            allowDelegation={false}
+
+      const directive = line.match(directiveLine);
+      if (directive) {
+        out.push(
+          <DirectiveCard
+            key={key}
+            name={directive[1]}
+            rawAttrs={directive[2]}
             workspacePath={workspacePath}
-          />
-        </blockquote>,
-      );
-      continue;
-    }
-
-    const title = line.match(heading);
-    if (title) {
-      const Tag = (["h1", "h2", "h3", "h4", "h5", "h6"] as const)[
-        title[1].length - 1
-      ];
-      blocks.push(<Tag key={key}>{inline(title[2], workspacePath)}</Tag>);
-      continue;
-    }
-
-    const item = line.match(list);
-    if (item) {
-      const ordered = item[2].endsWith(".");
-      const Tag = ordered ? "ol" : "ul";
-      const baseIndent = item[1].length;
-      const items: Array<{ text: string; indent: number }> = [
-        { text: item[3], indent: 0 },
-      ];
-      while (index < lines.length) {
-        const next = lines[index].match(list);
-        if (!next || next[2].endsWith(".") !== ordered) break;
-        const level = Math.max(0, Math.min(3, Math.floor((next[1].length - baseIndent) / 2)));
-        items.push({ text: next[3], indent: level });
-        index++;
+          />,
+        );
+        continue;
       }
-      blocks.push(
-        <Tag key={key} start={ordered ? parseInt(item[2], 10) : undefined}>
-          {items.map((entry, i) => {
-            const task = !ordered
-              ? entry.text.match(/^\[([ xX])\]\s+(.+)$/)
-              : null;
-            return (
-              <li
-                key={i}
-                className={task ? "md-task-item" : undefined}
-                style={
-                  entry.indent > 0
-                    ? { marginLeft: `${entry.indent * 16}px` }
-                    : undefined
-                }
-              >
-                {task ? (
-                  <>
-                    <input
-                      type="checkbox"
-                      className="md-task-checkbox"
-                      checked={task[1].toLowerCase() === "x"}
-                      readOnly
-                    />
-                    <span>{inline(task[2], workspacePath)}</span>
-                  </>
-                ) : (
-                  inline(entry.text, workspacePath)
-                )}
-              </li>
-            );
-          })}
-        </Tag>,
-      );
-      continue;
-    }
 
-    if (isTableStart(lines, key)) {
-      const headers = splitTableRow(line);
-      const alignments = parseAlignments(lines[index++]);
-      const rows: string[][] = [];
+      const quoteMatch = line.match(blockquoteLine);
+      if (quoteMatch) {
+        const quoteLines = [quoteMatch[1]];
+        while (index < lines.length) {
+          const nextQuote = lines[index].match(blockquoteLine);
+          if (!nextQuote) break;
+          quoteLines.push(nextQuote[1]);
+          index++;
+        }
+        out.push(
+          <blockquote className="md-quote" key={key}>
+            <Markdown
+              content={quoteLines.join("\n")}
+              allowDelegation={false}
+              workspacePath={workspacePath}
+            />
+          </blockquote>,
+        );
+        continue;
+      }
+
+      const title = line.match(heading);
+      if (title) {
+        const Tag = (["h1", "h2", "h3", "h4", "h5", "h6"] as const)[
+          title[1].length - 1
+        ];
+        out.push(<Tag key={key}>{inline(title[2], workspacePath)}</Tag>);
+        continue;
+      }
+
+      const item = line.match(list);
+      if (item) {
+        const ordered = item[2].endsWith(".");
+        const Tag = ordered ? "ol" : "ul";
+        const baseIndent = item[1].length;
+        const items: Array<{ text: string; indent: number }> = [
+          { text: item[3], indent: 0 },
+        ];
+        while (index < lines.length) {
+          const next = lines[index].match(list);
+          if (!next || next[2].endsWith(".") !== ordered) break;
+          const level = Math.max(
+            0,
+            Math.min(3, Math.floor((next[1].length - baseIndent) / 2)),
+          );
+          items.push({ text: next[3], indent: level });
+          index++;
+        }
+        out.push(
+          <Tag key={key} start={ordered ? parseInt(item[2], 10) : undefined}>
+            {items.map((entry, i) => {
+              const task = !ordered
+                ? entry.text.match(/^\[([ xX])\]\s+(.+)$/)
+                : null;
+              return (
+                <li
+                  key={i}
+                  className={task ? "md-task-item" : undefined}
+                  style={
+                    entry.indent > 0
+                      ? { marginLeft: `${entry.indent * 16}px` }
+                      : undefined
+                  }
+                >
+                  {task ? (
+                    <>
+                      <input
+                        type="checkbox"
+                        className="md-task-checkbox"
+                        checked={task[1].toLowerCase() === "x"}
+                        readOnly
+                      />
+                      <span>{inline(task[2], workspacePath)}</span>
+                    </>
+                  ) : (
+                    inline(entry.text, workspacePath)
+                  )}
+                </li>
+              );
+            })}
+          </Tag>,
+        );
+        continue;
+      }
+
+      if (isTableStart(lines, key)) {
+        const headers = splitTableRow(line);
+        const alignments = parseAlignments(lines[index++]);
+        const rows: string[][] = [];
+        while (
+          index < lines.length &&
+          lines[index].trim() &&
+          lines[index].includes("|") &&
+          !fence.test(lines[index]) &&
+          !heading.test(lines[index]) &&
+          !hrRule.test(lines[index])
+        ) {
+          rows.push(splitTableRow(lines[index++]));
+        }
+        const cols = Math.max(
+          headers.length,
+          alignments.length,
+          ...rows.map((r) => r.length),
+        );
+        out.push(
+          <div className="md-table-wrap" key={key}>
+            <table className="md-table">
+              <thead>
+                <tr>
+                  {Array.from({ length: cols }, (_, c) => (
+                    <th key={c} style={{ textAlign: alignments[c] }}>
+                      {inline(headers[c] ?? "", workspacePath)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              {rows.length > 0 && (
+                <tbody>
+                  {rows.map((row, r) => (
+                    <tr key={r}>
+                      {Array.from({ length: cols }, (_, c) => (
+                        <td key={c} style={{ textAlign: alignments[c] }}>
+                          {inline(row[c] ?? "", workspacePath)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              )}
+            </table>
+          </div>,
+        );
+        continue;
+      }
+
+      const paragraph = [line];
       while (
         index < lines.length &&
         lines[index].trim() &&
-        lines[index].includes("|") &&
         !fence.test(lines[index]) &&
         !heading.test(lines[index]) &&
-        !hrRule.test(lines[index])
+        !hrRule.test(lines[index]) &&
+        !directiveLine.test(lines[index]) &&
+        !blockquoteLine.test(lines[index]) &&
+        !list.test(lines[index]) &&
+        !isTableStart(lines, index)
       ) {
-        rows.push(splitTableRow(lines[index++]));
+        paragraph.push(lines[index++]);
       }
-      const cols = Math.max(
-        headers.length,
-        alignments.length,
-        ...rows.map((r) => r.length),
-      );
-      blocks.push(
-        <div className="md-table-wrap" key={key}>
-          <table className="md-table">
-            <thead>
-              <tr>
-                {Array.from({ length: cols }, (_, c) => (
-                  <th key={c} style={{ textAlign: alignments[c] }}>
-                    {inline(headers[c] ?? "", workspacePath)}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            {rows.length > 0 && (
-              <tbody>
-                {rows.map((row, r) => (
-                  <tr key={r}>
-                    {Array.from({ length: cols }, (_, c) => (
-                      <td key={c} style={{ textAlign: alignments[c] }}>
-                        {inline(row[c] ?? "", workspacePath)}
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            )}
-          </table>
-        </div>,
-      );
-      continue;
+      out.push(<p key={key}>{inline(paragraph.join("\n"), workspacePath)}</p>);
     }
-
-    const paragraph = [line];
-    while (
-      index < lines.length &&
-      lines[index].trim() &&
-      !fence.test(lines[index]) &&
-      !heading.test(lines[index]) &&
-      !hrRule.test(lines[index]) &&
-      !directiveLine.test(lines[index]) &&
-      !blockquoteLine.test(lines[index]) &&
-      !list.test(lines[index]) &&
-      !isTableStart(lines, index)
-    ) {
-      paragraph.push(lines[index++]);
-    }
-    blocks.push(<p key={key}>{inline(paragraph.join("\n"), workspacePath)}</p>);
-  }
+    return out;
+  }, [content, allowDelegation, workspacePath, codeLabel]);
   return <div className="markdown">{blocks}</div>;
-}
+});

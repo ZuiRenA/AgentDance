@@ -50,7 +50,13 @@ pub(crate) async fn check_providers(engine: Engine<'_>) -> CommandResult<Vec<Pro
 }
 
 #[tauri::command]
-pub(crate) async fn check_usage(engine: Engine<'_>) -> CommandResult<Vec<ProviderUsage>> {
+pub(crate) async fn check_usage(
+    engine: Engine<'_>,
+    provider: Option<ProviderKind>,
+) -> CommandResult<Vec<ProviderUsage>> {
+    if let Some(provider) = provider {
+        return Ok(vec![engine.registry().check_provider_usage(provider).await]);
+    }
     Ok(engine.registry().check_usage().await)
 }
 

@@ -1,5 +1,15 @@
 import { formatDuration } from "./duration";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   AppWindow,
   ArrowDown,
@@ -142,6 +152,41 @@ type TraceSegment =
   | { kind: "tool"; text: string }
   | { kind: "notice"; text: string; isError: boolean };
 
+function summarizeActivityTrace(content: string): {
+  hasThought: boolean;
+  toolCount: number;
+} {
+  let hasThought = false;
+  let toolCount = 0;
+  let pos = 0;
+  const len = content.length;
+  while (pos < len) {
+    let end = content.indexOf("\n", pos);
+    if (end === -1) end = len;
+    let start = pos;
+    let lineEnd = end;
+    if (lineEnd > start && content.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+    while (start < lineEnd && content.charCodeAt(start) <= 32) start++;
+    if (start < lineEnd) {
+      if (
+        content.startsWith("> ", start) ||
+        content.startsWith("Files: ", start) ||
+        content.startsWith("MCP ", start)
+      ) {
+        toolCount++;
+      } else if (
+        !content.startsWith("Error:", start) &&
+        !content.startsWith("⚠", start) &&
+        !content.startsWith("↻", start)
+      ) {
+        hasThought = true;
+      }
+    }
+    pos = end + 1;
+  }
+  return { hasThought, toolCount };
+}
+
 function parseActivityTrace(content: string): {
   segments: TraceSegment[];
   hasThought: boolean;
@@ -194,7 +239,7 @@ function parseActivityTrace(content: string): {
   return { segments, hasThought, toolCount };
 }
 
-function ActivityTrace({
+const ActivityTrace = memo(function ActivityTrace({
   content,
   live = false,
   defaultOpen = false,
@@ -206,34 +251,48 @@ function ActivityTrace({
   const t = useTranslations();
   const bodyRef = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
-  const parsed = useMemo(() => parseActivityTrace(content), [content]);
+  const [isOpen, setIsOpen] = useState(() => Boolean(defaultOpen || live));
+  useEffect(() => {
+    if (defaultOpen || live) setIsOpen(true);
+  }, [defaultOpen, live]);
+
+  // Avoid parsing & mounting megabytes of collapsed chain-of-thought DOM nodes in long chats.
+  const summary = useMemo(() => summarizeActivityTrace(content), [content]);
+  const parsed = useMemo(
+    () => (isOpen ? parseActivityTrace(content) : null),
+    [content, isOpen],
+  );
 
   useEffect(() => {
-    if (!live) return;
+    if (!live || !isOpen) return;
     const panel = bodyRef.current;
     if (panel && follow.current) panel.scrollTop = panel.scrollHeight;
-  }, [content, live]);
+  }, [content, live, isOpen]);
 
   return (
-    <details className={"thinking" + (live ? " live" : "")} open={defaultOpen}>
+    <details
+      className={"thinking" + (live ? " live" : "")}
+      open={isOpen}
+      onToggle={(event) => setIsOpen(event.currentTarget.open)}
+    >
       <summary aria-label={live ? t.liveActivity : t.thinking}>
         <span className="thinking-summary-main">
           {live && <i className="live-dot" aria-hidden="true" />}
-          {(parsed.hasThought || parsed.toolCount === 0) && (
+          {(summary.hasThought || summary.toolCount === 0) && (
             <span
               className="thinking-badge"
-              title={parsed.hasThought ? t.chainOfThought : t.thinking}
+              title={summary.hasThought ? t.chainOfThought : t.thinking}
             >
               <Brain size={12} />
             </span>
           )}
-          {parsed.toolCount > 0 && (
+          {summary.toolCount > 0 && (
             <span
               className="thinking-badge"
-              title={`${t.toolActivity} · ${parsed.toolCount}`}
+              title={`${t.toolActivity} · ${summary.toolCount}`}
             >
               <Terminal size={12} />
-              <span>{parsed.toolCount}</span>
+              <span>{summary.toolCount}</span>
             </span>
           )}
         </span>
@@ -244,37 +303,40 @@ function ActivityTrace({
           <CopyButton text={content} compact />
         </span>
       </summary>
-      <div
-        ref={bodyRef}
-        className="thinking-body"
-        onScroll={(event) => {
-          const { scrollTop, clientHeight, scrollHeight } = event.currentTarget;
-          follow.current = scrollHeight - clientHeight - scrollTop < 24;
-        }}
-      >
-        {parsed.segments.map((seg, idx) =>
-          seg.kind === "thought" ? (
-            <div key={idx} className="activity-thought">
-              {seg.text}
-            </div>
-          ) : seg.kind === "tool" ? (
-            <div key={idx} className="activity-tool">
-              <Terminal size={11} />
-              <span>{seg.text}</span>
-            </div>
-          ) : (
-            <div
-              key={idx}
-              className={"activity-notice" + (seg.isError ? " is-error" : "")}
-            >
-              {seg.text}
-            </div>
-          ),
-        )}
-      </div>
+      {isOpen && parsed && (
+        <div
+          ref={bodyRef}
+          className="thinking-body"
+          onScroll={(event) => {
+            const { scrollTop, clientHeight, scrollHeight } =
+              event.currentTarget;
+            follow.current = scrollHeight - clientHeight - scrollTop < 24;
+          }}
+        >
+          {parsed.segments.map((seg, idx) =>
+            seg.kind === "thought" ? (
+              <div key={idx} className="activity-thought">
+                {seg.text}
+              </div>
+            ) : seg.kind === "tool" ? (
+              <div key={idx} className="activity-tool">
+                <Terminal size={11} />
+                <span>{seg.text}</span>
+              </div>
+            ) : (
+              <div
+                key={idx}
+                className={"activity-notice" + (seg.isError ? " is-error" : "")}
+              >
+                {seg.text}
+              </div>
+            ),
+          )}
+        </div>
+      )}
     </details>
   );
-}
+});
 
 function sessionLastActivityAt(session: Session): string {
   let latest = "";
@@ -1876,12 +1938,16 @@ function UsagePicker({
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<ProviderUsage[] | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loadingProviders, setLoadingProviders] = useState<Set<Provider>>(
+    () => new Set(),
+  );
   const [error, setError] = useState<string | null>(null);
   const [fetchedAt, setFetchedAt] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const root = useRef<HTMLDivElement>(null);
   const inFlight = useRef(false);
   const staleRef = useRef(true);
+  const loadGenRef = useRef(0);
 
   const loadUsage = async (force: boolean) => {
     if (!desktop || inFlight.current) return;
@@ -1893,21 +1959,80 @@ function UsagePicker({
     ) {
       return;
     }
+    if (enabledProviders.length === 0) {
+      setItems([]);
+      staleRef.current = false;
+      return;
+    }
     inFlight.current = true;
+    const gen = ++loadGenRef.current;
+    const targetProviders = [...enabledProviders];
     setLoading(true);
+    setLoadingProviders(new Set(targetProviders));
     setError(null);
     try {
-      const result = await api.checkUsage();
-      setItems(result);
-      const ts = Date.now();
-      setFetchedAt(ts);
-      setNowMs(ts);
-      staleRef.current = false;
-    } catch (err) {
-      setError(String(err));
+      await Promise.all(
+        targetProviders.map(async (provider) => {
+          try {
+            const result = await api.checkUsage(provider);
+            if (loadGenRef.current !== gen) return;
+            const entry = result[0];
+            if (entry) {
+              setItems((prev) => {
+                const map = new Map<Provider, ProviderUsage>();
+                for (const existing of prev ?? []) {
+                  map.set(existing.provider, existing);
+                }
+                map.set(entry.provider, entry);
+                return targetProviders
+                  .map((p) => map.get(p))
+                  .filter((v): v is ProviderUsage => Boolean(v));
+              });
+            }
+          } catch (err) {
+            if (loadGenRef.current !== gen) return;
+            const fallback: ProviderUsage = {
+              provider,
+              status: "error",
+              plan: null,
+              groups: [],
+              credits: null,
+              note: String(err),
+              checked_at: new Date().toISOString(),
+            };
+            setItems((prev) => {
+              const map = new Map<Provider, ProviderUsage>();
+              for (const existing of prev ?? []) {
+                map.set(existing.provider, existing);
+              }
+              map.set(provider, fallback);
+              return targetProviders
+                .map((p) => map.get(p))
+                .filter((v): v is ProviderUsage => Boolean(v));
+            });
+          } finally {
+            if (loadGenRef.current === gen) {
+              setLoadingProviders((prev) => {
+                const next = new Set(prev);
+                next.delete(provider);
+                return next;
+              });
+            }
+          }
+        }),
+      );
+      if (loadGenRef.current === gen) {
+        const ts = Date.now();
+        setFetchedAt(ts);
+        setNowMs(ts);
+        staleRef.current = false;
+      }
     } finally {
-      inFlight.current = false;
-      setLoading(false);
+      if (loadGenRef.current === gen) {
+        inFlight.current = false;
+        setLoading(false);
+        setLoadingProviders(new Set());
+      }
     }
   };
 
@@ -2034,12 +2159,27 @@ function UsagePicker({
           {!error && enabledProviders.length === 0 && (
             <div className="usage-empty">{t.usageEmpty}</div>
           )}
-          {!error && enabledProviders.length > 0 && loading && !visibleItems && (
+          {!error && enabledProviders.length > 0 && loading && (!visibleItems || visibleItems.length === 0) && (
             <div className="usage-empty">{t.usageLoading}</div>
           )}
-          {visibleItems && visibleItems.length > 0 && (
+          {enabledProviders.length > 0 && visibleItems && visibleItems.length > 0 && (
             <div className="usage-cards">
-              {visibleItems.map((item) => {
+              {enabledProviders.map((provider) => {
+                const item = visibleItems.find((entry) => entry.provider === provider);
+                if (!item) {
+                  if (!loadingProviders.has(provider)) return null;
+                  return (
+                    <div className="usage-card" key={provider}>
+                      <div className="usage-card-head">
+                        <span className="usage-card-provider">
+                          <ProviderMark provider={provider} />
+                          <strong>{names[provider]}</strong>
+                        </span>
+                      </div>
+                      <div className="usage-status-note">{t.usageLoading}</div>
+                    </div>
+                  );
+                }
                 const creditsText = item.credits
                   ? formatCreditsBadge(item.credits, t.usageUnlimited)
                   : "";
@@ -2592,114 +2732,174 @@ function formatTurnClock(iso: string): string {
   return `${hh}:${mm}`;
 }
 
-function TurnTimelineRail({
-  turns,
-  activeTurnId,
-  onJump,
-}: {
-  turns: ConversationTurn[];
-  activeTurnId: string;
-  onJump: (messageId: string) => void;
-}) {
-  const t = useTranslations();
-  const [hovered, setHovered] = useState<{
-    turn: ConversationTurn;
-    top: number;
-  } | null>(null);
-  const railRef = useRef<HTMLDivElement>(null);
+type TurnTimelineRailHandle = {
+  setActiveTurnId: (id: string) => void;
+};
 
-  useEffect(() => {
-    setHovered(null);
-  }, [turns.length]);
+const TurnTimelineRail = memo(
+  forwardRef<
+    TurnTimelineRailHandle,
+    {
+      turns: ConversationTurn[];
+      onJump: (messageId: string) => void;
+    }
+  >(function TurnTimelineRail({ turns, onJump }, ref) {
+    const t = useTranslations();
+    const [activeTurnId, setActiveTurnId] = useState("");
+    const [hovered, setHovered] = useState<{
+      turn: ConversationTurn;
+      top: number;
+    } | null>(null);
+    const railRef = useRef<HTMLDivElement>(null);
 
-  if (turns.length < 2) return null;
+    useImperativeHandle(
+      ref,
+      () => ({
+        setActiveTurnId(id: string) {
+          setActiveTurnId((prev) => (prev === id ? prev : id));
+        },
+      }),
+      [],
+    );
 
-  const activeId = activeTurnId || turns[turns.length - 1]?.id || "";
-  const compact = turns.length > 26;
+    useEffect(() => {
+      setHovered(null);
+    }, [turns.length]);
 
-  return (
-    <nav
-      ref={railRef}
-      className={"turn-rail" + (compact ? " compact" : "")}
-      aria-label={t.turnTimeline}
-      onMouseLeave={() => setHovered(null)}
-    >
-      <div className="turn-rail-track">
-        {turns.map((turn) => {
-          const isActive = turn.id === activeId;
-          const isHovered = hovered?.turn.id === turn.id;
-          return (
-            <button
-              key={turn.id}
-              type="button"
-              className={
-                "turn-rail-item" +
-                (turn.substantial ? " pill" : " dot") +
-                (isActive ? " active" : "") +
-                (isHovered ? " hovered" : "")
-              }
-              aria-label={`#${turn.index} ${turn.preview}`}
-              aria-current={isActive ? "step" : undefined}
-              onMouseEnter={(event) => {
-                const railRect = railRef.current?.getBoundingClientRect();
-                const btnRect = event.currentTarget.getBoundingClientRect();
-                const relTop = railRect
-                  ? btnRect.top + btnRect.height / 2 - railRect.top
-                  : 0;
-                setHovered({ turn, top: relTop });
-              }}
-              onFocus={(event) => {
-                const railRect = railRef.current?.getBoundingClientRect();
-                const btnRect = event.currentTarget.getBoundingClientRect();
-                const relTop = railRect
-                  ? btnRect.top + btnRect.height / 2 - railRect.top
-                  : 0;
-                setHovered({ turn, top: relTop });
-              }}
-              onBlur={() => setHovered(null)}
-              onClick={() => onJump(turn.id)}
-            >
-              <span className="turn-rail-mark" aria-hidden="true" />
-            </button>
-          );
-        })}
-      </div>
-      {hovered && (
-        <div
-          className="turn-rail-popover"
-          role="tooltip"
-          style={{
-            top: `${Math.max(24, hovered.top)}px`,
-          }}
-        >
-          <div className="turn-rail-popover-head">
-            <span className="turn-rail-index">#{hovered.turn.index}</span>
-            {formatTurnClock(hovered.turn.createdAt) && (
-              <span className="turn-rail-clock">
-                {formatTurnClock(hovered.turn.createdAt)}
-              </span>
-            )}
-            {hovered.turn.providers.length > 0 && (
-              <span className="turn-rail-providers">
-                {hovered.turn.providers.map((p) => (
-                  <i key={p} className={`turn-rail-prov-dot ${p}`} />
-                ))}
-              </span>
-            )}
-            {hovered.turn.replyCount > 0 && (
-              <span className="turn-rail-replies">
-                {hovered.turn.replyCount} {t.turnReplies}
-              </span>
-            )}
-          </div>
-          <p className="turn-rail-popover-text">{hovered.turn.preview}</p>
+    if (turns.length < 2) return null;
+
+    const activeId = activeTurnId || turns[turns.length - 1]?.id || "";
+    const compact = turns.length > 26;
+
+    return (
+      <nav
+        ref={railRef}
+        className={"turn-rail" + (compact ? " compact" : "")}
+        aria-label={t.turnTimeline}
+        onMouseLeave={() => setHovered(null)}
+      >
+        <div className="turn-rail-track">
+          {turns.map((turn) => {
+            const isActive = turn.id === activeId;
+            const isHovered = hovered?.turn.id === turn.id;
+            return (
+              <button
+                key={turn.id}
+                type="button"
+                className={
+                  "turn-rail-item" +
+                  (turn.substantial ? " pill" : " dot") +
+                  (isActive ? " active" : "") +
+                  (isHovered ? " hovered" : "")
+                }
+                aria-label={`#${turn.index} ${turn.preview}`}
+                aria-current={isActive ? "step" : undefined}
+                onMouseEnter={(event) => {
+                  const railRect = railRef.current?.getBoundingClientRect();
+                  const btnRect = event.currentTarget.getBoundingClientRect();
+                  const relTop = railRect
+                    ? btnRect.top + btnRect.height / 2 - railRect.top
+                    : 0;
+                  setHovered({ turn, top: relTop });
+                }}
+                onFocus={(event) => {
+                  const railRect = railRef.current?.getBoundingClientRect();
+                  const btnRect = event.currentTarget.getBoundingClientRect();
+                  const relTop = railRect
+                    ? btnRect.top + btnRect.height / 2 - railRect.top
+                    : 0;
+                  setHovered({ turn, top: relTop });
+                }}
+                onBlur={() => setHovered(null)}
+                onClick={() => onJump(turn.id)}
+              >
+                <span className="turn-rail-mark" aria-hidden="true" />
+              </button>
+            );
+          })}
         </div>
-      )}
-    </nav>
-  );
-}
+        {hovered && (
+          <div
+            className="turn-rail-popover"
+            role="tooltip"
+            style={{
+              top: `${Math.max(24, hovered.top)}px`,
+            }}
+          >
+            <div className="turn-rail-popover-head">
+              <span className="turn-rail-index">#{hovered.turn.index}</span>
+              {formatTurnClock(hovered.turn.createdAt) && (
+                <span className="turn-rail-clock">
+                  {formatTurnClock(hovered.turn.createdAt)}
+                </span>
+              )}
+              {hovered.turn.providers.length > 0 && (
+                <span className="turn-rail-providers">
+                  {hovered.turn.providers.map((p) => (
+                    <i key={p} className={`turn-rail-prov-dot ${p}`} />
+                  ))}
+                </span>
+              )}
+              {hovered.turn.replyCount > 0 && (
+                <span className="turn-rail-replies">
+                  {hovered.turn.replyCount} {t.turnReplies}
+                </span>
+              )}
+            </div>
+            <p className="turn-rail-popover-text">{hovered.turn.preview}</p>
+          </div>
+        )}
+      </nav>
+    );
+  }),
+);
 
-function MessageCard({
+type ScrollBottomButtonHandle = {
+  setVisible: (visible: boolean) => void;
+};
+
+const ScrollBottomButton = memo(
+  forwardRef<
+    ScrollBottomButtonHandle,
+    {
+      activeRunning: boolean;
+      onClick: () => void;
+    }
+  >(function ScrollBottomButton({ activeRunning, onClick }, ref) {
+    const t = useTranslations();
+    const [visible, setVisible] = useState(false);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        setVisible(next: boolean) {
+          setVisible((prev) => (prev === next ? prev : next));
+        },
+      }),
+      [],
+    );
+
+    return (
+      <button
+        type="button"
+        className={
+          "scroll-bottom-btn" +
+          (visible ? " visible" : "") +
+          (activeRunning ? " streaming-below" : "")
+        }
+        title={t.scrollToBottom}
+        aria-label={t.scrollToBottom}
+        aria-hidden={!visible}
+        tabIndex={visible ? 0 : -1}
+        onClick={onClick}
+      >
+        <ArrowDown size={16} />
+      </button>
+    );
+  }),
+);
+
+const MessageCard = memo(function MessageCard({
   message,
   isLatest = false,
   choiceSelection,
@@ -2711,7 +2911,10 @@ function MessageCard({
   message: Message;
   isLatest?: boolean;
   choiceSelection?: Record<number, number[]>;
-  onChangeChoiceSelection?: (next: Record<number, number[]>) => void;
+  onChangeChoiceSelection?: (
+    messageId: string,
+    next: Record<number, number[]>,
+  ) => void;
   onInsert: (text: string, quote?: boolean) => void;
   onOpenCli?: (provider: Provider) => void;
   onSelectChoice?: (value: string) => void;
@@ -2878,14 +3081,61 @@ function MessageCard({
           questions={structuredQuestions}
           interactive={Boolean(isLatest)}
           selected={choiceSelection ?? {}}
-          onChangeSelected={(next) => onChangeChoiceSelection?.(next)}
+          onChangeSelected={(next) =>
+            onChangeChoiceSelection?.(message.id, next)
+          }
           onInsert={onInsert}
           onSubmit={onSelectChoice}
         />
       )}
     </article>
   );
-}
+});
+
+const EMPTY_MESSAGES: Message[] = [];
+
+const MessageList = memo(function MessageList({
+  messages,
+  choiceSelections,
+  onChangeChoiceSelection,
+  onInsert,
+  onOpenCli,
+  onSelectChoice,
+}: {
+  messages: Message[];
+  choiceSelections: Record<string, Record<number, number[]>>;
+  onChangeChoiceSelection: (
+    messageId: string,
+    next: Record<number, number[]>,
+  ) => void;
+  onInsert: (text: string, quote?: boolean) => void;
+  onOpenCli: (provider: Provider) => void;
+  onSelectChoice: (value: string) => void;
+}) {
+  let lastUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].author === "user") {
+      lastUserIndex = i;
+      break;
+    }
+  }
+  return (
+    <>
+      {messages.map((message, index) => (
+        <MessageCard
+          key={message.id}
+          message={message}
+          isLatest={index > lastUserIndex && message.author !== "system"}
+          choiceSelection={choiceSelections[message.id]}
+          onChangeChoiceSelection={onChangeChoiceSelection}
+          onInsert={onInsert}
+          onOpenCli={onOpenCli}
+          onSelectChoice={onSelectChoice}
+        />
+      ))}
+    </>
+  );
+});
 
 export function App() {
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
@@ -2949,8 +3199,10 @@ function Studio({
   const [chatFindTotal, setChatFindTotal] = useState(0);
   const chatFindInputRef = useRef<HTMLInputElement | null>(null);
   const chatFindRangesRef = useRef<Range[]>([]);
-  const [activeTurnId, setActiveTurnId] = useState("");
-  const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const turnRailRef = useRef<TurnTimelineRailHandle | null>(null);
+  const scrollBottomRef = useRef<ScrollBottomButtonHandle | null>(null);
+  const turnElementsRef = useRef<Array<{ id: string; el: HTMLElement }>>([]);
+  const lastScrolledSessionIdRef = useRef<string>("");
   const scrollSyncRafRef = useRef<number | null>(null);
   const turnFlashTimerRef = useRef<number | null>(null);
   const [regeneratingTitleIds, setRegeneratingTitleIds] = useState<
@@ -3632,11 +3884,27 @@ function Studio({
   }, [setBootstrap]);
 
   useEffect(() => {
-    if (timeline.current && follow.current)
-      timeline.current.scrollTo({
-        top: timeline.current.scrollHeight,
-        behavior: "smooth",
-      });
+    const pane = timeline.current;
+    if (!pane || !follow.current) return;
+    const isSessionSwitch = lastScrolledSessionIdRef.current !== activeId;
+    lastScrolledSessionIdRef.current = activeId;
+    if (isSessionSwitch || Boolean(activeStreams?.length)) {
+      pane.scrollTop = pane.scrollHeight;
+      if (isSessionSwitch) {
+        // Re-align once after content-visibility lays out the bottom messages.
+        const raf = window.requestAnimationFrame(() => {
+          if (timeline.current && follow.current) {
+            timeline.current.scrollTop = timeline.current.scrollHeight;
+          }
+        });
+        return () => window.cancelAnimationFrame(raf);
+      }
+      return;
+    }
+    pane.scrollTo({
+      top: pane.scrollHeight,
+      behavior: "smooth",
+    });
   }, [activeId, active?.messages, activeStreams, activeProgress]);
 
   async function refresh() {
@@ -4735,65 +5003,121 @@ function Studio({
     () => buildConversationTurns(active?.messages ?? []),
     [active?.messages],
   );
+  const conversationTurnsRef = useRef(conversationTurns);
+  conversationTurnsRef.current = conversationTurns;
 
-  function syncTimelinePosition() {
+  const rebuildTurnElementCache = useCallback(() => {
+    const pane = timeline.current;
+    const turns = conversationTurnsRef.current;
+    if (!pane || turns.length < 2) {
+      turnElementsRef.current = [];
+      return;
+    }
+    const articleById = new Map<string, HTMLElement>();
+    pane
+      .querySelectorAll<HTMLElement>("article[data-message-id]")
+      .forEach((node) => {
+        const id = node.dataset.messageId;
+        if (id) articleById.set(id, node);
+      });
+    const list: Array<{ id: string; el: HTMLElement }> = [];
+    for (const turn of turns) {
+      const el = articleById.get(turn.id);
+      if (el) list.push({ id: turn.id, el });
+    }
+    turnElementsRef.current = list;
+  }, []);
+
+  const syncTimelinePosition = useCallback(() => {
     const pane = timeline.current;
     if (!pane) return;
+    const turns = conversationTurnsRef.current;
     const distFromBottom =
       pane.scrollHeight - pane.scrollTop - pane.clientHeight;
     follow.current = distFromBottom < 96;
-    setShowScrollBottom(
+    scrollBottomRef.current?.setVisible(
       distFromBottom > 120 && pane.scrollHeight > pane.clientHeight + 120,
     );
-    if (conversationTurns.length < 2) {
-      setActiveTurnId(conversationTurns[0]?.id ?? "");
+    if (turns.length < 2) {
+      turnRailRef.current?.setActiveTurnId(turns[0]?.id ?? "");
       return;
     }
     if (distFromBottom < 48) {
-      setActiveTurnId(conversationTurns[conversationTurns.length - 1].id);
+      turnRailRef.current?.setActiveTurnId(turns[turns.length - 1].id);
       return;
     }
-    const paneRect = pane.getBoundingClientRect();
-    const anchorY = paneRect.top + Math.min(180, paneRect.height * 0.32);
-    let currentId = conversationTurns[0].id;
-    for (const turn of conversationTurns) {
-      const el = pane.querySelector<HTMLElement>(
-        `article[data-message-id="${turn.id}"]`,
-      );
-      if (!el) continue;
-      if (el.getBoundingClientRect().top <= anchorY) {
-        currentId = turn.id;
+    let cached = turnElementsRef.current;
+    if (cached.length === 0 || !cached[0].el.isConnected) {
+      rebuildTurnElementCache();
+      cached = turnElementsRef.current;
+    }
+    if (cached.length === 0) return;
+
+    // O(log N) binary search over offsetTop (zero querySelector & zero getBoundingClientRect loop).
+    const anchorTop = pane.scrollTop + Math.min(180, pane.clientHeight * 0.32);
+    const useOffsetTop = cached[0].el.offsetParent === pane;
+    const paneTop = useOffsetTop ? 0 : pane.getBoundingClientRect().top;
+    const itemTop = (el: HTMLElement) =>
+      useOffsetTop
+        ? el.offsetTop
+        : el.getBoundingClientRect().top - paneTop + pane.scrollTop;
+
+    let lo = 0;
+    let hi = cached.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (itemTop(cached[mid].el) <= anchorTop) {
+        best = mid;
+        lo = mid + 1;
       } else {
-        break;
+        hi = mid - 1;
       }
     }
-    setActiveTurnId(currentId);
-  }
+    turnRailRef.current?.setActiveTurnId(cached[best].id);
+  }, [rebuildTurnElementCache]);
 
-  function scheduleTimelineSync() {
+  const scheduleTimelineSync = useCallback(() => {
     if (scrollSyncRafRef.current !== null) return;
     scrollSyncRafRef.current = window.requestAnimationFrame(() => {
       scrollSyncRafRef.current = null;
       syncTimelinePosition();
     });
-  }
+  }, [syncTimelinePosition]);
 
-  function jumpToTurn(messageId: string) {
+  const jumpToTurn = useCallback((messageId: string) => {
     const pane = timeline.current;
     if (!pane) return;
-    const article = pane.querySelector<HTMLElement>(
-      `article[data-message-id="${messageId}"]`,
-    );
+    const cached = turnElementsRef.current.find((item) => item.id === messageId);
+    const article =
+      (cached?.el.isConnected ? cached.el : null) ??
+      pane.querySelector<HTMLElement>(
+        `article[data-message-id="${messageId}"]`,
+      );
     if (!article) return;
     follow.current = false;
-    setActiveTurnId(messageId);
+    turnRailRef.current?.setActiveTurnId(messageId);
     const paneRect = pane.getBoundingClientRect();
     const articleRect = article.getBoundingClientRect();
-    const targetTop = Math.max(
-      0,
-      pane.scrollTop + (articleRect.top - paneRect.top) - 20,
-    );
-    pane.scrollTo({ top: targetTop, behavior: "smooth" });
+    const delta = articleRect.top - paneRect.top - 20;
+    const targetTop = Math.max(0, pane.scrollTop + delta);
+    const isFar = Math.abs(delta) > pane.clientHeight * 3;
+    pane.scrollTo({ top: targetTop, behavior: isFar ? "auto" : "smooth" });
+    if (isFar) {
+      // Re-align once after content-visibility lays out the target region.
+      window.requestAnimationFrame(() => {
+        if (!timeline.current || !article.isConnected) return;
+        const pRect = timeline.current.getBoundingClientRect();
+        const aRect = article.getBoundingClientRect();
+        const drift = aRect.top - pRect.top - 20;
+        if (Math.abs(drift) > 24) {
+          timeline.current.scrollTop = Math.max(
+            0,
+            timeline.current.scrollTop + drift,
+          );
+        }
+      });
+    }
     pane
       .querySelectorAll(".turn-jump-flash")
       .forEach((node) => node.classList.remove("turn-jump-flash"));
@@ -4805,21 +5129,72 @@ function Studio({
       article.classList.remove("turn-jump-flash");
       turnFlashTimerRef.current = null;
     }, 950);
-  }
+  }, []);
 
-  function scrollToBottom() {
+  const scrollToBottom = useCallback(() => {
     const pane = timeline.current;
     if (!pane) return;
     follow.current = true;
-    pane.scrollTo({ top: pane.scrollHeight, behavior: "smooth" });
-    setShowScrollBottom(false);
-    if (conversationTurns.length) {
-      setActiveTurnId(conversationTurns[conversationTurns.length - 1].id);
+    const distFromBottom =
+      pane.scrollHeight - pane.scrollTop - pane.clientHeight;
+    const isFar = distFromBottom > pane.clientHeight * 3;
+    pane.scrollTo({
+      top: pane.scrollHeight,
+      behavior: isFar ? "auto" : "smooth",
+    });
+    if (isFar) {
+      window.requestAnimationFrame(() => {
+        if (timeline.current && follow.current) {
+          timeline.current.scrollTop = timeline.current.scrollHeight;
+        }
+      });
     }
-  }
+    scrollBottomRef.current?.setVisible(false);
+    const turns = conversationTurnsRef.current;
+    if (turns.length) {
+      turnRailRef.current?.setActiveTurnId(turns[turns.length - 1].id);
+    }
+  }, []);
+
+  const insertIntoComposerRef = useRef(insertIntoComposer);
+  insertIntoComposerRef.current = insertIntoComposer;
+  const stableInsertIntoComposer = useCallback(
+    (text: string, quote = false) => insertIntoComposerRef.current(text, quote),
+    [],
+  );
+
+  const sendQuickReplyRef = useRef(sendQuickReply);
+  sendQuickReplyRef.current = sendQuickReply;
+  const stableSendQuickReply = useCallback(
+    (replyText: string) => sendQuickReplyRef.current(replyText),
+    [],
+  );
+
+  const activeIdRef = useRef(activeId);
+  activeIdRef.current = activeId;
+  const stableOpenCli = useCallback((provider: Provider) => {
+    const sid = activeIdRef.current;
+    if (!sid) return;
+    void api
+      .openProviderCli(sid, provider)
+      .catch((error) => setError(explain(error)));
+  }, []);
+
+  const stableChangeChoiceSelection = useCallback(
+    (messageId: string, next: Record<number, number[]>) => {
+      setChoiceSelections((current) => ({
+        ...current,
+        [messageId]: next,
+      }));
+    },
+    [],
+  );
 
   useEffect(() => {
-    const frame = window.requestAnimationFrame(() => syncTimelinePosition());
+    const frame = window.requestAnimationFrame(() => {
+      rebuildTurnElementCache();
+      syncTimelinePosition();
+    });
     return () => {
       window.cancelAnimationFrame(frame);
       if (scrollSyncRafRef.current !== null) {
@@ -4827,8 +5202,13 @@ function Studio({
         scrollSyncRafRef.current = null;
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active?.id, active?.messages.length, activeStreams?.length]);
+  }, [
+    active?.id,
+    active?.messages.length,
+    activeStreams?.length,
+    rebuildTurnElementCache,
+    syncTimelinePosition,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -5527,8 +5907,8 @@ function Studio({
           )}
           <div className="timeline-stage">
             <TurnTimelineRail
+              ref={turnRailRef}
               turns={conversationTurns}
-              activeTurnId={activeTurnId}
               onJump={jumpToTurn}
             />
             <div
@@ -5537,7 +5917,7 @@ function Studio({
                 "scroll-pane timeline" +
                 (conversationTurns.length >= 2 ? " has-turn-rail" : "")
               }
-              onScroll={() => scheduleTimelineSync()}
+              onScroll={scheduleTimelineSync}
                 onClick={(event) => {
                   if (!event.metaKey && !event.ctrlKey) return;
                   const target = event.target as HTMLElement | null;
@@ -5616,41 +5996,14 @@ function Studio({
                     className="content-width message-list"
                     aria-label={t.conversation}
                   >
-                    {(() => {
-                      const msgs = active?.messages ?? [];
-                      let lastUserIndex = -1;
-                      for (let i = msgs.length - 1; i >= 0; i--) {
-                        if (msgs[i].author === "user") {
-                          lastUserIndex = i;
-                          break;
-                        }
-                      }
-                      return msgs.map((message, index) => (
-                        <MessageCard
-                          key={message.id}
-                          message={message}
-                          isLatest={
-                            index > lastUserIndex &&
-                            message.author !== "system"
-                          }
-                          choiceSelection={choiceSelections[message.id]}
-                          onChangeChoiceSelection={(next) =>
-                            setChoiceSelections((current) => ({
-                              ...current,
-                              [message.id]: next,
-                            }))
-                          }
-                          onInsert={insertIntoComposer}
-                          onSelectChoice={sendQuickReply}
-                          onOpenCli={(provider) => {
-                            if (!activeId) return;
-                            void api
-                              .openProviderCli(activeId, provider)
-                              .catch((error) => setError(explain(error)));
-                          }}
-                        />
-                      ));
-                    })()}
+                    <MessageList
+                      messages={active?.messages ?? EMPTY_MESSAGES}
+                      choiceSelections={choiceSelections}
+                      onChangeChoiceSelection={stableChangeChoiceSelection}
+                      onInsert={stableInsertIntoComposer}
+                      onOpenCli={stableOpenCli}
+                      onSelectChoice={stableSendQuickReply}
+                    />
                     {runningWorkflowPreset && activeProgress && (
                       <WorkflowProgressCard
                         now={now}
@@ -5781,21 +6134,11 @@ function Studio({
                   </div>
                 )}
               </div>
-            <button
-              type="button"
-              className={
-                "scroll-bottom-btn" +
-                (showScrollBottom ? " visible" : "") +
-                (activeRunning ? " streaming-below" : "")
-              }
-              title={t.scrollToBottom}
-              aria-label={t.scrollToBottom}
-              aria-hidden={!showScrollBottom}
-              tabIndex={showScrollBottom ? 0 : -1}
+            <ScrollBottomButton
+              ref={scrollBottomRef}
+              activeRunning={activeRunning}
               onClick={scrollToBottom}
-            >
-              <ArrowDown size={16} />
-            </button>
+            />
           </div>
               <div className="composer-wrap">
                 <div className="composer-shell content-width">

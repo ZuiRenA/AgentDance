@@ -674,6 +674,11 @@ impl ProviderRegistry {
         usage::check_all_usage(&settings).await
     }
 
+    pub async fn check_provider_usage(&self, provider: ProviderKind) -> ProviderUsage {
+        let settings = self.config();
+        usage::check_single_usage(provider, &settings).await
+    }
+
     pub async fn check_health(&self) -> Vec<ProviderHealth> {
         let settings = &self.config();
         join_all(ProviderKind::ALL.map(|provider| async move {

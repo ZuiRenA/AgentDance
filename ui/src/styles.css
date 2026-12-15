@@ -455,6 +455,7 @@ svg {
   padding-inline: 28px;
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .board-empty {
   min-height: 100%;
@@ -492,6 +493,13 @@ svg {
   padding: 18px 0 24px;
   min-width: 0;
   max-width: 100%;
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+  scroll-margin-top: 20px;
+}
+.message.streaming {
+  content-visibility: visible;
 }
 .message > header {
   display: flex;

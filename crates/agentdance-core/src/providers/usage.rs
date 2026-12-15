@@ -14,7 +14,8 @@ use tokio::{
     time::timeout,
 };
 
-const CLI_USAGE_TIMEOUT: Duration = Duration::from_secs(8);
+const CLI_USAGE_TIMEOUT: Duration = Duration::from_secs(15);
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub async fn check_all_usage(settings: &AppConfig) -> Vec<ProviderUsage> {
     let proxy_env = crate::proxy::proxy_env_for_config(settings);
@@ -28,6 +29,11 @@ pub async fn check_all_usage(settings: &AppConfig) -> Vec<ProviderUsage> {
         async move { check_provider_usage(provider, settings, &proxy_env).await }
     }))
     .await
+}
+
+pub async fn check_single_usage(provider: ProviderKind, settings: &AppConfig) -> ProviderUsage {
+    let proxy_env = crate::proxy::proxy_env_for_config(settings);
+    check_provider_usage(provider, settings, &proxy_env).await
 }
 
 async fn check_provider_usage(
@@ -140,8 +146,17 @@ async fn query_agy_usage(
     proxy_env: &[(String, String)],
     checked_at: DateTime<Utc>,
 ) -> ProviderUsage {
+    query_agy_usage_with_timeout(binary, proxy_env, checked_at, AGY_USAGE_TIMEOUT).await
+}
+
+async fn query_agy_usage_with_timeout(
+    binary: &Path,
+    proxy_env: &[(String, String)],
+    checked_at: DateTime<Utc>,
+    query_timeout: Duration,
+) -> ProviderUsage {
     let output = timeout(
-        CLI_USAGE_TIMEOUT,
+        query_timeout,
         Command::new(binary)
             .args(["usage", "--json"])
             .env("PATH", cli::execution_path())
@@ -581,7 +596,7 @@ async fn query_claude_usage(
             .args([
                 "-sS",
                 "--max-time",
-                "6",
+                "12",
                 "-H",
                 &format!("Authorization: Bearer {token}"),
                 "-H",
@@ -864,5 +879,52 @@ mod tests {
             parsed.credits.unwrap().label.as_deref(),
             Some("$12.40 / $50")
         );
+    }
+
+    #[test]
+    fn agy_usage_timeout_covers_real_cli_cold_start_latency() {
+        // Real `agy usage --json` consistently takes ~12-14s due to sidecar startup;
+        // guard against regressing back to an overly short timeout (like the old 8s).
+        assert!(AGY_USAGE_TIMEOUT >= Duration::from_secs(25));
+        assert!(CLI_USAGE_TIMEOUT >= Duration::from_secs(12));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn query_agy_usage_handles_slow_startup_and_reports_timeout_when_exceeded() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-agy");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+sleep 0.2
+printf '%s\n' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.95,"reset_time":"2026-12-15T11:22:06Z"}]}]}}}'
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        // Reproduce the failure mode: timeout shorter than startup latency returns Query timed out.
+        let timed_out = query_agy_usage_with_timeout(
+            &script,
+            &[],
+            Utc::now(),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(timed_out.status, ProviderUsageStatus::Error);
+        assert_eq!(timed_out.note.as_deref(), Some("Query timed out"));
+
+        // With sufficient timeout, slow CLI startup succeeds and parses usage groups.
+        let ok = query_agy_usage_with_timeout(&script, &[], Utc::now(), Duration::from_secs(3))
+            .await;
+        assert_eq!(ok.status, ProviderUsageStatus::Ok);
+        assert_eq!(ok.groups.len(), 1);
+        assert_eq!(ok.groups[0].buckets[0].label, "5h");
+        assert!((ok.groups[0].buckets[0].remaining_percent - 95.0).abs() < 0.01);
     }
 }
