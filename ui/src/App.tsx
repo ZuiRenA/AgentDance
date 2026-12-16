@@ -3980,7 +3980,7 @@ function Studio({
       while (titles.has(t.sessionName + " " + number)) number++;
       const session = await api.createSession(
         t.sessionName + " " + number,
-        project?.path ?? bootstrap.config.default_workspace,
+        project?.path ?? null,
       );
       putSession(session);
       selectSession(session.id);
@@ -4986,6 +4986,8 @@ function Studio({
         );
         if (ws && ws.id !== config.active_workspace_id) {
           void persistConfig({ ...config, active_workspace_id: ws.id });
+        } else if (!ws && config.active_workspace_id !== null) {
+          void persistConfig({ ...config, active_workspace_id: null });
         }
       }
       selectSession(targetId);
@@ -5222,9 +5224,7 @@ function Studio({
 
   return (
     <WorkspacePathContext.Provider
-      value={
-        active?.workspace_path ?? project?.path ?? config?.default_workspace
-      }
+      value={active?.workspace_path ?? project?.path}
     >
       <div
         className="app"
@@ -6808,11 +6808,7 @@ function Studio({
             key={activeId}
             artifacts={active?.artifacts ?? []}
             messages={active?.messages ?? []}
-            workspacePath={
-              active?.workspace_path ??
-              project?.path ??
-              config?.default_workspace
-            }
+            workspacePath={active?.workspace_path ?? project?.path}
             refreshKey={`${active?.updated_at ?? ""}:${active?.messages.length ?? 0}`}
             bootstrap={bootstrap}
             previewRequest={previewRequest}

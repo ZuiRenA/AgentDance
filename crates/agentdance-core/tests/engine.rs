@@ -4197,3 +4197,48 @@ printf '%s\n' '{{"type":"item.completed","item":{{"id":"mcp1","type":"mcp_tool_c
         "expected saved mcp_tool_call image markdown, got:\n{content}"
     );
 }
+
+#[test]
+fn projectless_session_uses_isolated_general_workspace_not_first_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let project_a = temp.path().join("first-project");
+    std::fs::create_dir_all(&project_a).unwrap();
+
+    let mut config = fixture_config();
+    config.default_workspace = project_a.clone();
+    config.workspaces = vec![agentdance_core::config::ProjectWorkspace {
+        id: "ws-1".into(),
+        name: "First Project".into(),
+        path: project_a.clone(),
+        agy_project_id: None,
+        codex_project_id: None,
+        extra_dirs: Vec::new(),
+    }];
+    config.active_workspace_id = None;
+
+    let state_dir = temp.path().join("state");
+    let engine = AgentEngine::new(Store::new(state_dir.clone()), config.clone());
+
+    // Creating a session without a project (empty path / "All Projects") must use the
+    // dedicated general workspace and must NOT be attributed to the first/default project.
+    let general_session = engine
+        .create_session("General chat", std::path::PathBuf::new())
+        .unwrap();
+    let expected_general = engine.general_workspace_dir().unwrap();
+    assert_eq!(general_session.workspace_path, expected_general);
+    assert!(general_session.workspace_path.is_dir());
+    assert_ne!(general_session.workspace_path, project_a);
+    assert!(
+        !config
+            .workspaces
+            .iter()
+            .any(|w| w.path == general_session.workspace_path),
+        "projectless session must not match any configured project workspace"
+    );
+
+    // Explicit project session still keeps its exact workspace path.
+    let project_session = engine
+        .create_session("Project chat", project_a.clone())
+        .unwrap();
+    assert_eq!(project_session.workspace_path, project_a);
+}

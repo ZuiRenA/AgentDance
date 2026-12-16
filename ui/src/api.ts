@@ -59,7 +59,7 @@ export const api = {
   checkProviders: () => invoke<ProviderHealth[]>("check_providers"),
   checkUsage: (provider?: Provider) =>
     invoke<ProviderUsage[]>("check_usage", provider ? { provider } : {}),
-  createSession: (title: string, workspacePath: string) =>
+  createSession: (title: string, workspacePath: string | null) =>
     invoke<Session>("create_session", { title, workspacePath }),
   getSession: (sessionId: string) =>
     invoke<Session>("get_session", { sessionId }),

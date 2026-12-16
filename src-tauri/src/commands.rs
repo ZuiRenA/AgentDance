@@ -84,8 +84,11 @@ pub(crate) fn cancel_voice_input() -> CommandResult<()> {
 pub(crate) fn create_session(
     engine: Engine<'_>,
     title: String,
-    workspace_path: PathBuf,
+    workspace_path: Option<PathBuf>,
 ) -> CommandResult<Session> {
+    let workspace_path = workspace_path
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_default();
     engine
         .create_session(title, workspace_path)
         .map_err(error_text)

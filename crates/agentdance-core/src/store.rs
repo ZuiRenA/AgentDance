@@ -31,6 +31,14 @@ impl Store {
         Self { root }
     }
 
+    /// Dedicated scratch directory for projectless ("All Projects") sessions so they
+    /// have a valid CLI working directory without being attributed to any configured project.
+    pub fn general_workspace_dir(&self) -> Result<PathBuf> {
+        let dir = self.root.join("general");
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
     pub(crate) fn lock_sessions(&self) -> Result<File> {
         fs::create_dir_all(&self.root)?;
         let lock = File::options()

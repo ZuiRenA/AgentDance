@@ -650,11 +650,20 @@ impl AgentEngine {
         let _ = self.events.send(event);
     }
 
+    pub fn general_workspace_dir(&self) -> Result<PathBuf> {
+        self.store.general_workspace_dir()
+    }
+
     pub fn create_session(
         &self,
         title: impl Into<String>,
         workspace_path: PathBuf,
     ) -> Result<Session> {
+        let workspace_path = if workspace_path.as_os_str().is_empty() {
+            self.store.general_workspace_dir()?
+        } else {
+            workspace_path
+        };
         let now = Utc::now();
         let title = title.into();
         let title_source = if is_default_session_title(&title) {
