@@ -498,7 +498,9 @@ svg {
   contain-intrinsic-size: auto 180px;
   scroll-margin-top: 20px;
 }
-.message.streaming {
+.message.streaming,
+.message:has(iframe),
+.message:has(.md-vis-card) {
   content-visibility: visible;
 }
 .message > header {
