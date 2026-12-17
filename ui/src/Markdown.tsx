@@ -299,8 +299,10 @@ export function buildVisualizationDocument(
     : `:root{color-scheme:light;--background:#ffffff;--foreground:#111827;--card:#ffffff;--card-foreground:#111827;--popover:#ffffff;--popover-foreground:#111827;--muted:#f3f4f6;--muted-foreground:#4b5563;--border:rgba(15,23,42,0.12);--input:rgba(15,23,42,0.14);--ring:#4338ca;--primary:#4338ca;--primary-foreground:#ffffff;--secondary:#f3f4f6;--secondary-foreground:#111827;--accent:#eef2ff;--accent-foreground:#1e1b4b;--blue:#2563eb;--orange:#ea580c;--green:#059669;--red:#dc2626;--purple:#9333ea;--violet:#7c3aed;--teal:#0d9488;--yellow:#ca8a04;--pink:#db2777;--viz-series-1:#2563eb;--viz-series-2:#ea580c;--viz-series-3:#059669;--viz-series-4:#dc2626;--viz-series-5:#7c3aed;--viz-series-6:#0d9488;--viz-series-7:#ca8a04;--viz-series-8:#db2777;--font-size-base:14px;--font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Inter,"Segoe UI",sans-serif;--font-mono:"SFMono-Regular","SF Mono","JetBrains Mono",Consolas,monospace;--radius:10px;}`;
 
   const heightScript = frameId
-    ? `<script>(()=>{const id=${JSON.stringify(frameId)};let last=0;const send=()=>{const b=document.body;const d=document.documentElement;const h=Math.ceil(Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d?d.scrollHeight:0));if(h>0&&Math.abs(h-last)>2){last=h;window.parent.postMessage({type:"agentdance:vis-height",id,height:h},"*");}};if(typeof ResizeObserver!=="undefined"){const ro=new ResizeObserver(send);if(document.body)ro.observe(document.body);ro.observe(document.documentElement);}window.addEventListener("load",send);setTimeout(send,60);setTimeout(send,240);send();})();</script>`
+    ? `<script>(()=>{const id=${JSON.stringify(frameId)};let last=0;const send=()=>{const b=document.body;if(!b)return;const h=Math.ceil(Math.max(b.getBoundingClientRect().height,b.scrollHeight,b.offsetHeight));if(h>0&&Math.abs(h-last)>2){last=h;window.parent.postMessage({type:"agentdance:vis-height",id,height:h},"*");}};if(typeof ResizeObserver!=="undefined"){const ro=new ResizeObserver(send);if(document.body)ro.observe(document.body);for(const child of document.body?Array.from(document.body.children):[])ro.observe(child);}window.addEventListener("load",send);setTimeout(send,50);setTimeout(send,220);setTimeout(send,600);send();})();</script>`
     : "";
+
+  const fragmentBaseCss = `html{margin:0;padding:0;height:auto;background:var(--background);}body{margin:0;padding:14px 16px;height:auto;display:flow-root;background:var(--background);color:var(--foreground);font-family:var(--font-sans);font-size:var(--font-size-base);line-height:1.5;box-sizing:border-box;overflow-x:auto;overflow-y:hidden;}*,*::before,*::after{box-sizing:border-box;}h1,h2,h3,h4{margin:0;color:var(--foreground);font-weight:600;line-height:1.35;}h2{font-size:16px;}h3{font-size:14px;}.text-muted{color:var(--muted-foreground);}.text-small{font-size:12px;}.viz-controls{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end;}.form-label{display:inline-flex;flex-direction:column;gap:4px;font-size:12px;font-weight:500;color:var(--muted-foreground);}.form-select,.form-input{appearance:auto;padding:5px 10px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--foreground);font:inherit;font-size:13px;min-height:32px;cursor:pointer;}.form-select:focus,.form-input:focus{outline:2px solid var(--ring);outline-offset:1px;}.viz-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px;padding:8px 11px;border-radius:8px;background:var(--muted);font-size:13px;}.viz-badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:var(--primary);color:var(--primary-foreground);font-size:11.5px;font-weight:600;flex-shrink:0;}`;
 
   const trimmed = rawHtml.trim();
   const isFullDoc = /^<!doctype\s+html/i.test(trimmed) || /<html[\s>]/i.test(trimmed);
@@ -322,7 +324,7 @@ export function buildVisualizationDocument(
     return out;
   }
 
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${tokenCss}html,body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font-family:var(--font-sans);font-size:var(--font-size-base);box-sizing:border-box;overflow-x:auto;overflow-y:hidden;}*,*::before,*::after{box-sizing:border-box;}</style></head><body>${rawHtml}${heightScript}</body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${tokenCss}${fragmentBaseCss}</style></head><body>${rawHtml}${heightScript}</body></html>`;
 }
 
 function extractHtmlTitle(rawHtml: string): string {
@@ -1402,7 +1404,7 @@ function VisualizationCard({
         <div className="md-vis-frame-wrap">
           <iframe
             className="md-vis-iframe"
-            sandbox="allow-scripts"
+            sandbox="allow-scripts allow-forms"
             srcDoc={srcDoc}
             title={displayTitle}
             style={{ height: `${frameHeight}px` }}
