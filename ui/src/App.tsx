@@ -4993,11 +4993,31 @@ function Studio({
       selectSession(targetId);
     };
     window.addEventListener("agentdance:open-session", onOpenSharedSession);
-    return () =>
+    const onInsertPrompt = (event: Event) => {
+      const text = (event as CustomEvent<{ text?: string }>).detail?.text;
+      if (text?.trim()) {
+        insertIntoComposerRef.current(text.trim(), false);
+      }
+    };
+    window.addEventListener("agentdance:insert-prompt", onInsertPrompt);
+    const onOpenPreview = (event: Event) => {
+      const targetPath = (event as CustomEvent<{ path?: string }>).detail?.path;
+      if (!targetPath?.trim()) return;
+      setInspector(true);
+      setPreviewRequest((prev) => ({
+        path: targetPath.trim(),
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    };
+    window.addEventListener("agentdance:open-preview", onOpenPreview);
+    return () => {
       window.removeEventListener(
         "agentdance:open-session",
         onOpenSharedSession,
       );
+      window.removeEventListener("agentdance:insert-prompt", onInsertPrompt);
+      window.removeEventListener("agentdance:open-preview", onOpenPreview);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessions, config, activeId]);
 

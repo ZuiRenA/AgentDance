@@ -10,7 +10,7 @@ import {
   Tablet,
 } from "lucide-react";
 import { api } from "./api";
-import { CopyButton, Markdown } from "./Markdown";
+import { buildVisualizationDocument, CopyButton, Markdown } from "./Markdown";
 import { useTranslations } from "./i18n";
 import type { Artifact, Message, PreviewFileData } from "./types";
 
@@ -207,10 +207,13 @@ export const HtmlSandboxFrame = memo(function HtmlSandboxFrame({
 
   useEffect(() => {
     const trimmed = html.trim();
+    const isDark =
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "dark";
     const doc =
       trimmed.startsWith("<svg") && !trimmed.toLowerCase().includes("<html")
         ? `<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;display:grid;place-items:center;background:#fff;}</style></head><body>${html}</body></html>`
-        : html;
+        : buildVisualizationDocument(html, isDark);
     const url = URL.createObjectURL(
       new Blob([doc], { type: "text/html;charset=utf-8" }),
     );

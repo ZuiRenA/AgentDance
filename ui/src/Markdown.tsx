@@ -21,12 +21,20 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  CornerDownRight,
+  Eye,
   FileCode2,
+  FileSpreadsheet,
+  FileText,
   FolderOpen,
   ExternalLink,
   Globe,
+  Image as ImageIcon,
   MessageSquare,
+  Presentation,
   Terminal,
   Wrench,
   X,
@@ -220,34 +228,107 @@ function resolveRelativeFilePath(
   return "/" + stack.join("/");
 }
 
+function unwrapMarkdownLinkUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("<") && trimmed.endsWith(">") && trimmed.length > 2) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function isLocalFileLinkUrl(url: string): boolean {
+  const cleanUrl = unwrapMarkdownLinkUrl(url);
   if (
-    url.startsWith("file://") ||
-    url.startsWith("./") ||
-    url.startsWith("../")
+    cleanUrl.startsWith("file://") ||
+    cleanUrl.startsWith("./") ||
+    cleanUrl.startsWith("../")
   ) {
     return true;
   }
-  if (url.startsWith("/")) {
+  if (cleanUrl.startsWith("/")) {
     return (
       /^\/(?:Users|Volumes|Applications|Library|System|private|tmp|var|opt|etc|usr|bin|sbin|home|root|mnt|srv)\//.test(
-        url,
-      ) || /\.[a-z0-9]{1,8}(?:#[^\s]*)?(?::\d+(?:-\d+)?)?$/i.test(url)
+        cleanUrl,
+      ) || /\.[a-z0-9]{1,8}(?:#[^\s]*)?(?::\d+(?:-\d+)?)?$/i.test(cleanUrl)
     );
   }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("#")) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(cleanUrl) || cleanUrl.startsWith("#")) {
     return false;
   }
   // Relative workspace file path like `docs/spec.md#L10` or `src/App.tsx:42`
   return (
-    url.includes("/") ||
-    /\.[a-z0-9]{1,8}(?:#[^\s]*)?(?::\d+(?:-\d+)?)?$/i.test(url)
+    cleanUrl.includes("/") ||
+    /\.[a-z0-9]{1,8}(?:#[^\s]*)?(?::\d+(?:-\d+)?)?$/i.test(cleanUrl)
   );
 }
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|svg|ico)$/i;
+const HTML_VIS_EXT_RE = /\.(?:html?|svg)$/i;
 const IMAGE_DATA_CACHE = new Map<string, ImageDataUrl>();
 const MAX_IMAGE_CACHE = 64;
+const VIS_HTML_CACHE = new Map<string, { path: string; name: string; content: string }>();
+const MAX_VIS_HTML_CACHE = 24;
+
+function getCachedVisHtml(key: string) {
+  const hit = VIS_HTML_CACHE.get(key);
+  if (!hit) return undefined;
+  VIS_HTML_CACHE.delete(key);
+  VIS_HTML_CACHE.set(key, hit);
+  return hit;
+}
+
+function setCachedVisHtml(
+  key: string,
+  value: { path: string; name: string; content: string },
+) {
+  if (VIS_HTML_CACHE.has(key)) VIS_HTML_CACHE.delete(key);
+  else if (VIS_HTML_CACHE.size >= MAX_VIS_HTML_CACHE) {
+    const oldest = VIS_HTML_CACHE.keys().next().value;
+    if (oldest !== undefined) VIS_HTML_CACHE.delete(oldest);
+  }
+  VIS_HTML_CACHE.set(key, value);
+}
+
+export function buildVisualizationDocument(
+  rawHtml: string,
+  isDark: boolean,
+  frameId?: string,
+): string {
+  const tokenCss = isDark
+    ? `:root{color-scheme:dark;--background:#151922;--foreground:#e7eaf3;--card:#1b202c;--card-foreground:#e7eaf3;--popover:#1b202c;--popover-foreground:#e7eaf3;--muted:#232938;--muted-foreground:#9aa4b8;--border:rgba(255,255,255,0.12);--input:rgba(255,255,255,0.14);--ring:#818cf8;--primary:#818cf8;--primary-foreground:#111419;--secondary:#232938;--secondary-foreground:#e7eaf3;--accent:#242a39;--accent-foreground:#e7eaf3;--blue:#60a5fa;--orange:#fb923c;--green:#34d399;--red:#f87171;--purple:#c084fc;--violet:#a78bfa;--teal:#2dd4bf;--yellow:#facc15;--pink:#f472b6;--viz-series-1:#60a5fa;--viz-series-2:#fb923c;--viz-series-3:#34d399;--viz-series-4:#f87171;--viz-series-5:#a78bfa;--viz-series-6:#2dd4bf;--viz-series-7:#facc15;--viz-series-8:#f472b6;--font-size-base:14px;--font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Inter,"Segoe UI",sans-serif;--font-mono:"SFMono-Regular","SF Mono","JetBrains Mono",Consolas,monospace;--radius:10px;}`
+    : `:root{color-scheme:light;--background:#ffffff;--foreground:#111827;--card:#ffffff;--card-foreground:#111827;--popover:#ffffff;--popover-foreground:#111827;--muted:#f3f4f6;--muted-foreground:#4b5563;--border:rgba(15,23,42,0.12);--input:rgba(15,23,42,0.14);--ring:#4338ca;--primary:#4338ca;--primary-foreground:#ffffff;--secondary:#f3f4f6;--secondary-foreground:#111827;--accent:#eef2ff;--accent-foreground:#1e1b4b;--blue:#2563eb;--orange:#ea580c;--green:#059669;--red:#dc2626;--purple:#9333ea;--violet:#7c3aed;--teal:#0d9488;--yellow:#ca8a04;--pink:#db2777;--viz-series-1:#2563eb;--viz-series-2:#ea580c;--viz-series-3:#059669;--viz-series-4:#dc2626;--viz-series-5:#7c3aed;--viz-series-6:#0d9488;--viz-series-7:#ca8a04;--viz-series-8:#db2777;--font-size-base:14px;--font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Inter,"Segoe UI",sans-serif;--font-mono:"SFMono-Regular","SF Mono","JetBrains Mono",Consolas,monospace;--radius:10px;}`;
+
+  const heightScript = frameId
+    ? `<script>(()=>{const id=${JSON.stringify(frameId)};let last=0;const send=()=>{const b=document.body;const d=document.documentElement;const h=Math.ceil(Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,d?d.scrollHeight:0));if(h>0&&Math.abs(h-last)>2){last=h;window.parent.postMessage({type:"agentdance:vis-height",id,height:h},"*");}};if(typeof ResizeObserver!=="undefined"){const ro=new ResizeObserver(send);if(document.body)ro.observe(document.body);ro.observe(document.documentElement);}window.addEventListener("load",send);setTimeout(send,60);setTimeout(send,240);send();})();</script>`
+    : "";
+
+  const trimmed = rawHtml.trim();
+  const isFullDoc = /^<!doctype\s+html/i.test(trimmed) || /<html[\s>]/i.test(trimmed);
+  if (isFullDoc) {
+    const styleTag = `<style data-agentdance-vis-tokens>${tokenCss}</style>`;
+    let out = rawHtml;
+    if (/<head[\s>]/i.test(out)) {
+      out = out.replace(/<head([^>]*)>/i, `<head$1>${styleTag}`);
+    } else if (/<html[\s>]/i.test(out)) {
+      out = out.replace(/<html([^>]*)>/i, `<html$1><head>${styleTag}</head>`);
+    } else {
+      out = `${styleTag}${out}`;
+    }
+    if (heightScript) {
+      out = /<\/body>/i.test(out)
+        ? out.replace(/<\/body>/i, `${heightScript}</body>`)
+        : `${out}${heightScript}`;
+    }
+    return out;
+  }
+
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${tokenCss}html,body{margin:0;padding:12px;background:var(--background);color:var(--foreground);font-family:var(--font-sans);font-size:var(--font-size-base);box-sizing:border-box;overflow-x:auto;overflow-y:hidden;}*,*::before,*::after{box-sizing:border-box;}</style></head><body>${rawHtml}${heightScript}</body></html>`;
+}
+
+function extractHtmlTitle(rawHtml: string): string {
+  const m = rawHtml.match(/<title[^>]*>([^<]{1,120})<\/title>/i);
+  return m ? m[1].trim() : "";
+}
 
 function getCachedImageData(key: string): ImageDataUrl | undefined {
   const hit = IMAGE_DATA_CACHE.get(key);
@@ -277,7 +358,7 @@ export function extractLinkedImagePaths(
   const seen = new Set<string>();
 
   const normalizeKey = (rawUrl: string): string => {
-    const trimmed = rawUrl.trim();
+    const trimmed = unwrapMarkdownLinkUrl(rawUrl);
     if (/^(?:https?|data|blob):/i.test(trimmed)) return trimmed;
     const cleaned = trimmed.replace(/^file:\/\//i, "").split("#")[0];
     let decoded = cleaned;
@@ -295,7 +376,7 @@ export function extractLinkedImagePaths(
 
   for (const m of content.matchAll(/(?<!!)\[([^\]]+)\]\(([^)\n]+)\)/g)) {
     const rawLabel = m[1].replace(/^`([^`]+)`$/, "$1").trim();
-    const rawUrl = m[2].trim();
+    const rawUrl = unwrapMarkdownLinkUrl(m[2]);
     if (!isLocalFileLinkUrl(rawUrl)) continue;
     const cleanPath = rawUrl.replace(/^file:\/\//i, "").split("#")[0];
     if (!IMAGE_EXT_RE.test(cleanPath)) continue;
@@ -327,7 +408,7 @@ export function MarkdownImage({
   const t = useTranslations();
   const contextWorkspacePath = useContext(WorkspacePathContext);
   const workspacePath = explicitWorkspacePath ?? contextWorkspacePath;
-  const trimmedSrc = src.trim();
+  const trimmedSrc = unwrapMarkdownLinkUrl(src);
   const isDirectUrl = /^(?:https?:|data:image\/|blob:)/i.test(trimmedSrc);
 
   const localPath = (() => {
@@ -540,7 +621,7 @@ function inline(
 ): ReactNode {
   return text
     .split(
-      /(!\[[^\]]*\]\([^)\n]+?\)|\[[^\]]+\]\([^)\n]+?\)|`[^`]+`|\*\*(?:(?!\*\*).)+\*\*|~~(?:(?!~~).)+~~|\*(?!\s)(?:(?!\*).)+(?<!\s)\*)/g,
+      /(!\[[^\]]*\]\([^)\n]+?\)|\[[^\]]+\]\([^)\n]+?\)|`[^`]+`|\ue200[^\ue201\n]+\ue201|(?<![\w:]):(?:codex-[a-z][a-z0-9_-]*|file-citation|artifact-citation|web-citation)(?:\[[^\]\n]*\]\{[^}\n]*\}|\[[^\]\n]*\]|\{[^}\n]*\})|(?<!\w)::(?:codex-[a-z][a-z0-9_-]*|browser-[a-z][a-z0-9_-]*)(?:\[[^\]\n]*\])?\{[^}\n]*\}|\*\*(?:(?!\*\*).)+\*\*|~~(?:(?!~~).)+~~|\*(?!\s)(?:(?!\*).)+(?<!\s)\*)/g,
     )
     .map((part, key) => {
       if (!part) return null;
@@ -551,7 +632,7 @@ function inline(
           <MarkdownImage
             key={key}
             alt={rawAlt}
-            src={rawUrl}
+            src={unwrapMarkdownLinkUrl(rawUrl)}
             workspacePath={workspacePath}
           />
         );
@@ -559,7 +640,7 @@ function inline(
       const link = part.match(/^\[([^\]]+)\]\((.+)\)$/);
       if (link) {
         const [, rawLabel, rawUrl] = link;
-        const url = rawUrl.trim();
+        const url = unwrapMarkdownLinkUrl(rawUrl);
         const label = rawLabel.replace(/^`([^`]+)`$/, "$1");
         if (url.startsWith("agentdance://session/")) {
           const sessionId = url.slice("agentdance://session/".length).trim();
@@ -663,6 +744,29 @@ function inline(
       if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
         return <code key={key}>{part.slice(1, -1)}</code>;
       }
+      if (part.startsWith("\ue200") && part.endsWith("\ue201")) {
+        return (
+          <OpenAiPuaToken
+            key={key}
+            raw={part}
+            workspacePath={workspacePath}
+          />
+        );
+      }
+      if (part.startsWith(":")) {
+        const inlineDir = part.match(inlineDirectiveRe);
+        if (inlineDir) {
+          return (
+            <InlineDirective
+              key={key}
+              name={inlineDir[2]}
+              bracketLabel={inlineDir[3]}
+              rawAttrs={inlineDir[4] ?? ""}
+              workspacePath={workspacePath}
+            />
+          );
+        }
+      }
       if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
         const inner = part.slice(2, -2);
         return (
@@ -695,7 +799,28 @@ const fence = /^\s*```\s*([^`]*)$/;
 const heading = /^\s*(#{1,6})\s+(.+)/;
 const hrRule = /^\s*(?:---+|\*\*\*+|___+)\s*$/;
 const blockquoteLine = /^\s*>\s?(.*)$/;
-const directiveLine = /^\s*::([a-z][a-z0-9_-]*)\{([^}\n]*)\}\s*$/i;
+const directiveLine = /^\s*::([a-z][a-z0-9_-]*)(?:\[([^\]\n]*)\])?\{([^}\n]*)\}\s*$/i;
+const standaloneCodexDirectiveLine =
+  /^\s*:((?:codex-[a-z][a-z0-9_-]*|file-citation|artifact-citation|web-citation))(?:\[([^\]\n]*)\])?\{([^}\n]*)\}\s*$/i;
+const puaBlockLine =
+  /^\s*\ue200([a-z][a-z0-9_-]*)(?:\ue202([^\ue201\n]*))?\ue201\s*$/i;
+const bareVisBlockLine =
+  /^\s*(visualize|codex-inline-vis|inline-vis)\s*(\{[^\n]*\})\s*$/i;
+const inlineDirectiveRe =
+  /^(:{1,2})([a-z][a-z0-9_-]*)(?:\[([^\]\n]*)\])?(?:\{([^}\n]*)\})?$/i;
+const CSS_PSEUDO_ELEMENTS = new Set([
+  "after",
+  "before",
+  "backdrop",
+  "cue",
+  "first-letter",
+  "first-line",
+  "marker",
+  "placeholder",
+  "selection",
+]);
+const ATTACHMENT_UUID_PREFIX_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/i;
 const list = /^(\s*)([-+*]|\d+\.)\s+(.+)/;
 const tableSeparator = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
@@ -711,26 +836,765 @@ function parseDirectiveAttrs(raw: string): Record<string, string> {
   return attrs;
 }
 
+function cleanDisplayFileName(filePath: string): string {
+  const base = filePath.split(/[\\/]/).pop() || filePath;
+  const stripped = base.replace(ATTACHMENT_UUID_PREFIX_RE, "");
+  return stripped || base;
+}
+
+function formatDirectiveLocation(attrs: Record<string, string>): string {
+  const sheet = attrs.sheet?.trim();
+  const range = attrs.range?.trim();
+  if (sheet && range) return `${sheet}!${range}`;
+  if (sheet) return sheet;
+  if (range) return range;
+  const line = attrs.line?.trim() || attrs.lines?.trim();
+  if (line) return /^L/i.test(line) ? line : `L${line}`;
+  const startLine = attrs.start_line?.trim() || attrs.startline?.trim();
+  const endLine = attrs.end_line?.trim() || attrs.endline?.trim();
+  if (startLine) {
+    return endLine && endLine !== startLine
+      ? `L${startLine}-${endLine}`
+      : `L${startLine}`;
+  }
+  if (attrs.page?.trim()) return `p.${attrs.page.trim()}`;
+  if (attrs.slide?.trim()) return `Slide ${attrs.slide.trim()}`;
+  if (attrs.section?.trim()) return attrs.section.trim();
+  return "";
+}
+
+function pickDirectiveFileIcon(artifactKind: string, filePath: string) {
+  const lowerKind = artifactKind.toLowerCase();
+  const lowerPath = filePath.toLowerCase();
+  if (
+    lowerKind === "workbook" ||
+    lowerKind === "spreadsheet" ||
+    /\.(?:xlsx?|csv|tsv|numbers)$/.test(lowerPath)
+  ) {
+    return FileSpreadsheet;
+  }
+  if (
+    lowerKind === "presentation" ||
+    lowerKind === "slides" ||
+    /\.(?:pptx?|key)$/.test(lowerPath)
+  ) {
+    return Presentation;
+  }
+  if (lowerKind === "image" || IMAGE_EXT_RE.test(lowerPath)) {
+    return ImageIcon;
+  }
+  if (
+    lowerKind === "document" ||
+    lowerKind === "doc" ||
+    lowerKind === "pdf" ||
+    /\.(?:docx?|pdf|rtf|txt|md|markdown)$/.test(lowerPath)
+  ) {
+    return FileText;
+  }
+  return FileCode2;
+}
+
+function buildDirectiveFileUrl(
+  resolvedPath: string,
+  attrs: Record<string, string>,
+): string {
+  const line = attrs.line?.trim() || attrs.start_line?.trim();
+  const endLine = attrs.end_line?.trim();
+  const lineSuffix =
+    line && /^\d+$/.test(line)
+      ? `#L${line}${endLine && /^\d+$/.test(endLine) ? `-L${endLine}` : ""}`
+      : "";
+  return resolvedPath.startsWith("/")
+    ? `file://${encodeURI(resolvedPath).replace(/#/g, "%23")}${lineSuffix}`
+    : resolvedPath;
+}
+
+function InlineDirective({
+  name,
+  bracketLabel,
+  rawAttrs,
+  workspacePath,
+  standalone = false,
+}: {
+  name: string;
+  bracketLabel?: string;
+  rawAttrs: string;
+  workspacePath?: string;
+  standalone?: boolean;
+}) {
+  const t = useTranslations();
+  const attrs = parseDirectiveAttrs(rawAttrs);
+  const lower = name.toLowerCase();
+  const rawPath =
+    attrs.path ||
+    attrs.file ||
+    attrs.filepath ||
+    (attrs.src && !/^https?:/i.test(attrs.src) ? attrs.src : "");
+  const rawUrl =
+    attrs.url ||
+    attrs.href ||
+    (attrs.src && /^https?:/i.test(attrs.src) ? attrs.src : "");
+
+  if (rawPath) {
+    const cleaned = rawPath.trim().replace(/^file:\/\//i, "").split("#")[0];
+    let decoded = cleaned;
+    try {
+      decoded = decodeURIComponent(cleaned);
+    } catch {
+      /* keep raw */
+    }
+    const resolvedPath = resolveRelativeFilePath(decoded, workspacePath);
+    const displayLabel =
+      bracketLabel?.trim() ||
+      attrs.label?.trim() ||
+      attrs.title?.trim() ||
+      attrs.name?.trim() ||
+      cleanDisplayFileName(resolvedPath);
+    const location = formatDirectiveLocation(attrs);
+    const purpose = (attrs.purpose || "").trim().toLowerCase();
+    const artifactKind = (attrs.artifact_kind || attrs.kind || "").trim();
+    const fileUrl = buildDirectiveFileUrl(resolvedPath, attrs);
+
+    if (standalone && IMAGE_EXT_RE.test(resolvedPath)) {
+      return (
+        <MarkdownImage
+          src={resolvedPath}
+          alt={displayLabel}
+          workspacePath={workspacePath}
+          compact
+        />
+      );
+    }
+
+    const FileIcon = pickDirectiveFileIcon(artifactKind, resolvedPath);
+    const purposeText =
+      purpose === "output"
+        ? t.directiveOutput
+        : purpose === "source"
+          ? t.directiveSource
+          : "";
+
+    if (standalone) {
+      return (
+        <div
+          className={
+            "md-directive-card md-citation-card" +
+            (purpose === "output" ? " tone-done" : "")
+          }
+          data-directive={name}
+          data-file-path={resolvedPath}
+        >
+          <div className="md-directive-row">
+            <button
+              type="button"
+              className="md-citation-main"
+              data-file-path={resolvedPath}
+              title={resolvedPath}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void api.revealInFolder(resolvedPath, workspacePath);
+                  return;
+                }
+                void api.openExternalLink(fileUrl);
+              }}
+            >
+              <FileIcon size={14} className="md-citation-icon" />
+              <span className="md-citation-name">{displayLabel}</span>
+              {location && <small className="md-citation-loc">{location}</small>}
+              {purposeText && (
+                <span className={`md-citation-purpose ${purpose}`}>
+                  {purposeText}
+                </span>
+              )}
+            </button>
+            <span className="md-directive-tail">
+              <button
+                type="button"
+                className="icon-button"
+                title={t.revealInFolder}
+                aria-label={t.revealInFolder}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void api.revealInFolder(resolvedPath, workspacePath);
+                }}
+              >
+                <FolderOpen size={12} />
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                title={t.openFile}
+                aria-label={t.openFile}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void api.openExternalLink(fileUrl);
+                }}
+              >
+                <ExternalLink size={12} />
+              </button>
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        className={
+          "md-file-link md-codex-citation" +
+          (purpose === "output" ? " is-output" : "")
+        }
+        data-directive={name}
+        data-file-path={resolvedPath}
+        title={resolvedPath}
+        onClick={(event) => {
+          if (event.metaKey || event.ctrlKey) {
+            event.preventDefault();
+            event.stopPropagation();
+            void api.revealInFolder(resolvedPath, workspacePath);
+            return;
+          }
+          void api.openExternalLink(fileUrl);
+        }}
+      >
+        <FileIcon size={13} />
+        <span>{displayLabel}</span>
+        {location && <small>{location}</small>}
+        {purposeText && (
+          <em className={`md-citation-purpose ${purpose}`}>{purposeText}</em>
+        )}
+      </button>
+    );
+  }
+
+  if (rawUrl) {
+    const label =
+      bracketLabel?.trim() ||
+      attrs.title?.trim() ||
+      attrs.label?.trim() ||
+      rawUrl.replace(/^https?:\/\//i, "");
+    return (
+      <a
+        className="md-file-link md-codex-web"
+        data-directive={name}
+        href={rawUrl}
+        title={rawUrl}
+        onClick={(event) => {
+          event.preventDefault();
+          void api.openExternalLink(rawUrl);
+        }}
+      >
+        <Globe size={12} />
+        <span>{label}</span>
+        <ExternalLink size={11} />
+      </a>
+    );
+  }
+
+  if (lower === "codex-followup" || lower.endsWith("-followup")) {
+    const label =
+      bracketLabel?.trim() ||
+      attrs.label?.trim() ||
+      attrs.title?.trim() ||
+      attrs.text?.trim() ||
+      attrs.prompt?.trim();
+    const promptText =
+      attrs.prompt?.trim() || attrs.message?.trim() || label || "";
+    if (!label) return null;
+    return (
+      <button
+        type="button"
+        className="md-codex-followup"
+        data-directive={name}
+        title={promptText}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          window.dispatchEvent(
+            new CustomEvent("agentdance:insert-prompt", {
+              detail: { text: promptText },
+            }),
+          );
+        }}
+      >
+        <CornerDownRight size={12} />
+        <span>{label}</span>
+      </button>
+    );
+  }
+
+  const fallbackText =
+    bracketLabel?.trim() ||
+    attrs.title?.trim() ||
+    attrs.label?.trim() ||
+    attrs.summary?.trim() ||
+    attrs.message?.trim() ||
+    attrs.text?.trim() ||
+    Object.values(attrs).find((v) => v.trim()) ||
+    name.replace(/^codex-/i, "").replace(/[-_]+/g, " ");
+  const badge = name
+    .replace(/^codex-/i, "")
+    .replace(/[-_]+/g, " ")
+    .trim();
+
+  return (
+    <span className="md-codex-chip" data-directive={name}>
+      <Wrench size={11} />
+      {badge && badge.toLowerCase() !== fallbackText.toLowerCase() && (
+        <small>{badge}</small>
+      )}
+      <span>{fallbackText}</span>
+    </span>
+  );
+}
+
+let visFrameSeq = 0;
+
+function useDocumentDarkTheme(): boolean {
+  const [dark, setDark] = useState(
+    () =>
+      typeof document !== "undefined" &&
+      document.documentElement.dataset.theme === "dark",
+  );
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined")
+      return;
+    const root = document.documentElement;
+    const sync = () => setDark(root.dataset.theme === "dark");
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => obs.disconnect();
+  }, []);
+  return dark;
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* not valid JSON object */
+  }
+  return null;
+}
+
+function VisualizationCard({
+  rawPath,
+  url,
+  title: explicitTitle,
+  workspacePath,
+  name = "visualize",
+}: {
+  rawPath?: string;
+  url?: string;
+  title?: string;
+  workspacePath?: string;
+  name?: string;
+}) {
+  const t = useTranslations();
+  const isDark = useDocumentDarkTheme();
+  const frameIdRef = useRef<string>(`vis-${++visFrameSeq}`);
+  const resolvedPath = useMemo(() => {
+    if (!rawPath) return "";
+    const cleaned = unwrapMarkdownLinkUrl(rawPath)
+      .replace(/^file:\/\//i, "")
+      .split("#")[0];
+    let decoded = cleaned;
+    try {
+      decoded = decodeURIComponent(cleaned);
+    } catch {
+      /* keep raw */
+    }
+    return resolveRelativeFilePath(decoded, workspacePath);
+  }, [rawPath, workspacePath]);
+
+  const isHtml = Boolean(resolvedPath && HTML_VIS_EXT_RE.test(resolvedPath));
+  const isImage = Boolean(
+    resolvedPath && !isHtml && IMAGE_EXT_RE.test(resolvedPath),
+  );
+  const cacheKey = resolvedPath ? `${workspacePath ?? ""}\0${resolvedPath}` : "";
+  const [loaded, setLoaded] = useState<{
+    path: string;
+    name: string;
+    content: string;
+  } | null>(() => (cacheKey ? (getCachedVisHtml(cacheKey) ?? null) : null));
+  const [failed, setFailed] = useState(false);
+  const [expanded, setExpanded] = useState(true);
+  const [frameHeight, setFrameHeight] = useState(420);
+
+  useEffect(() => {
+    if (!isHtml || !resolvedPath) return;
+    const cached = getCachedVisHtml(cacheKey);
+    if (cached) {
+      setLoaded(cached);
+      setFailed(false);
+      return;
+    }
+    if (!desktop) {
+      setFailed(true);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .readPreviewFile(resolvedPath, workspacePath)
+      .then((res) => {
+        if (cancelled) return;
+        const entry = {
+          path: res.path,
+          name: res.name,
+          content: res.content,
+        };
+        setCachedVisHtml(cacheKey, entry);
+        setLoaded(entry);
+        setFailed(false);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHtml, resolvedPath, cacheKey, workspacePath]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as
+        | { type?: string; id?: string; height?: number }
+        | null
+        | undefined;
+      if (
+        data?.type === "agentdance:vis-height" &&
+        data.id === frameIdRef.current &&
+        typeof data.height === "number" &&
+        Number.isFinite(data.height)
+      ) {
+        setFrameHeight(Math.max(140, Math.min(860, Math.ceil(data.height) + 4)));
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  const srcDoc = useMemo(() => {
+    if (!loaded?.content) return "";
+    return buildVisualizationDocument(
+      loaded.content,
+      isDark,
+      frameIdRef.current,
+    );
+  }, [loaded?.content, isDark]);
+
+  const htmlTitle = useMemo(
+    () => (loaded?.content ? extractHtmlTitle(loaded.content) : ""),
+    [loaded?.content],
+  );
+  const displayPath = loaded?.path || resolvedPath;
+  const fileUrl = displayPath.startsWith("/")
+    ? `file://${encodeURI(displayPath).replace(/#/g, "%23")}`
+    : url || displayPath;
+  const displayTitle =
+    explicitTitle?.trim() ||
+    htmlTitle ||
+    (displayPath ? cleanDisplayFileName(displayPath) : "") ||
+    url ||
+    "Visualization";
+
+  return (
+    <div
+      className="md-directive-card md-vis-card"
+      data-directive={name}
+      data-file-path={displayPath || undefined}
+    >
+      <div className="md-directive-row">
+        <span className="md-directive-badge">
+          <Eye size={12} />
+          <span>Visualize</span>
+        </span>
+        {displayPath || url ? (
+          <button
+            type="button"
+            className="md-directive-title-link"
+            data-file-path={displayPath || undefined}
+            title={displayPath || url}
+            onClick={(event) => {
+              if (displayPath && (event.metaKey || event.ctrlKey)) {
+                event.preventDefault();
+                event.stopPropagation();
+                void api.revealInFolder(displayPath, workspacePath);
+                return;
+              }
+              void api.openExternalLink(fileUrl);
+            }}
+          >
+            {displayTitle}
+          </button>
+        ) : (
+          <span className="md-directive-title">{displayTitle}</span>
+        )}
+        <span className="md-directive-tail">
+          {isHtml && displayPath && (
+            <button
+              type="button"
+              className="icon-button"
+              title={t.previewInSidePane}
+              aria-label={t.previewInSidePane}
+              onClick={(event) => {
+                event.stopPropagation();
+                window.dispatchEvent(
+                  new CustomEvent("agentdance:open-preview", {
+                    detail: { path: displayPath },
+                  }),
+                );
+              }}
+            >
+              <Eye size={12} />
+            </button>
+          )}
+          {displayPath && (
+            <button
+              type="button"
+              className="icon-button"
+              title={t.revealInFolder}
+              aria-label={t.revealInFolder}
+              onClick={(event) => {
+                event.stopPropagation();
+                void api.revealInFolder(displayPath, workspacePath);
+              }}
+            >
+              <FolderOpen size={12} />
+            </button>
+          )}
+          {(displayPath || url) && (
+            <button
+              type="button"
+              className="icon-button"
+              title={t.openFile}
+              aria-label={t.openFile}
+              onClick={(event) => {
+                event.stopPropagation();
+                void api.openExternalLink(fileUrl);
+              }}
+            >
+              <ExternalLink size={12} />
+            </button>
+          )}
+          {isHtml && !failed && (
+            <button
+              type="button"
+              className="icon-button"
+              title={expanded ? t.collapse : t.expand}
+              aria-label={expanded ? t.collapse : t.expand}
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+          )}
+        </span>
+      </div>
+      {isHtml && expanded && !failed && srcDoc && (
+        <div className="md-vis-frame-wrap">
+          <iframe
+            className="md-vis-iframe"
+            sandbox="allow-scripts"
+            srcDoc={srcDoc}
+            title={displayTitle}
+            style={{ height: `${frameHeight}px` }}
+          />
+        </div>
+      )}
+      {isImage && displayPath && (
+        <div className="md-directive-media">
+          <MarkdownImage
+            src={displayPath}
+            alt={displayTitle}
+            workspacePath={workspacePath}
+            compact
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OpenAiPuaToken({
+  raw,
+  workspacePath,
+  standalone = false,
+}: {
+  raw: string;
+  workspacePath?: string;
+  standalone?: boolean;
+}) {
+  const inner = raw.replace(/^\ue200/, "").replace(/\ue201$/, "");
+  const sep = inner.indexOf("\ue202");
+  const tag = (sep === -1 ? inner : inner.slice(0, sep)).trim();
+  const payload = sep === -1 ? "" : inner.slice(sep + 1).trim();
+  const lower = tag.toLowerCase();
+
+  const jsonObj = payload.startsWith("{") ? parseJsonObject(payload) : null;
+  if (jsonObj) {
+    const pathVal =
+      (typeof jsonObj.path === "string" && jsonObj.path) ||
+      (typeof jsonObj.file === "string" && jsonObj.file) ||
+      (typeof jsonObj.filepath === "string" && jsonObj.filepath) ||
+      (typeof jsonObj.src === "string" &&
+      !/^https?:/i.test(jsonObj.src)
+        ? jsonObj.src
+        : "");
+    const urlVal =
+      (typeof jsonObj.url === "string" && jsonObj.url) ||
+      (typeof jsonObj.href === "string" && jsonObj.href) ||
+      (typeof jsonObj.src === "string" && /^https?:/i.test(jsonObj.src)
+        ? jsonObj.src
+        : "");
+    const titleVal =
+      (typeof jsonObj.title === "string" && jsonObj.title) ||
+      (typeof jsonObj.label === "string" && jsonObj.label) ||
+      (typeof jsonObj.name === "string" && jsonObj.name) ||
+      "";
+
+    if (
+      lower === "visualize" ||
+      lower === "codex-inline-vis" ||
+      lower === "inline-vis" ||
+      lower === "chart" ||
+      lower === "diagram" ||
+      (standalone && pathVal && HTML_VIS_EXT_RE.test(pathVal))
+    ) {
+      return (
+        <VisualizationCard
+          rawPath={pathVal || undefined}
+          url={urlVal || undefined}
+          title={titleVal || undefined}
+          workspacePath={workspacePath}
+          name={tag}
+        />
+      );
+    }
+
+    if (pathVal || urlVal) {
+      const syntheticAttrs = [
+        pathVal ? `path=${JSON.stringify(pathVal)}` : "",
+        urlVal ? `url=${JSON.stringify(urlVal)}` : "",
+        titleVal ? `title=${JSON.stringify(titleVal)}` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      return (
+        <InlineDirective
+          name={`codex-${tag}`}
+          rawAttrs={syntheticAttrs}
+          workspacePath={workspacePath}
+          standalone={standalone}
+        />
+      );
+    }
+  }
+
+  if (lower === "entity" && payload.startsWith("[")) {
+    try {
+      const arr: unknown = JSON.parse(payload);
+      if (Array.isArray(arr) && typeof arr[1] === "string" && arr[1].trim()) {
+        return <>{arr[1].trim()}</>;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (lower === "cite") {
+    const refs = payload
+      .split("\ue202")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (refs.every((r) => /^turn\d+/i.test(r))) {
+      return null;
+    }
+    if (refs.length > 0) {
+      return (
+        <span className="md-codex-chip" data-directive="cite">
+          <span>{refs.join(", ")}</span>
+        </span>
+      );
+    }
+    return null;
+  }
+
+  const label = payload
+    .split("\ue202")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(" · ");
+  if (!label) return null;
+  return (
+    <span className="md-codex-chip" data-directive={tag}>
+      <Wrench size={11} />
+      <small>{tag}</small>
+      <span>{label}</span>
+    </span>
+  );
+}
+
 function DirectiveCard({
   name,
+  bracketLabel,
   rawAttrs,
   workspacePath,
 }: {
   name: string;
+  bracketLabel?: string;
   rawAttrs: string;
   workspacePath?: string;
 }) {
+  const t = useTranslations();
   const attrs = parseDirectiveAttrs(rawAttrs);
   const lower = name.toLowerCase();
+  const rawPath =
+    attrs.path ||
+    attrs.file ||
+    attrs.filepath ||
+    (attrs.src && !/^https?:/i.test(attrs.src) ? attrs.src : "");
+  const resolvedPath = rawPath
+    ? resolveRelativeFilePath(
+        (() => {
+          const cleaned = rawPath.trim().replace(/^file:\/\//i, "").split("#")[0];
+          try {
+            return decodeURIComponent(cleaned);
+          } catch {
+            return cleaned;
+          }
+        })(),
+        workspacePath,
+      )
+    : "";
+  const fileUrl = resolvedPath ? buildDirectiveFileUrl(resolvedPath, attrs) : "";
+
   const title =
+    bracketLabel?.trim() ||
     attrs.title ||
     attrs.label ||
     attrs.summary ||
     attrs.message ||
     attrs.text ||
-    name.replace(/[-_]+/g, " ");
-  const detail = attrs.detail || attrs.subtitle || attrs.description;
-  const imageSrc = attrs.image || attrs.screenshot || (attrs.src && IMAGE_EXT_RE.test(attrs.src) ? attrs.src : undefined) || (attrs.path && IMAGE_EXT_RE.test(attrs.path) ? attrs.path : undefined);
+    (resolvedPath ? cleanDisplayFileName(resolvedPath) : "") ||
+    name.replace(/^codex-/i, "").replace(/[-_]+/g, " ");
+  const detail =
+    attrs.detail ||
+    attrs.subtitle ||
+    attrs.description ||
+    formatDirectiveLocation(attrs);
+  const imageSrc =
+    attrs.image ||
+    attrs.screenshot ||
+    (attrs.src && IMAGE_EXT_RE.test(attrs.src) ? attrs.src : undefined) ||
+    (resolvedPath && IMAGE_EXT_RE.test(resolvedPath) ? resolvedPath : undefined);
   const linkUrl = attrs.url || attrs.href;
 
   const isFailed =
@@ -745,11 +1609,28 @@ function DirectiveCard({
     : isTerminal
       ? "Terminal"
       : name
+          .replace(/^codex-/i, "")
           .replace(/[-_](?:complete|done|success|failed|error|start|started)$/i, "")
           .replace(/[-_]+/g, " ")
           .replace(/\b\w/g, (c) => c.toUpperCase());
 
   const LeadIcon = isBrowser ? Globe : isTerminal ? Terminal : Wrench;
+
+  if (
+    (lower === "codex-inline-vis" || lower === "inline-vis" || lower === "visualize") &&
+    resolvedPath &&
+    HTML_VIS_EXT_RE.test(resolvedPath)
+  ) {
+    return (
+      <VisualizationCard
+        rawPath={resolvedPath}
+        url={linkUrl}
+        title={bracketLabel?.trim() || attrs.title || attrs.label}
+        workspacePath={workspacePath}
+        name={name}
+      />
+    );
+  }
 
   return (
     <div
@@ -758,22 +1639,54 @@ function DirectiveCard({
         (isFailed ? " tone-warn" : isComplete ? " tone-done" : "")
       }
       data-directive={name}
+      data-file-path={resolvedPath || undefined}
     >
       <div className="md-directive-row">
         <span className="md-directive-badge">
           <LeadIcon size={12} />
           <span>{badge}</span>
         </span>
-        <span className="md-directive-title">{title}</span>
+        {resolvedPath ? (
+          <button
+            type="button"
+            className="md-directive-title-link"
+            data-file-path={resolvedPath}
+            title={resolvedPath}
+            onClick={(event) => {
+              if (event.metaKey || event.ctrlKey) {
+                event.preventDefault();
+                event.stopPropagation();
+                void api.revealInFolder(resolvedPath, workspacePath);
+                return;
+              }
+              void api.openExternalLink(fileUrl);
+            }}
+          >
+            {title}
+          </button>
+        ) : (
+          <span className="md-directive-title">{title}</span>
+        )}
         {detail && <span className="md-directive-detail">{detail}</span>}
         <span className="md-directive-tail">
-          {linkUrl && (
+          {resolvedPath && (
             <button
               type="button"
               className="icon-button"
-              title={linkUrl}
-              aria-label={linkUrl}
-              onClick={() => void api.openExternalLink(linkUrl)}
+              title={t.revealInFolder}
+              aria-label={t.revealInFolder}
+              onClick={() => void api.revealInFolder(resolvedPath, workspacePath)}
+            >
+              <FolderOpen size={12} />
+            </button>
+          )}
+          {(linkUrl || fileUrl) && (
+            <button
+              type="button"
+              className="icon-button"
+              title={linkUrl || resolvedPath}
+              aria-label={linkUrl || t.openFile}
+              onClick={() => void api.openExternalLink(linkUrl || fileUrl)}
             >
               <ExternalLink size={12} />
             </button>
@@ -1014,14 +1927,84 @@ export const Markdown = memo(function Markdown({
         continue;
       }
 
+      const puaBlock = line.match(puaBlockLine);
+      if (puaBlock) {
+        out.push(
+          <OpenAiPuaToken
+            key={key}
+            raw={line.trim()}
+            workspacePath={workspacePath}
+            standalone
+          />,
+        );
+        continue;
+      }
+
+      const bareVis = line.match(bareVisBlockLine);
+      if (bareVis) {
+        const obj = parseJsonObject(bareVis[2]);
+        const pathVal =
+          obj &&
+          ((typeof obj.path === "string" && obj.path) ||
+            (typeof obj.file === "string" && obj.file) ||
+            (typeof obj.src === "string" && !/^https?:/i.test(obj.src)
+              ? obj.src
+              : ""));
+        const urlVal =
+          obj &&
+          ((typeof obj.url === "string" && obj.url) ||
+            (typeof obj.href === "string" && obj.href) ||
+            (typeof obj.src === "string" && /^https?:/i.test(obj.src)
+              ? obj.src
+              : ""));
+        const titleVal =
+          obj &&
+          ((typeof obj.title === "string" && obj.title) ||
+            (typeof obj.label === "string" && obj.label) ||
+            "");
+        if (pathVal || urlVal) {
+          out.push(
+            <VisualizationCard
+              key={key}
+              rawPath={pathVal || undefined}
+              url={urlVal || undefined}
+              title={titleVal || undefined}
+              workspacePath={workspacePath}
+              name={bareVis[1]}
+            />,
+          );
+          continue;
+        }
+      }
+
       const directive = line.match(directiveLine);
-      if (directive) {
+      if (
+        directive &&
+        (!CSS_PSEUDO_ELEMENTS.has(directive[1].toLowerCase()) ||
+          Object.keys(parseDirectiveAttrs(directive[3])).length > 0)
+      ) {
         out.push(
           <DirectiveCard
             key={key}
             name={directive[1]}
-            rawAttrs={directive[2]}
+            bracketLabel={directive[2]}
+            rawAttrs={directive[3]}
             workspacePath={workspacePath}
+          />,
+        );
+        continue;
+      }
+
+      const standaloneCodex = line.match(standaloneCodexDirectiveLine);
+      if (standaloneCodex) {
+        out.push(
+          <InlineDirective
+            key={key}
+            name={standaloneCodex[1]}
+            bracketLabel={standaloneCodex[2]}
+            rawAttrs={standaloneCodex[3]}
+            workspacePath={workspacePath}
+            standalone
           />,
         );
         continue;
@@ -1170,6 +2153,9 @@ export const Markdown = memo(function Markdown({
         !heading.test(lines[index]) &&
         !hrRule.test(lines[index]) &&
         !directiveLine.test(lines[index]) &&
+        !standaloneCodexDirectiveLine.test(lines[index]) &&
+        !puaBlockLine.test(lines[index]) &&
+        !bareVisBlockLine.test(lines[index]) &&
         !blockquoteLine.test(lines[index]) &&
         !list.test(lines[index]) &&
         !isTableStart(lines, index)
