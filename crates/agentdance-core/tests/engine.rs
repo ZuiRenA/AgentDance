@@ -4353,7 +4353,7 @@ printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_messag
 
 #[cfg(unix)]
 #[tokio::test]
-async fn sidechat_live_watch_summarizes_live_activity_and_allows_chime_in() {
+async fn sidechat_live_watch_reuses_single_thread_with_incremental_prefill_deltas() {
     use agentdance_core::board::SIDECHAT_LIVE_SUMMARY_ROLE;
     use agentdance_core::models::LiveStreamSnapshot;
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -4366,7 +4366,7 @@ async fn sidechat_live_watch_summarizes_live_activity_and_allows_chime_in() {
         format!(
             r#"#!/bin/sh
 printf '%s\n===\n' "$*" >> "{}"
-printf '%s\n' '{{"type":"thread.started","thread_id":"watch-thread-99"}}'
+printf '%s\n' '{{"type":"thread.started","thread_id":"side-unified-99"}}'
 printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"- 正在排查支付回调超时并修改 retry.rs"}}}}'
 "#,
             prompt_log.display()
@@ -4397,47 +4397,165 @@ printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_messag
     assert!(empty_res.is_none());
     assert!(!prompt_log.exists());
 
-    // 2. Summarize live streaming activity on the left without polluting main messages or sidechat_threads.
-    let live = vec![LiveStreamSnapshot {
+    // 2. First live summary creates ONE unified Sidechat thread with clean "[Sidechat] <title>" header
+    //    (no ugly "Role: Live activity narrator" first line) and leaves main session untouched.
+    let live_turn_1 = vec![LiveStreamSnapshot {
         provider: Gemini,
         role: Some("Lead".into()),
-        thinking: "> rg retry_timeout src/\nChecking retry.rs backoff logic".into(),
-        text: "Found root cause in retry.rs".into(),
+        thinking: "> rg retry_timeout src/\nSTEP1_OLD_THINKING_MARKER".into(),
+        text: "STEP1_OLD_DRAFT_MARKER".into(),
     }];
-    let after_watch = engine
-        .summarize_main_activity(&session.id, Some(Codex), live)
+    let after_watch_1 = engine
+        .summarize_main_activity(&session.id, Some(Codex), live_turn_1.clone())
         .await
         .unwrap()
-        .expect("expected live summary session update");
-    assert!(after_watch.messages.is_empty());
-    assert!(after_watch.provider_threads.is_empty());
-    assert!(
-        after_watch.sidechat_threads.is_empty(),
-        "live watch must remain stateless and not overwrite conversational sidechat_threads"
-    );
-    assert_eq!(after_watch.sidechat_messages.len(), 1);
+        .expect("expected first live summary session update");
+    assert!(after_watch_1.messages.is_empty());
+    assert!(after_watch_1.provider_threads.is_empty());
     assert_eq!(
-        after_watch.sidechat_messages[0].role.as_deref(),
+        after_watch_1.sidechat_threads.get(&Codex).map(String::as_str),
+        Some("side-unified-99"),
+        "live watch must persist its thread in unified sidechat_threads so subsequent turns reuse it"
+    );
+    assert_eq!(after_watch_1.sidechat_messages.len(), 1);
+    assert_eq!(
+        after_watch_1.sidechat_messages[0].role.as_deref(),
         Some(SIDECHAT_LIVE_SUMMARY_ROLE)
     );
-    let logged = fs::read_to_string(&prompt_log).unwrap();
-    assert!(logged.contains("Checking retry.rs backoff logic"));
-    assert!(logged.contains("Found root cause in retry.rs"));
+    let log_1 = fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        log_1.contains("[Sidechat] Payment Debug"),
+        "expected clean [Sidechat] title header on first turn:\n{log_1}"
+    );
+    assert!(
+        !log_1.contains("Role: Live activity narrator"),
+        "first turn must not start with verbose Role: prefix:\n{log_1}"
+    );
+    assert!(log_1.contains("STEP1_OLD_THINKING_MARKER"));
+    assert!(log_1.contains("STEP1_OLD_DRAFT_MARKER"));
 
-    // 3. User can chime in ("插话") right after live summary and reference it seamlessly.
+    // 3. Re-running with identical snapshot (no delta) is a no-op — zero CLI calls.
     let _ = fs::remove_file(&prompt_log);
-    let after_chime = engine
-        .post_sidechat_message(&session.id, "刚才说的 retry.rs 改动有风险吗？", Some(Codex), true)
+    let noop_res = engine
+        .summarize_main_activity(&session.id, Some(Codex), live_turn_1)
         .await
         .unwrap();
-    assert_eq!(after_chime.sidechat_messages.len(), 3);
+    assert!(noop_res.is_none(), "no delta must skip CLI invocation");
+    assert!(!prompt_log.exists());
+
+    // 4. Second live summary with appended bytes RESUMES the exact same thread ("side-unified-99")
+    //    and sends ONLY the incremental delta (maximizing KV cache / prefill hit rate).
+    let live_turn_2 = vec![LiveStreamSnapshot {
+        provider: Gemini,
+        role: Some("Lead".into()),
+        thinking: "> rg retry_timeout src/\nSTEP1_OLD_THINKING_MARKER\nSTEP2_NEW_THINKING_DELTA"
+            .into(),
+        text: "STEP1_OLD_DRAFT_MARKER\nSTEP2_NEW_DRAFT_DELTA".into(),
+    }];
+    let after_watch_2 = engine
+        .summarize_main_activity(&session.id, Some(Codex), live_turn_2)
+        .await
+        .unwrap()
+        .expect("expected second live summary update");
+    assert_eq!(after_watch_2.sidechat_messages.len(), 2);
+    assert_eq!(
+        after_watch_2.sidechat_threads.get(&Codex).map(String::as_str),
+        Some("side-unified-99")
+    );
+    let log_2 = fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        log_2.contains("exec resume") && log_2.contains("side-unified-99"),
+        "second summary must resume the existing remote thread instead of creating a new session:\n{log_2}"
+    );
+    assert!(log_2.contains("STEP2_NEW_THINKING_DELTA"));
+    assert!(log_2.contains("STEP2_NEW_DRAFT_DELTA"));
+    assert!(
+        !log_2.contains("STEP1_OLD_THINKING_MARKER"),
+        "resumed delta prompt must not re-send already-synced thinking bytes:\n{log_2}"
+    );
+    assert!(
+        !log_2.contains("STEP1_OLD_DRAFT_MARKER"),
+        "resumed delta prompt must not re-send already-synced draft text:\n{log_2}"
+    );
+    assert!(
+        !log_2.contains("[Sidechat] Payment Debug"),
+        "resumed delta prompt must not repeat bootstrap header:\n{log_2}"
+    );
+
+    // 5. User chime-in ("插话") resumes the EXACT SAME warm thread ("side-unified-99")
+    //    without duplicating bootstrap header or same-provider live summaries.
+    let _ = fs::remove_file(&prompt_log);
+    let after_chime = engine
+        .post_sidechat_message(
+            &session.id,
+            "刚才说的 retry.rs 改动有风险吗？",
+            Some(Codex),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_chime.sidechat_messages.len(), 4);
     assert_eq!(
         after_chime.sidechat_threads.get(&Codex).map(String::as_str),
-        Some("watch-thread-99")
+        Some("side-unified-99")
     );
     let chime_log = fs::read_to_string(&prompt_log).unwrap();
     assert!(
-        chime_log.contains("正在排查支付回调超时并修改 retry.rs"),
-        "expected user chime-in prompt to include prior live summary:\n{chime_log}"
+        chime_log.contains("exec resume") && chime_log.contains("side-unified-99"),
+        "user chime-in must resume the same unified Sidechat thread:\n{chime_log}"
+    );
+    assert!(chime_log.contains("刚才说的 retry.rs 改动有风险吗？"));
+    assert!(
+        !chime_log.contains("[Sidechat] Payment Debug"),
+        "resumed chime-in must not repeat bootstrap header:\n{chime_log}"
+    );
+    assert!(
+        !chime_log.contains("[Latest Sidechat live summary]"),
+        "same-provider chime-in already has its own live summaries in KV cache:\n{chime_log}"
+    );
+
+    // 6. Shorter stream (new main turn started) resets stream offset and still produces a summary,
+    //    and clear_sidechat resets both sidechat_threads and cursor cleanly.
+    let _ = fs::remove_file(&prompt_log);
+    let live_new_turn = vec![LiveStreamSnapshot {
+        provider: Gemini,
+        role: Some("Lead".into()),
+        thinking: "NEW_TURN_SHORT".into(),
+        text: String::new(),
+    }];
+    let after_new_turn = engine
+        .summarize_main_activity(&session.id, Some(Codex), live_new_turn)
+        .await
+        .unwrap()
+        .expect("expected summary when a shorter new stream starts");
+    assert_eq!(after_new_turn.sidechat_messages.len(), 5);
+    let new_turn_log = fs::read_to_string(&prompt_log).unwrap();
+    assert!(new_turn_log.contains("NEW_TURN_SHORT"));
+
+    let cleared = engine.clear_sidechat(&session.id).unwrap();
+    assert!(cleared.sidechat_messages.is_empty());
+    assert!(cleared.sidechat_threads.is_empty());
+
+    // After clear_sidechat, summarizing the same snapshot starts a fresh thread (cursor was reset).
+    let _ = fs::remove_file(&prompt_log);
+    let after_clear_watch = engine
+        .summarize_main_activity(
+            &session.id,
+            Some(Codex),
+            vec![LiveStreamSnapshot {
+                provider: Gemini,
+                role: Some("Lead".into()),
+                thinking: "NEW_TURN_SHORT".into(),
+                text: String::new(),
+            }],
+        )
+        .await
+        .unwrap()
+        .expect("expected fresh summary after clear_sidechat reset cursor");
+    assert_eq!(after_clear_watch.sidechat_messages.len(), 1);
+    let post_clear_log = fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        post_clear_log.contains("[Sidechat] Payment Debug") && !post_clear_log.contains("exec resume"),
+        "after clear_sidechat, next watch must start a fresh thread:\n{post_clear_log}"
     );
 }

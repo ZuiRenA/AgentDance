@@ -354,6 +354,20 @@ struct SessionRunControl {
     pending_steers: Vec<PendingSteer>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SidechatStreamCursor {
+    thinking_len: usize,
+    text_len: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SidechatSyncCursor {
+    thread_id: String,
+    synced_main_msg_id: Option<String>,
+    synced_main_count: usize,
+    streams: HashMap<ProviderKind, SidechatStreamCursor>,
+}
+
 pub struct AgentEngine {
     store: Store,
     registry: ProviderRegistry,
@@ -362,6 +376,7 @@ pub struct AgentEngine {
     bg_compact_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     bg_title_tasks: Mutex<HashSet<String>>,
     board_turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    sidechat_cursors: Mutex<HashMap<(String, ProviderKind), SidechatSyncCursor>>,
     sleep_inhibitor: SleepInhibitor,
 }
 pub(crate) struct ActiveTurn<'a> {
@@ -617,6 +632,7 @@ impl AgentEngine {
             active_runs: Mutex::default(),
             bg_compact_cancels: Mutex::default(),
             bg_title_tasks: Mutex::default(),
+            sidechat_cursors: Mutex::default(),
             sleep_inhibitor: SleepInhibitor::new(prevent_sleep),
         }
     }
@@ -737,6 +753,7 @@ impl AgentEngine {
         Ok(())
     }
     pub fn delete_session(&self, id: &str) -> Result<()> {
+        self.clear_sidechat_cursors(id);
         let _guard = self.store.lock_sessions()?;
         self.store.delete_session(id)
     }
@@ -1953,8 +1970,16 @@ impl AgentEngine {
         self.cancel_session(&sidechat_watch_run_key(session_id))
     }
 
+    fn clear_sidechat_cursors(&self, session_id: &str) {
+        self.sidechat_cursors
+            .lock()
+            .expect("sidechat cursor lock poisoned")
+            .retain(|(sid, _), _| sid != session_id);
+    }
+
     pub fn clear_sidechat(&self, session_id: &str) -> Result<Session> {
         self.cancel_sidechat_watch(session_id);
+        self.clear_sidechat_cursors(session_id);
         let _guard = self.store.lock_sessions()?;
         let mut session = self.get_session(session_id)?;
         session.sidechat_messages.clear();
@@ -1979,9 +2004,10 @@ impl AgentEngine {
             return Ok(None);
         }
 
-        let watch_key = sidechat_watch_run_key(session_id);
-        let watch_lock = self.board_turn(&watch_key);
-        let Ok(_watch_guard) = watch_lock.try_lock() else {
+        // Share the per-session Sidechat turn mutex so Live Watch and manual
+        // Sidechat never resume the same remote provider thread concurrently.
+        let turn_lock = self.board_turn(&sidechat_key);
+        let Ok(_turn_guard) = turn_lock.try_lock() else {
             return Ok(None);
         };
 
@@ -2007,7 +2033,45 @@ impl AgentEngine {
             return Ok(None);
         }
 
-        let prompt = build_live_watch_prompt(&snapshot, &live_streams);
+        let existing_thread = snapshot.sidechat_threads.get(&provider).cloned();
+        let active_cursor = existing_thread.as_deref().and_then(|tid| {
+            self.sidechat_cursors
+                .lock()
+                .expect("sidechat cursor lock poisoned")
+                .get(&(session_id.to_owned(), provider))
+                .filter(|c| c.thread_id == tid)
+                .cloned()
+        });
+
+        let full_prompt = match build_live_watch_prompt(&snapshot, &live_streams, None, false) {
+            Some(prompt) => prompt,
+            None => return Ok(None),
+        };
+        let (prompt, fresh_prompt) = if existing_thread.is_some() {
+            match build_live_watch_prompt(
+                &snapshot,
+                &live_streams,
+                active_cursor.as_ref(),
+                true,
+            ) {
+                Some(delta_prompt) => (delta_prompt, Some(full_prompt)),
+                // No new messages or new live stream bytes since the last synced cursor.
+                None => return Ok(None),
+            }
+        } else {
+            (full_prompt, None)
+        };
+
+        let matching_ws = config
+            .workspaces
+            .iter()
+            .find(|w| w.path == snapshot.workspace_path);
+        let extra_dirs = matching_ws
+            .map(|w| w.extra_dirs.clone())
+            .unwrap_or_default();
+        let agy_project_id = matching_ws.and_then(|w| w.agy_project_id.clone());
+
+        let watch_key = sidechat_watch_run_key(session_id);
         let (cancel, _active_turn) = self.register_session_run(&watch_key, false);
 
         let response = tokio::time::timeout(
@@ -2016,12 +2080,12 @@ impl AgentEngine {
                 provider,
                 AgentRequest {
                     prompt,
-                    fresh_prompt: None,
-                    thread_id: None,
-                    system_role: Some(SIDECHAT_WATCH_SYSTEM_ROLE.into()),
+                    fresh_prompt,
+                    thread_id: existing_thread.clone(),
+                    system_role: None,
                     cwd: snapshot.workspace_path.clone(),
-                    agy_project_id: None,
-                    extra_dirs: Vec::new(),
+                    agy_project_id,
+                    extra_dirs,
                     attachments: Vec::new(),
                 },
                 &broadcast::channel(1).0,
@@ -2037,14 +2101,39 @@ impl AgentEngine {
             return Ok(None);
         }
 
+        let resolved_thread = response.thread_id.or(existing_thread);
         let mut digest = message(Author::Agent(provider), summary_text);
         digest.latency_ms = Some(response.latency_ms);
         digest.role = Some(SIDECHAT_LIVE_SUMMARY_ROLE.into());
 
-        let _guard = self.store.lock_sessions()?;
-        let mut latest = self.get_session(session_id)?;
-        latest.sidechat_messages.push(digest);
-        self.store.save_session(&latest)?;
+        let latest = {
+            let _guard = self.store.lock_sessions()?;
+            let mut latest = self.get_session(session_id)?;
+            latest.sidechat_messages.push(digest);
+            if let Some(tid) = resolved_thread.as_ref() {
+                latest.sidechat_threads.insert(provider, tid.clone());
+            }
+            self.store.save_session(&latest)?;
+            latest
+        };
+
+        if let Some(tid) = resolved_thread {
+            let (synced_main_msg_id, synced_main_count) = snapshot_main_cursor(&snapshot);
+            let streams = snapshot_stream_cursor(&live_streams);
+            self.sidechat_cursors
+                .lock()
+                .expect("sidechat cursor lock poisoned")
+                .insert(
+                    (session_id.to_owned(), provider),
+                    SidechatSyncCursor {
+                        thread_id: tid,
+                        synced_main_msg_id,
+                        synced_main_count,
+                        streams,
+                    },
+                );
+        }
+
         Ok(Some(latest))
     }
 
@@ -2093,6 +2182,15 @@ impl AgentEngine {
             (session, prior_sidechat, existing_thread)
         };
 
+        let active_cursor = existing_thread.as_deref().and_then(|tid| {
+            self.sidechat_cursors
+                .lock()
+                .expect("sidechat cursor lock poisoned")
+                .get(&(session_id.to_owned(), provider))
+                .filter(|c| c.thread_id == tid)
+                .cloned()
+        });
+
         let matching_ws = config
             .workspaces
             .iter()
@@ -2106,7 +2204,9 @@ impl AgentEngine {
             content,
             &snapshot,
             &prior_sidechat,
+            provider,
             include_main_context,
+            None,
             false,
         );
         let (prompt, fresh_prompt) = if existing_thread.is_some() {
@@ -2114,7 +2214,9 @@ impl AgentEngine {
                 content,
                 &snapshot,
                 &prior_sidechat,
+                provider,
                 include_main_context,
+                active_cursor.as_ref(),
                 true,
             );
             (resume_prompt, Some(full_prompt))
@@ -2130,8 +2232,8 @@ impl AgentEngine {
         let req = AgentRequest {
             prompt,
             fresh_prompt,
-            thread_id: existing_thread,
-            system_role: Some(SIDECHAT_SYSTEM_ROLE.into()),
+            thread_id: existing_thread.clone(),
+            system_role: None,
             cwd: snapshot.workspace_path.clone(),
             agy_project_id,
             extra_dirs,
@@ -2142,19 +2244,44 @@ impl AgentEngine {
 
         match response {
             Ok(resp) => {
+                let resolved_thread = resp.thread_id.or(existing_thread);
                 let mut reply = message(Author::Agent(provider), resp.content);
                 reply.thinking = resp.thinking;
                 reply.questions = resp.questions;
                 reply.latency_ms = Some(resp.latency_ms);
                 reply.role = Some("Sidechat".into());
 
-                let _guard = self.store.lock_sessions()?;
-                let mut latest = self.get_session(session_id)?;
-                latest.sidechat_messages.push(reply);
-                if let Some(tid) = resp.thread_id {
-                    latest.sidechat_threads.insert(provider, tid);
+                let latest = {
+                    let _guard = self.store.lock_sessions()?;
+                    let mut latest = self.get_session(session_id)?;
+                    latest.sidechat_messages.push(reply);
+                    if let Some(tid) = resolved_thread.as_ref() {
+                        latest.sidechat_threads.insert(provider, tid.clone());
+                    }
+                    self.store.save_session(&latest)?;
+                    latest
+                };
+
+                if let Some(tid) = resolved_thread {
+                    let mut cursors = self
+                        .sidechat_cursors
+                        .lock()
+                        .expect("sidechat cursor lock poisoned");
+                    let entry = cursors
+                        .entry((session_id.to_owned(), provider))
+                        .or_default();
+                    if entry.thread_id != tid {
+                        *entry = SidechatSyncCursor {
+                            thread_id: tid,
+                            ..Default::default()
+                        };
+                    }
+                    if include_main_context {
+                        let (msg_id, msg_count) = snapshot_main_cursor(&snapshot);
+                        entry.synced_main_msg_id = msg_id;
+                        entry.synced_main_count = msg_count;
+                    }
                 }
-                self.store.save_session(&latest)?;
                 Ok(latest)
             }
             Err(error) => Err(error),
@@ -2236,9 +2363,10 @@ pub const SIDECHAT_PREFIX: &str = "sidechat:";
 pub const SIDECHAT_WATCH_PREFIX: &str = "sidechat-watch:";
 pub const SIDECHAT_LIVE_SUMMARY_ROLE: &str = "LiveSummary";
 
-const SIDECHAT_SYSTEM_ROLE: &str = "Sidechat assistant — answer the user's quick side question directly and concisely in this isolated side-channel. Do not modify files or run destructive commands unless explicitly asked.";
-
-const SIDECHAT_WATCH_SYSTEM_ROLE: &str = "Live activity narrator in Sidechat — summarize what the main agent on the left is currently doing or just completed. Be ultra-concise (2-4 short bullets), factual, and focus only on new progress, key files/tools, and any blocker or decision needed. Do not run tools or modify files.";
+const SIDECHAT_UNIFIED_ROLE: &str = "You are the user's isolated Sidechat companion for the main session on the left.\n\
+- You handle TWO modes seamlessly in this single persistent thread: (1) [Live Watch] ultra-concise 2-4 bullet progress summaries when given incremental updates from the main session, and (2) direct, concise answers whenever the user chimes in with a question.\n\
+- Never modify files or run tools/commands unless the user explicitly asks you to in a direct Sidechat question.\n\
+- Match the language of the main conversation (Chinese if Chinese).";
 
 pub fn sidechat_run_key(session_id: &str) -> String {
     format!("{SIDECHAT_PREFIX}{session_id}")
@@ -2259,41 +2387,200 @@ fn tail_char_slice(text: &str, max_bytes: usize) -> &str {
     &text[start..]
 }
 
-fn build_live_watch_prompt(session: &Session, live_streams: &[LiveStreamSnapshot]) -> String {
-    use std::fmt::Write;
-    let mut prompt = String::new();
-    let _ = writeln!(prompt, "Main session title: {}", session.title);
+fn slice_stream_delta<'a>(full: &'a str, prev_len: usize, max_bytes: usize) -> &'a str {
+    if full.trim().is_empty() {
+        return "";
+    }
+    if prev_len == 0 || full.len() < prev_len {
+        return tail_char_slice(full.trim(), max_bytes);
+    }
+    if full.len() == prev_len {
+        return "";
+    }
+    let mut start = prev_len.min(full.len());
+    while start > 0 && !full.is_char_boundary(start) {
+        start -= 1;
+    }
+    let delta = full[start..].trim();
+    if delta.is_empty() {
+        ""
+    } else {
+        tail_char_slice(delta, max_bytes)
+    }
+}
 
-    let recent_digests: Vec<&Message> = session
-        .sidechat_messages
-        .iter()
-        .filter(|m| m.role.as_deref() == Some(SIDECHAT_LIVE_SUMMARY_ROLE))
-        .rev()
-        .take(2)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if !recent_digests.is_empty() {
-        prompt.push_str("\nPrevious live summaries already shown (do NOT repeat these; only report what is new or changed):\n");
-        for item in recent_digests {
-            let end = item.content.floor_char_boundary(800);
-            let _ = writeln!(prompt, "- {}", &item.content[..end]);
+fn snapshot_main_cursor(session: &Session) -> (Option<String>, usize) {
+    let mut count = 0usize;
+    let mut last_id = None;
+    for msg in &session.messages {
+        if !matches!(msg.author, Author::System) {
+            count += 1;
+            last_id = Some(msg.id.clone());
         }
     }
+    (last_id, count)
+}
 
-    let recent_main: Vec<&Message> = session
+fn snapshot_stream_cursor(
+    live_streams: &[LiveStreamSnapshot],
+) -> HashMap<ProviderKind, SidechatStreamCursor> {
+    let mut out = HashMap::new();
+    for s in live_streams {
+        out.insert(
+            s.provider,
+            SidechatStreamCursor {
+                thinking_len: s.thinking.len(),
+                text_len: s.text.len(),
+            },
+        );
+    }
+    out
+}
+
+fn unsynced_main_messages<'a>(
+    session: &'a Session,
+    cursor: Option<&SidechatSyncCursor>,
+    fallback_limit: usize,
+) -> Vec<&'a Message> {
+    let all: Vec<&Message> = session
         .messages
         .iter()
         .filter(|m| !matches!(m.author, Author::System))
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
         .collect();
+    if let Some(c) = cursor {
+        if let Some(last_id) = c.synced_main_msg_id.as_deref() {
+            if let Some(pos) = all.iter().position(|m| m.id == last_id) {
+                return all[pos + 1..].to_vec();
+            }
+        }
+        if c.synced_main_count <= all.len() {
+            return all[c.synced_main_count..].to_vec();
+        }
+    }
+    let start = all.len().saturating_sub(fallback_limit);
+    all[start..].to_vec()
+}
+
+fn write_sidechat_bootstrap_header(prompt: &mut String, session: &Session) {
+    use std::fmt::Write;
+    let title = session.title.trim();
+    let clean_title = if title.is_empty() { "Session" } else { title };
+    let _ = writeln!(prompt, "[Sidechat] {clean_title}");
+    let _ = writeln!(prompt, "{SIDECHAT_UNIFIED_ROLE}\n");
+}
+
+fn build_live_watch_prompt(
+    session: &Session,
+    live_streams: &[LiveStreamSnapshot],
+    cursor: Option<&SidechatSyncCursor>,
+    resuming_thread: bool,
+) -> Option<String> {
+    use std::fmt::Write;
+    let mut prompt = String::new();
+
+    if resuming_thread && cursor.is_some() {
+        let new_main = unsynced_main_messages(session, cursor, 3);
+        let stream_deltas: Vec<(&LiveStreamSnapshot, &str, &str)> = live_streams
+            .iter()
+            .filter_map(|stream| {
+                let prev = cursor.and_then(|c| c.streams.get(&stream.provider));
+                let prev_thinking = prev.map(|p| p.thinking_len).unwrap_or(0);
+                let prev_text = prev.map(|p| p.text_len).unwrap_or(0);
+                let thinking_delta = slice_stream_delta(&stream.thinking, prev_thinking, 2_800);
+                let text_delta = slice_stream_delta(&stream.text, prev_text, 2_200);
+                if thinking_delta.is_empty() && text_delta.is_empty() {
+                    None
+                } else {
+                    Some((stream, thinking_delta, text_delta))
+                }
+            })
+            .collect();
+
+        if new_main.is_empty() && stream_deltas.is_empty() {
+            return None;
+        }
+
+        prompt.push_str("[Live Watch Update]\n");
+        if !new_main.is_empty() {
+            prompt.push_str("\nNew main conversation messages:\n");
+            for item in new_main {
+                let author = match item.author {
+                    Author::User => "user".into(),
+                    Author::System => "system".into(),
+                    Author::Agent(p) => p.to_string(),
+                };
+                let end = item.content.floor_char_boundary(1_600);
+                let suffix = if end < item.content.len() { "…" } else { "" };
+                let _ = writeln!(prompt, "{author}: {}{suffix}", &item.content[..end]);
+                if let Some(thinking) = item
+                    .thinking
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let tail = tail_char_slice(thinking, 900);
+                    let _ = writeln!(prompt, "[{author} tool/thinking tail]: {tail}");
+                }
+            }
+        }
+        if !stream_deltas.is_empty() {
+            prompt.push_str("\nNew streaming activity:\n");
+            for (stream, thinking_delta, text_delta) in stream_deltas {
+                let role = stream
+                    .role
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                let _ = writeln!(prompt, "--- {}{role} (delta) ---", stream.provider);
+                if !thinking_delta.is_empty() {
+                    let _ = writeln!(prompt, "Thinking/Tools (+):\n{thinking_delta}");
+                }
+                if !text_delta.is_empty() {
+                    let _ = writeln!(prompt, "Draft Output (+):\n{text_delta}");
+                }
+            }
+        }
+        prompt.push_str(
+            "\nSummarize ONLY what is newly happening or completed above in 2-4 crisp bullet points. No repetition, no greeting, no tool calls.",
+        );
+        return Some(prompt);
+    }
+
+    if !resuming_thread {
+        write_sidechat_bootstrap_header(&mut prompt, session);
+        let recent_digests: Vec<&Message> = session
+            .sidechat_messages
+            .iter()
+            .filter(|m| m.role.as_deref() == Some(SIDECHAT_LIVE_SUMMARY_ROLE))
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !recent_digests.is_empty() {
+            prompt.push_str("Previous live summaries already shown (do NOT repeat these; only report what is new or changed):\n");
+            for item in recent_digests {
+                let end = item.content.floor_char_boundary(800);
+                let _ = writeln!(prompt, "- {}", &item.content[..end]);
+            }
+            prompt.push('\n');
+        }
+    } else {
+        prompt.push_str("[Live Watch Update]\n");
+    }
+
+    let recent_main = unsynced_main_messages(session, None, if resuming_thread { 3 } else { 4 });
+    let active_streams: Vec<&LiveStreamSnapshot> = live_streams
+        .iter()
+        .filter(|s| !s.thinking.trim().is_empty() || !s.text.trim().is_empty())
+        .collect();
+    if recent_main.is_empty() && active_streams.is_empty() {
+        return None;
+    }
+
     if !recent_main.is_empty() {
-        prompt.push_str("\nRecent main conversation messages:\n");
+        prompt.push_str("Recent main conversation messages:\n");
         for item in recent_main {
             let author = match item.author {
                 Author::User => "user".into(),
@@ -2315,10 +2602,6 @@ fn build_live_watch_prompt(session: &Session, live_streams: &[LiveStreamSnapshot
         }
     }
 
-    let active_streams: Vec<&LiveStreamSnapshot> = live_streams
-        .iter()
-        .filter(|s| !s.thinking.trim().is_empty() || !s.text.trim().is_empty())
-        .collect();
     if !active_streams.is_empty() {
         prompt.push_str("\nLIVE IN-PROGRESS activity on the left right now:\n");
         for stream in active_streams {
@@ -2340,20 +2623,26 @@ fn build_live_watch_prompt(session: &Session, live_streams: &[LiveStreamSnapshot
     }
 
     prompt.push_str(
-        "\nSummarize what the left main session is currently doing (or just finished) in 2-4 crisp bullet points. Match the language of the main conversation (Chinese if Chinese). No greeting or filler, no tool calls.",
+        "\nSummarize what the left main session is currently doing (or just finished) in 2-4 crisp bullet points. No greeting or filler, no tool calls.",
     );
-    prompt
+    Some(prompt)
 }
 
 fn build_sidechat_prompt(
     latest_question: &str,
     session: &Session,
     prior_sidechat: &[Message],
+    provider: ProviderKind,
     include_main_context: bool,
+    cursor: Option<&SidechatSyncCursor>,
     resuming_thread: bool,
 ) -> String {
     use std::fmt::Write;
     let mut prompt = String::new();
+
+    if !resuming_thread {
+        write_sidechat_bootstrap_header(&mut prompt, session);
+    }
 
     if include_main_context {
         let mut main_block = String::new();
@@ -2371,16 +2660,11 @@ fn build_sidechat_prompt(
         }
         let max_recent = if resuming_thread { 4 } else { 10 };
         let max_total_chars = if resuming_thread { 5_000 } else { 14_000 };
-        let recent_main: Vec<&Message> = session
-            .messages
-            .iter()
-            .filter(|m| !matches!(m.author, Author::System))
-            .rev()
-            .take(max_recent)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let recent_main = unsynced_main_messages(
+            session,
+            if resuming_thread { cursor } else { None },
+            max_recent,
+        );
         if !recent_main.is_empty() {
             let mut used = 0usize;
             for item in recent_main {
@@ -2390,7 +2674,7 @@ fn build_sidechat_prompt(
                 let author = match item.author {
                     Author::User => "user".into(),
                     Author::System => "system".into(),
-                    Author::Agent(provider) => provider.to_string(),
+                    Author::Agent(p) => p.to_string(),
                 };
                 let budget = (max_total_chars - used).min(2_500);
                 let end = item.content.floor_char_boundary(budget);
@@ -2400,11 +2684,13 @@ fn build_sidechat_prompt(
             }
         }
         if !main_block.trim().is_empty() {
-            prompt.push_str(
-                "[Read-only snapshot of the user's main conversation for reference only — you are replying in Sidechat, not the main thread]\n",
-            );
+            prompt.push_str(if resuming_thread && cursor.is_some() {
+                "[New main conversation updates since last turn]\n"
+            } else {
+                "[Read-only snapshot of the user's main conversation for reference only — you are replying in Sidechat, not the main thread]\n"
+            });
             prompt.push_str(main_block.trim());
-            prompt.push_str("\n[/Main conversation snapshot]\n\n");
+            prompt.push_str("\n[/Main conversation]\n\n");
         }
     }
 
@@ -2422,7 +2708,7 @@ fn build_sidechat_prompt(
             let author = match item.author {
                 Author::User => "user".into(),
                 Author::System => "system".into(),
-                Author::Agent(provider) => provider.to_string(),
+                Author::Agent(p) => p.to_string(),
             };
             let end = item.content.floor_char_boundary(3_000);
             let suffix = if end < item.content.len() { "…" } else { "" };
@@ -2431,14 +2717,17 @@ fn build_sidechat_prompt(
     }
 
     if resuming_thread {
-        // If live summaries were posted since the last user sidechat turn, include the latest
-        // one so the user can directly reference it when chiming in.
-        let latest_digest = prior_sidechat
+        // Same-provider LiveSummary turns already live in this thread's KV cache;
+        // only bridge a digest authored by a different provider since the last user turn.
+        let other_provider_digest = prior_sidechat
             .iter()
             .rev()
             .take_while(|m| !matches!(m.author, Author::User))
-            .find(|m| m.role.as_deref() == Some(SIDECHAT_LIVE_SUMMARY_ROLE));
-        if let Some(digest) = latest_digest {
+            .find(|m| {
+                m.role.as_deref() == Some(SIDECHAT_LIVE_SUMMARY_ROLE)
+                    && !matches!(m.author, Author::Agent(p) if p == provider)
+            });
+        if let Some(digest) = other_provider_digest {
             let end = digest.content.floor_char_boundary(1_500);
             prompt.push_str("[Latest Sidechat live summary]\n");
             prompt.push_str(&digest.content[..end]);
