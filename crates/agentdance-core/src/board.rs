@@ -681,6 +681,8 @@ impl AgentEngine {
             provider_threads: HashMap::new(),
             summary: None,
             compacted_message_count: 0,
+            sidechat_messages: Vec::new(),
+            sidechat_threads: HashMap::new(),
             created_at: now,
             updated_at: now,
         };
@@ -1941,6 +1943,129 @@ impl AgentEngine {
         Ok(replies)
     }
 
+    pub fn cancel_sidechat(&self, session_id: &str) -> bool {
+        self.cancel_session(&sidechat_run_key(session_id))
+    }
+
+    pub fn clear_sidechat(&self, session_id: &str) -> Result<Session> {
+        let _guard = self.store.lock_sessions()?;
+        let mut session = self.get_session(session_id)?;
+        session.sidechat_messages.clear();
+        session.sidechat_threads.clear();
+        self.store.save_session(&session)?;
+        Ok(session)
+    }
+
+    pub async fn post_sidechat_message(
+        &self,
+        session_id: &str,
+        content: &str,
+        explicit_provider: Option<ProviderKind>,
+        include_main_context: bool,
+    ) -> Result<Session> {
+        let content = content.trim();
+        if content.is_empty() {
+            anyhow::bail!("Sidechat message cannot be empty");
+        }
+
+        let sidechat_key = sidechat_run_key(session_id);
+        let turn_lock = self.board_turn(&sidechat_key);
+        let _turn_guard = turn_lock.lock().await;
+
+        let config = self.config();
+        let enabled = config.enabled_providers();
+        if enabled.is_empty() {
+            anyhow::bail!("Enable at least one CLI provider in Settings");
+        }
+        let mentioned = parse_mentions(content)
+            .into_iter()
+            .find(|p| enabled.contains(p));
+        let provider = explicit_provider
+            .filter(|p| enabled.contains(p))
+            .or(mentioned)
+            .or_else(|| config.effective_lead())
+            .ok_or_else(|| anyhow::anyhow!("No enabled CLI provider available"))?;
+
+        // Snapshot session and append user sidechat message atomically without touching main messages.
+        let (snapshot, prior_sidechat, existing_thread) = {
+            let _guard = self.store.lock_sessions()?;
+            let mut session = self.get_session(session_id)?;
+            let prior_sidechat = session.sidechat_messages.clone();
+            let existing_thread = session.sidechat_threads.get(&provider).cloned();
+            let user_msg = message(Author::User, content.to_owned());
+            session.sidechat_messages.push(user_msg);
+            self.store.save_session(&session)?;
+            (session, prior_sidechat, existing_thread)
+        };
+
+        let matching_ws = config
+            .workspaces
+            .iter()
+            .find(|w| w.path == snapshot.workspace_path);
+        let extra_dirs = matching_ws
+            .map(|w| w.extra_dirs.clone())
+            .unwrap_or_default();
+        let agy_project_id = matching_ws.and_then(|w| w.agy_project_id.clone());
+
+        let full_prompt = build_sidechat_prompt(
+            content,
+            &snapshot,
+            &prior_sidechat,
+            include_main_context,
+            false,
+        );
+        let (prompt, fresh_prompt) = if existing_thread.is_some() {
+            let resume_prompt = build_sidechat_prompt(
+                content,
+                &snapshot,
+                &prior_sidechat,
+                include_main_context,
+                true,
+            );
+            (resume_prompt, Some(full_prompt))
+        } else {
+            (full_prompt, None)
+        };
+
+        let (_cancel, _active_turn) = self.register_session_run(&sidechat_key, false);
+        let _sleep_guard = config
+            .prevent_sleep_while_running
+            .then(|| self.sleep_inhibitor.acquire());
+
+        let req = AgentRequest {
+            prompt,
+            fresh_prompt,
+            thread_id: existing_thread,
+            system_role: Some(SIDECHAT_SYSTEM_ROLE.into()),
+            cwd: snapshot.workspace_path.clone(),
+            agy_project_id,
+            extra_dirs,
+            attachments: Vec::new(),
+        };
+
+        let response = self.execute(provider, req, &sidechat_key).await;
+
+        match response {
+            Ok(resp) => {
+                let mut reply = message(Author::Agent(provider), resp.content);
+                reply.thinking = resp.thinking;
+                reply.questions = resp.questions;
+                reply.latency_ms = Some(resp.latency_ms);
+                reply.role = Some("Sidechat".into());
+
+                let _guard = self.store.lock_sessions()?;
+                let mut latest = self.get_session(session_id)?;
+                latest.sidechat_messages.push(reply);
+                if let Some(tid) = resp.thread_id {
+                    latest.sidechat_threads.insert(provider, tid);
+                }
+                self.store.save_session(&latest)?;
+                Ok(latest)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn dispatch_single(
         &self,
         provider: ProviderKind,
@@ -2010,6 +2135,103 @@ fn supports_native_compact(provider: ProviderKind, config: &AppConfig) -> bool {
         }),
         ProviderKind::Codex => false,
     }
+}
+
+pub const SIDECHAT_PREFIX: &str = "sidechat:";
+
+const SIDECHAT_SYSTEM_ROLE: &str = "Sidechat assistant — answer the user's quick side question directly and concisely in this isolated side-channel. Do not modify files or run destructive commands unless explicitly asked.";
+
+pub fn sidechat_run_key(session_id: &str) -> String {
+    format!("{SIDECHAT_PREFIX}{session_id}")
+}
+
+fn build_sidechat_prompt(
+    latest_question: &str,
+    session: &Session,
+    prior_sidechat: &[Message],
+    include_main_context: bool,
+    resuming_thread: bool,
+) -> String {
+    use std::fmt::Write;
+    let mut prompt = String::new();
+
+    if include_main_context {
+        let mut main_block = String::new();
+        if !resuming_thread {
+            if let Some(summary) = session
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let end = summary.floor_char_boundary(4_000);
+                let suffix = if end < summary.len() { "…" } else { "" };
+                let _ = write!(main_block, "Summary:\n{}{suffix}\n\n", &summary[..end]);
+            }
+        }
+        let max_recent = if resuming_thread { 4 } else { 10 };
+        let max_total_chars = if resuming_thread { 5_000 } else { 14_000 };
+        let recent_main: Vec<&Message> = session
+            .messages
+            .iter()
+            .filter(|m| !matches!(m.author, Author::System))
+            .rev()
+            .take(max_recent)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !recent_main.is_empty() {
+            let mut used = 0usize;
+            for item in recent_main {
+                if used >= max_total_chars {
+                    break;
+                }
+                let author = match item.author {
+                    Author::User => "user".into(),
+                    Author::System => "system".into(),
+                    Author::Agent(provider) => provider.to_string(),
+                };
+                let budget = (max_total_chars - used).min(2_500);
+                let end = item.content.floor_char_boundary(budget);
+                let suffix = if end < item.content.len() { "…" } else { "" };
+                let _ = write!(main_block, "{author}: {}{suffix}\n\n", &item.content[..end]);
+                used += end;
+            }
+        }
+        if !main_block.trim().is_empty() {
+            prompt.push_str(
+                "[Read-only snapshot of the user's main conversation for reference only — you are replying in Sidechat, not the main thread]\n",
+            );
+            prompt.push_str(main_block.trim());
+            prompt.push_str("\n[/Main conversation snapshot]\n\n");
+        }
+    }
+
+    if !resuming_thread && !prior_sidechat.is_empty() {
+        prompt.push_str("Previous Sidechat messages:\n");
+        let recent_side: Vec<&Message> = prior_sidechat
+            .iter()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        for item in recent_side {
+            let author = match item.author {
+                Author::User => "user".into(),
+                Author::System => "system".into(),
+                Author::Agent(provider) => provider.to_string(),
+            };
+            let end = item.content.floor_char_boundary(3_000);
+            let suffix = if end < item.content.len() { "…" } else { "" };
+            let _ = write!(prompt, "{author}: {}{suffix}\n\n", &item.content[..end]);
+        }
+    }
+
+    prompt.push_str(latest_question);
+    prompt
 }
 
 pub(crate) fn board_prompt(

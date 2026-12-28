@@ -29,6 +29,7 @@ import {
   Loader2,
   Maximize2,
   MessageSquarePlus,
+  MessagesSquare,
   Monitor,
   Moon,
   Plug,
@@ -57,6 +58,7 @@ import {
   isPreviewablePath,
   LivePreviewPane,
 } from "./LivePreview";
+import { SidechatPanel, type SidechatStream } from "./SidechatPanel";
 import { names, PresetIcon, ProviderIcon, ProviderMark } from "./ProviderMark";
 import { defaultProvider } from "./providerDefaults";
 import { providerKinds } from "./types";
@@ -214,32 +216,54 @@ function DiffStatBar({
 }
 
 export function Inspector({
+  sessionId,
   artifacts,
   messages,
+  sidechatMessages = [],
+  sidechatStream = null,
+  sidechatRunning = false,
+  sidechatError = "",
+  sidechatRequest,
   workspacePath,
   refreshKey,
   bootstrap,
   previewRequest,
+  onSendSidechat,
+  onCancelSidechat,
+  onClearSidechat,
   onInsertReference,
   onStartResize,
   onResetWidth,
   close,
 }: {
+  sessionId?: string;
   artifacts: Artifact[];
   messages: Message[];
+  sidechatMessages?: Message[];
+  sidechatStream?: SidechatStream | null;
+  sidechatRunning?: boolean;
+  sidechatError?: string;
+  sidechatRequest?: { text: string; seq: number } | null;
   workspacePath?: string;
   refreshKey?: string;
   bootstrap: Bootstrap | null;
   previewRequest?: { path: string; seq: number } | null;
+  onSendSidechat?: (
+    content: string,
+    provider: Provider | null,
+    includeMainContext: boolean,
+  ) => void;
+  onCancelSidechat?: () => void;
+  onClearSidechat?: () => void;
   onInsertReference?: (text: string) => void;
   onStartResize?: (event: React.PointerEvent<HTMLDivElement>) => void;
   onResetWidth?: () => void;
   close: () => void;
 }) {
   const t = useTranslations();
-  const [tab, setTab] = useState<"changes" | "preview" | "artifacts" | "mcp">(
-    "changes",
-  );
+  const [tab, setTab] = useState<
+    "sidechat" | "changes" | "preview" | "artifacts" | "mcp"
+  >(() => (sidechatRequest ? "sidechat" : "changes"));
   const [previewMounted, setPreviewMounted] = useState(false);
   const [selected, setSelected] = useState("");
   const [previewTargetPath, setPreviewTargetPath] = useState<string | null>(
@@ -303,6 +327,11 @@ export function Inspector({
     setPreviewMounted(true);
     setTab("preview");
   }, [previewRequest?.path, previewRequest?.seq]);
+
+  useEffect(() => {
+    if (!sidechatRequest?.seq) return;
+    setTab("sidechat");
+  }, [sidechatRequest?.seq]);
 
   useEffect(() => {
     void loadChanges();
@@ -369,10 +398,31 @@ export function Inspector({
       )}
       <div className="inspector-topbar">
         <div
-          className="inspector-tabs inspector-tabs-4"
+          className="inspector-tabs inspector-tabs-5"
           role="tablist"
           aria-label={t.inspector}
         >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "sidechat"}
+            aria-pressed={tab === "sidechat"}
+            title={
+              t.sidechatTab +
+              (sidechatMessages.length ? ` (${sidechatMessages.length})` : "")
+            }
+            aria-label={t.sidechatTab}
+            onClick={() => setTab("sidechat")}
+          >
+            <MessagesSquare size={15} />
+            {sidechatRunning ? (
+              <i className="sidechat-tab-dot" aria-hidden="true" />
+            ) : (
+              sidechatMessages.length > 0 && (
+                <span>{sidechatMessages.length}</span>
+              )
+            )}
+          </button>
           <button
             type="button"
             role="tab"
@@ -723,7 +773,7 @@ export function Inspector({
               <strong>{t.notGitRepo}</strong>
             </div>
           )
-        ) : tab === "preview" ? null : tab === "artifacts" ? (
+        ) : tab === "preview" || tab === "sidechat" ? null : tab === "artifacts" ? (
           artifact ? (
             <>
               <div className="artifact-list">
@@ -827,6 +877,27 @@ export function Inspector({
             />
           </div>
         )}
+        <div
+          className="sidechat-keepalive"
+          style={{ display: tab === "sidechat" ? "flex" : "none" }}
+        >
+          <SidechatPanel
+            sessionId={sessionId}
+            messages={sidechatMessages}
+            stream={sidechatStream}
+            running={sidechatRunning}
+            error={sidechatError}
+            bootstrap={bootstrap}
+            workspacePath={workspacePath}
+            draftRequest={sidechatRequest}
+            onSend={(content, provider, includeMainContext) =>
+              onSendSidechat?.(content, provider, includeMainContext)
+            }
+            onCancel={() => onCancelSidechat?.()}
+            onClear={() => onClearSidechat?.()}
+            onInsertToMain={onInsertReference}
+          />
+        </div>
       </div>
     </aside>
   );

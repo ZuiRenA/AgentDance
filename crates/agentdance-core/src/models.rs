@@ -168,6 +168,10 @@ pub struct Session {
     pub summary: Option<String>,
     #[serde(default)]
     pub compacted_message_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sidechat_messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub sidechat_threads: HashMap<ProviderKind, String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -4242,3 +4242,111 @@ fn projectless_session_uses_isolated_general_workspace_not_first_project() {
         .unwrap();
     assert_eq!(project_session.workspace_path, project_a);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sidechat_is_isolated_from_main_session_and_respects_context_toggle() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let prompt_log = temp.path().join("prompts.log");
+    let fake_cli = temp.path().join("codex");
+    fs::write(
+        &fake_cli,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n---\n' "$*" >> "{}"
+printf '%s\n' '{{"type":"thread.started","thread_id":"side-thread-1"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"Sidechat answer"}}}}'
+"#,
+            prompt_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Codex);
+    config.providers.get_mut(&Gemini).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+    let c = config.providers.get_mut(&Codex).unwrap();
+    c.enabled = true;
+    c.binary = fake_cli.display().to_string();
+    c.args = vec!["exec".into(), "--skip-git-repo-check".into(), "{prompt}".into()];
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine
+        .create_session("Main work", temp.path().to_path_buf())
+        .unwrap();
+
+    // Seed main conversation with one user + assistant exchange.
+    engine
+        .post_message(&session.id, "Main secret keyword ALPHA_MAIN_42")
+        .await
+        .unwrap();
+    let main_before = engine.get_session(&session.id).unwrap();
+    let main_msg_count = main_before.messages.len();
+    let main_threads_before = main_before.provider_threads.clone();
+    let main_last_activity = main_before.last_activity_at();
+    let _ = fs::remove_file(&prompt_log);
+
+    // 1. Empty sidechat message is rejected without touching session.
+    assert!(engine
+        .post_sidechat_message(&session.id, "   ", Some(Codex), true)
+        .await
+        .is_err());
+
+    // 2. Sidechat with include_main_context = true sees main snapshot, keeps main untouched.
+    let mut events = engine.subscribe();
+    let after_with_ctx = engine
+        .post_sidechat_message(&session.id, "What is ALPHA?", Some(Codex), true)
+        .await
+        .unwrap();
+    assert_eq!(after_with_ctx.messages.len(), main_msg_count);
+    assert_eq!(after_with_ctx.provider_threads, main_threads_before);
+    assert_eq!(after_with_ctx.last_activity_at(), main_last_activity);
+    assert_eq!(after_with_ctx.sidechat_messages.len(), 2);
+    assert_eq!(
+        after_with_ctx.sidechat_threads.get(&Codex).map(String::as_str),
+        Some("side-thread-1")
+    );
+    let logged_with_ctx = fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        logged_with_ctx.contains("ALPHA_MAIN_42"),
+        "expected main context snapshot in sidechat prompt:\n{logged_with_ctx}"
+    );
+
+    // Verify streaming events were emitted under sidechat:{session_id}, not main session_id.
+    let expected_key = agentdance_core::board::sidechat_run_key(&session.id);
+    let mut saw_sidechat_event = false;
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            WorkflowEvent::AgentStarted { session_id, .. }
+            | WorkflowEvent::AgentFinished { session_id, .. } => {
+                assert_eq!(session_id, expected_key);
+                saw_sidechat_event = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_sidechat_event, "expected sidechat stream events");
+
+    // 3. Clear sidechat resets only sidechat state, preserving main session.
+    let cleared = engine.clear_sidechat(&session.id).unwrap();
+    assert!(cleared.sidechat_messages.is_empty());
+    assert!(cleared.sidechat_threads.is_empty());
+    assert_eq!(cleared.messages.len(), main_msg_count);
+
+    // 4. Sidechat with include_main_context = false omits main conversation snapshot.
+    let _ = fs::remove_file(&prompt_log);
+    let after_no_ctx = engine
+        .post_sidechat_message(&session.id, "Standalone question", Some(Codex), false)
+        .await
+        .unwrap();
+    assert_eq!(after_no_ctx.sidechat_messages.len(), 2);
+    let logged_no_ctx = fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        !logged_no_ctx.contains("ALPHA_MAIN_42"),
+        "expected no main context when include_main_context=false:\n{logged_no_ctx}"
+    );
+}

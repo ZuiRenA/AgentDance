@@ -40,6 +40,7 @@ import {
   FileCode,
   Image as ImageIcon,
   ListEnd,
+  MessagesSquare,
   Mic,
   Minimize2,
   MoreHorizontal,
@@ -86,6 +87,7 @@ import {
   WorkflowProgressCard,
 } from "./components";
 import { isPreviewablePath } from "./LivePreview";
+import type { SidechatStream } from "./SidechatPanel";
 import {
   names,
   PresetIcon,
@@ -3245,6 +3247,21 @@ function Studio({
     path: string;
     seq: number;
   } | null>(null);
+  const [sidechatRequest, setSidechatRequest] = useState<{
+    text: string;
+    seq: number;
+  } | null>(null);
+  const [sidechatStreams, setSidechatStreams] = useState<
+    Record<string, SidechatStream | null>
+  >({});
+  const [sidechatRunning, setSidechatRunning] = useState<
+    Record<string, boolean>
+  >({});
+  const sidechatRunningRef = useRef<Record<string, boolean>>({});
+  sidechatRunningRef.current = sidechatRunning;
+  const [sidechatErrors, setSidechatErrors] = useState<Record<string, string>>(
+    {},
+  );
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("agentdance:inspector-width"));
@@ -3760,6 +3777,44 @@ function Studio({
               ? next.sort(compareSessionsByActivity)
               : next;
           });
+          return;
+        }
+        if (sessionId.startsWith("sidechat:")) {
+          const targetId = sessionId.slice("sidechat:".length);
+          if (!sidechatRunningRef.current[targetId]) return;
+          setSidechatStreams((current) => {
+            const existing = current[targetId] ?? null;
+            if (event.type === "agent_started") {
+              return {
+                ...current,
+                [targetId]: {
+                  provider: event.provider,
+                  text: "",
+                  thinking: "",
+                  started: new Date().toISOString(),
+                  startedMs: Date.now(),
+                },
+              };
+            }
+            if (event.type === "agent_finished") {
+              return { ...current, [targetId]: null };
+            }
+            if (!existing || existing.provider !== event.provider) {
+              return current;
+            }
+            return {
+              ...current,
+              [targetId]:
+                event.type === "agent_thinking"
+                  ? { ...existing, thinking: existing.thinking + event.chunk }
+                  : event.type === "agent_stream_reset"
+                    ? { ...existing, text: "" }
+                    : { ...existing, text: existing.text + event.chunk },
+            };
+          });
+          if (event.type === "agent_finished") {
+            setUsageVersion((v) => v + 1);
+          }
           return;
         }
         if (!runningRef.current[sessionId]) return;
@@ -4847,11 +4902,128 @@ function Studio({
     applyActiveChatFindMatch(next, true);
   }
 
+  const mergeSidechatSession = useCallback((updated: Session) => {
+    setSessions((current) =>
+      current.map((s) =>
+        s.id === updated.id
+          ? {
+              ...s,
+              sidechat_messages: updated.sidechat_messages ?? [],
+              sidechat_threads: updated.sidechat_threads ?? {},
+            }
+          : s,
+      ),
+    );
+  }, []);
+
+  const openSidechat = useCallback((quotedText = "") => {
+    setInspector(true);
+    setSidechatRequest((prev) => ({
+      text: quotedText,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, []);
+
+  const sendSidechatMessage = useCallback(
+    async (
+      sessionId: string,
+      content: string,
+      provider: Provider | null,
+      includeMainContext: boolean,
+    ) => {
+      if (!desktop || sidechatRunningRef.current[sessionId]) return;
+      const optimisticUser: Message = {
+        id: `side-pending-${Date.now()}`,
+        author: "user",
+        content,
+        thinking: null,
+        mentions: [],
+        latency_ms: null,
+        created_at: new Date().toISOString(),
+      };
+      setSidechatErrors((current) => ({ ...current, [sessionId]: "" }));
+      setSidechatRunning((current) => ({ ...current, [sessionId]: true }));
+      sidechatRunningRef.current = {
+        ...sidechatRunningRef.current,
+        [sessionId]: true,
+      };
+      setSessions((current) =>
+        current.map((s) =>
+          s.id === sessionId
+            ? {
+                ...s,
+                sidechat_messages: [
+                  ...(s.sidechat_messages ?? []),
+                  optimisticUser,
+                ],
+              }
+            : s,
+        ),
+      );
+      try {
+        const updated = await api.postSidechatMessage(
+          sessionId,
+          content,
+          provider,
+          includeMainContext,
+        );
+        mergeSidechatSession(updated);
+      } catch (err) {
+        const fresh = await api.getSession(sessionId).catch(() => null);
+        if (fresh) {
+          mergeSidechatSession(fresh);
+        }
+        const msg = explain(err);
+        if (!/cancel/i.test(msg)) {
+          setSidechatErrors((current) => ({ ...current, [sessionId]: msg }));
+        }
+      } finally {
+        setSidechatStreams((current) => ({ ...current, [sessionId]: null }));
+        setSidechatRunning((current) => {
+          const next = { ...current };
+          delete next[sessionId];
+          return next;
+        });
+        const nextRef = { ...sidechatRunningRef.current };
+        delete nextRef[sessionId];
+        sidechatRunningRef.current = nextRef;
+      }
+    },
+    [mergeSidechatSession],
+  );
+
+  const cancelSidechat = useCallback((sessionId: string) => {
+    if (!desktop) return;
+    void api.cancelSidechatRun(sessionId);
+  }, []);
+
+  const clearSidechat = useCallback(
+    async (sessionId: string) => {
+      if (!desktop || sidechatRunningRef.current[sessionId]) return;
+      setSidechatErrors((current) => ({ ...current, [sessionId]: "" }));
+      try {
+        const updated = await api.clearSidechat(sessionId);
+        mergeSidechatSession(updated);
+      } catch (err) {
+        setSidechatErrors((current) => ({
+          ...current,
+          [sessionId]: explain(err),
+        }));
+      }
+    },
+    [mergeSidechatSession],
+  );
+
   useEffect(() => {
     const onGlobalKeyDown = (event: KeyboardEvent) => {
       if (settings) return;
       const isMod = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
+      if (isMod && !event.altKey && event.shiftKey && key === "l") {
+        event.preventDefault();
+        openSidechat("");
+        return;
+      }
       if (isMod && !event.altKey && !event.shiftKey && key === "f") {
         if (!active) return;
         event.preventDefault();
@@ -5291,6 +5463,16 @@ function Studio({
             }}
           >
             <Languages size={15} />
+          </button>
+          <button
+            type="button"
+            className="icon-button"
+            title={t.sidechatShortcut}
+            aria-label={t.sidechatTab}
+            disabled={!active || settings}
+            onClick={() => openSidechat("")}
+          >
+            <MessagesSquare size={15} />
           </button>
           <button
             className="icon-button inspector-toggle"
@@ -6826,12 +7008,33 @@ function Studio({
         {inspector && (
           <Inspector
             key={activeId}
+            sessionId={active?.id}
             artifacts={active?.artifacts ?? []}
             messages={active?.messages ?? []}
+            sidechatMessages={active?.sidechat_messages ?? EMPTY_MESSAGES}
+            sidechatStream={active ? (sidechatStreams[active.id] ?? null) : null}
+            sidechatRunning={Boolean(active && sidechatRunning[active.id])}
+            sidechatError={active ? (sidechatErrors[active.id] ?? "") : ""}
+            sidechatRequest={sidechatRequest}
             workspacePath={active?.workspace_path ?? project?.path}
             refreshKey={`${active?.updated_at ?? ""}:${active?.messages.length ?? 0}`}
             bootstrap={bootstrap}
             previewRequest={previewRequest}
+            onSendSidechat={(content, provider, includeMainContext) => {
+              if (!active) return;
+              void sendSidechatMessage(
+                active.id,
+                content,
+                provider,
+                includeMainContext,
+              );
+            }}
+            onCancelSidechat={() => {
+              if (active) cancelSidechat(active.id);
+            }}
+            onClearSidechat={() => {
+              if (active) void clearSidechat(active.id);
+            }}
             onInsertReference={(text) => insertIntoComposer(text, false)}
             onStartResize={startInspectorResize}
             onResetWidth={resetInspectorWidth}
@@ -6880,6 +7083,17 @@ function Studio({
                 }}
               >
                 <Quote size={13} /> {t.quoteToInput}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const text = contextMenu.selection;
+                  setContextMenu(null);
+                  openSidechat(text);
+                }}
+              >
+                <MessagesSquare size={13} /> {t.sidechatAskSelection}
               </button>
             </>
           )}

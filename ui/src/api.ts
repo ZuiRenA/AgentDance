@@ -73,6 +73,22 @@ export const api = {
     invoke<Session>("update_session_workspace", { sessionId, workspacePath }),
   cancelSessionRun: (sessionId: string): Promise<boolean> =>
     invoke("cancel_session_run", { sessionId }),
+  postSidechatMessage: (
+    sessionId: string,
+    content: string,
+    provider?: Provider | null,
+    includeMainContext = true,
+  ) =>
+    invoke<Session>("post_sidechat_message", {
+      sessionId,
+      content,
+      provider: provider ?? null,
+      includeMainContext,
+    }),
+  cancelSidechatRun: (sessionId: string): Promise<boolean> =>
+    invoke("cancel_sidechat_run", { sessionId }),
+  clearSidechat: (sessionId: string) =>
+    invoke<Session>("clear_sidechat", { sessionId }),
   steerSessionMessage: (
     sessionId: string,
     content: string,

@@ -61,6 +61,8 @@ export interface Session {
   provider_threads?: Partial<Record<Provider, string>>;
   summary?: string | null;
   compacted_message_count?: number;
+  sidechat_messages?: Message[];
+  sidechat_threads?: Partial<Record<Provider, string>>;
   created_at: string;
   updated_at: string;
 }

@@ -555,6 +555,35 @@ pub(crate) fn cancel_session_run(engine: Engine<'_>, session_id: String) -> Comm
 }
 
 #[tauri::command]
+pub(crate) async fn post_sidechat_message(
+    engine: Engine<'_>,
+    session_id: String,
+    content: String,
+    provider: Option<ProviderKind>,
+    include_main_context: Option<bool>,
+) -> CommandResult<Session> {
+    engine
+        .post_sidechat_message(
+            &session_id,
+            &content,
+            provider,
+            include_main_context.unwrap_or(true),
+        )
+        .await
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn cancel_sidechat_run(engine: Engine<'_>, session_id: String) -> CommandResult<bool> {
+    Ok(engine.cancel_sidechat(&session_id))
+}
+
+#[tauri::command]
+pub(crate) fn clear_sidechat(engine: Engine<'_>, session_id: String) -> CommandResult<Session> {
+    engine.clear_sidechat(&session_id).map_err(error_text)
+}
+
+#[tauri::command]
 pub(crate) fn steer_session_message(
     engine: Engine<'_>,
     session_id: String,
