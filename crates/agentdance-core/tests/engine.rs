@@ -4350,3 +4350,94 @@ printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_messag
         "expected no main context when include_main_context=false:\n{logged_no_ctx}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sidechat_live_watch_summarizes_live_activity_and_allows_chime_in() {
+    use agentdance_core::board::SIDECHAT_LIVE_SUMMARY_ROLE;
+    use agentdance_core::models::LiveStreamSnapshot;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let prompt_log = temp.path().join("watch-prompts.log");
+    let fake_cli = temp.path().join("codex");
+    fs::write(
+        &fake_cli,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n===\n' "$*" >> "{}"
+printf '%s\n' '{{"type":"thread.started","thread_id":"watch-thread-99"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"- 正在排查支付回调超时并修改 retry.rs"}}}}'
+"#,
+            prompt_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Codex);
+    config.providers.get_mut(&Gemini).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+    let c = config.providers.get_mut(&Codex).unwrap();
+    c.enabled = true;
+    c.binary = fake_cli.display().to_string();
+    c.args = vec!["exec".into(), "--skip-git-repo-check".into(), "{prompt}".into()];
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let session = engine
+        .create_session("Payment Debug", temp.path().to_path_buf())
+        .unwrap();
+
+    // 1. Empty session + empty live streams returns Ok(None) without invoking CLI.
+    let empty_res = engine
+        .summarize_main_activity(&session.id, Some(Codex), vec![])
+        .await
+        .unwrap();
+    assert!(empty_res.is_none());
+    assert!(!prompt_log.exists());
+
+    // 2. Summarize live streaming activity on the left without polluting main messages or sidechat_threads.
+    let live = vec![LiveStreamSnapshot {
+        provider: Gemini,
+        role: Some("Lead".into()),
+        thinking: "> rg retry_timeout src/\nChecking retry.rs backoff logic".into(),
+        text: "Found root cause in retry.rs".into(),
+    }];
+    let after_watch = engine
+        .summarize_main_activity(&session.id, Some(Codex), live)
+        .await
+        .unwrap()
+        .expect("expected live summary session update");
+    assert!(after_watch.messages.is_empty());
+    assert!(after_watch.provider_threads.is_empty());
+    assert!(
+        after_watch.sidechat_threads.is_empty(),
+        "live watch must remain stateless and not overwrite conversational sidechat_threads"
+    );
+    assert_eq!(after_watch.sidechat_messages.len(), 1);
+    assert_eq!(
+        after_watch.sidechat_messages[0].role.as_deref(),
+        Some(SIDECHAT_LIVE_SUMMARY_ROLE)
+    );
+    let logged = fs::read_to_string(&prompt_log).unwrap();
+    assert!(logged.contains("Checking retry.rs backoff logic"));
+    assert!(logged.contains("Found root cause in retry.rs"));
+
+    // 3. User can chime in ("插话") right after live summary and reference it seamlessly.
+    let _ = fs::remove_file(&prompt_log);
+    let after_chime = engine
+        .post_sidechat_message(&session.id, "刚才说的 retry.rs 改动有风险吗？", Some(Codex), true)
+        .await
+        .unwrap();
+    assert_eq!(after_chime.sidechat_messages.len(), 3);
+    assert_eq!(
+        after_chime.sidechat_threads.get(&Codex).map(String::as_str),
+        Some("watch-thread-99")
+    );
+    let chime_log = fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        chime_log.contains("正在排查支付回调超时并修改 retry.rs"),
+        "expected user chime-in prompt to include prior live summary:\n{chime_log}"
+    );
+}

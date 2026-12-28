@@ -222,12 +222,17 @@ export function Inspector({
   sidechatMessages = [],
   sidechatStream = null,
   sidechatRunning = false,
+  sidechatWatchEnabled = false,
+  sidechatWatching = false,
+  sidechatProvider = null,
   sidechatError = "",
   sidechatRequest,
   workspacePath,
   refreshKey,
   bootstrap,
   previewRequest,
+  onSelectSidechatProvider,
+  onToggleSidechatWatch,
   onSendSidechat,
   onCancelSidechat,
   onClearSidechat,
@@ -242,12 +247,17 @@ export function Inspector({
   sidechatMessages?: Message[];
   sidechatStream?: SidechatStream | null;
   sidechatRunning?: boolean;
+  sidechatWatchEnabled?: boolean;
+  sidechatWatching?: boolean;
+  sidechatProvider?: Provider | null;
   sidechatError?: string;
   sidechatRequest?: { text: string; seq: number } | null;
   workspacePath?: string;
   refreshKey?: string;
   bootstrap: Bootstrap | null;
   previewRequest?: { path: string; seq: number } | null;
+  onSelectSidechatProvider?: (provider: Provider | null) => void;
+  onToggleSidechatWatch?: () => void;
   onSendSidechat?: (
     content: string,
     provider: Provider | null,
@@ -415,7 +425,7 @@ export function Inspector({
             onClick={() => setTab("sidechat")}
           >
             <MessagesSquare size={15} />
-            {sidechatRunning ? (
+            {sidechatRunning || sidechatWatching ? (
               <i className="sidechat-tab-dot" aria-hidden="true" />
             ) : (
               sidechatMessages.length > 0 && (
@@ -886,10 +896,15 @@ export function Inspector({
             messages={sidechatMessages}
             stream={sidechatStream}
             running={sidechatRunning}
+            watchEnabled={sidechatWatchEnabled}
+            watching={sidechatWatching}
             error={sidechatError}
             bootstrap={bootstrap}
             workspacePath={workspacePath}
             draftRequest={sidechatRequest}
+            selectedProvider={sidechatProvider}
+            onSelectProvider={(provider) => onSelectSidechatProvider?.(provider)}
+            onToggleWatch={() => onToggleSidechatWatch?.()}
             onSend={(content, provider, includeMainContext) =>
               onSendSidechat?.(content, provider, includeMainContext)
             }

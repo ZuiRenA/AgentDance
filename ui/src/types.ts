@@ -263,6 +263,13 @@ export interface PipelineRun {
   summary: string;
 }
 
+export interface LiveStreamSnapshot {
+  provider: Provider;
+  role?: string | null;
+  thinking: string;
+  text: string;
+}
+
 export interface PendingSteer {
   id: string;
   content: string;

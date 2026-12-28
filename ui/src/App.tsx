@@ -3262,6 +3262,24 @@ function Studio({
   const [sidechatErrors, setSidechatErrors] = useState<Record<string, string>>(
     {},
   );
+  const [sidechatWatchEnabled, setSidechatWatchEnabled] = useState<
+    Record<string, boolean>
+  >({});
+  const [sidechatWatching, setSidechatWatching] = useState<
+    Record<string, boolean>
+  >({});
+  const sidechatWatchingRef = useRef<Record<string, boolean>>({});
+  sidechatWatchingRef.current = sidechatWatching;
+  const [sidechatProviderBySession, setSidechatProviderBySession] = useState<
+    Record<string, Provider | null>
+  >({});
+  const sidechatWatchLastRef = useRef<
+    Record<
+      string,
+      { msgCount: number; lastMsgId: string; liveChars: number; lastRunAt: number }
+    >
+  >({});
+  const sidechatWatchTimerRef = useRef<number | null>(null);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("agentdance:inspector-width"));
@@ -4932,6 +4950,13 @@ function Studio({
       includeMainContext: boolean,
     ) => {
       if (!desktop || sidechatRunningRef.current[sessionId]) return;
+      if (sidechatWatchTimerRef.current !== null) {
+        window.clearTimeout(sidechatWatchTimerRef.current);
+        sidechatWatchTimerRef.current = null;
+      }
+      if (sidechatWatchingRef.current[sessionId]) {
+        void api.cancelSidechatWatch(sessionId);
+      }
       const optimisticUser: Message = {
         id: `side-pending-${Date.now()}`,
         author: "user",
@@ -5004,6 +5029,7 @@ function Studio({
       try {
         const updated = await api.clearSidechat(sessionId);
         mergeSidechatSession(updated);
+        delete sidechatWatchLastRef.current[sessionId];
       } catch (err) {
         setSidechatErrors((current) => ({
           ...current,
@@ -5013,6 +5039,157 @@ function Studio({
     },
     [mergeSidechatSession],
   );
+
+  const toggleSidechatWatch = useCallback((sessionId: string) => {
+    setSidechatWatchEnabled((current) => {
+      const next = !current[sessionId];
+      if (!next) {
+        if (sidechatWatchTimerRef.current !== null) {
+          window.clearTimeout(sidechatWatchTimerRef.current);
+          sidechatWatchTimerRef.current = null;
+        }
+        if (desktop) void api.cancelSidechatWatch(sessionId);
+      } else {
+        delete sidechatWatchLastRef.current[sessionId];
+      }
+      return { ...current, [sessionId]: next };
+    });
+  }, []);
+
+  const runSidechatWatchDigest = useCallback(
+    async (
+      sessionId: string,
+      provider: Provider | null,
+      liveStreamsSnapshot: Array<{
+        provider: Provider;
+        role: string | null;
+        thinking: string;
+        text: string;
+      }>,
+      marker: { msgCount: number; lastMsgId: string; liveChars: number },
+    ) => {
+      if (
+        !desktop ||
+        sidechatRunningRef.current[sessionId] ||
+        sidechatWatchingRef.current[sessionId]
+      ) {
+        return;
+      }
+      sidechatWatchLastRef.current[sessionId] = {
+        ...marker,
+        lastRunAt: Date.now(),
+      };
+      setSidechatWatching((current) => ({ ...current, [sessionId]: true }));
+      sidechatWatchingRef.current = {
+        ...sidechatWatchingRef.current,
+        [sessionId]: true,
+      };
+      try {
+        const updated = await api.summarizeSidechatWatch(
+          sessionId,
+          provider,
+          liveStreamsSnapshot,
+        );
+        if (updated) {
+          mergeSidechatSession(updated);
+        }
+      } catch {
+        // Silent ignore for cancelled or transient background live digests.
+      } finally {
+        setSidechatWatching((current) => {
+          const next = { ...current };
+          delete next[sessionId];
+          return next;
+        });
+        const nextRef = { ...sidechatWatchingRef.current };
+        delete nextRef[sessionId];
+        sidechatWatchingRef.current = nextRef;
+      }
+    },
+    [mergeSidechatSession],
+  );
+
+  const activeMainMsgCount = useMemo(
+    () =>
+      (active?.messages ?? []).filter((m) => m.author !== "system").length,
+    [active?.messages],
+  );
+  const activeLastMainMsgId = active?.messages.at(-1)?.id ?? "";
+  const activeLiveChars = useMemo(
+    () =>
+      (activeStreams ?? []).reduce(
+        (sum, s) => sum + s.thinking.length + s.text.length,
+        0,
+      ),
+    [activeStreams],
+  );
+  const activeStreamsRef = useRef(activeStreams);
+  activeStreamsRef.current = activeStreams;
+
+  useEffect(() => {
+    const sessionId = active?.id;
+    if (!sessionId || !desktop) return;
+    if (!sidechatWatchEnabled[sessionId]) return;
+    if (sidechatRunning[sessionId] || sidechatWatching[sessionId]) return;
+
+    const prev = sidechatWatchLastRef.current[sessionId];
+    const hasActivity = activeMainMsgCount > 0 || activeLiveChars > 0;
+    if (!hasActivity) return;
+
+    const msgChanged =
+      !prev ||
+      activeMainMsgCount !== prev.msgCount ||
+      activeLastMainMsgId !== prev.lastMsgId;
+    const liveDelta = Math.abs(activeLiveChars - (prev?.liveChars ?? 0));
+    const liveChanged = activeLiveChars > 0 && liveDelta >= 220;
+
+    if (!msgChanged && !liveChanged) return;
+
+    const delay = !prev
+      ? 300
+      : msgChanged
+        ? 750
+        : Math.max(1200, 14_000 - (Date.now() - prev.lastRunAt));
+
+    if (sidechatWatchTimerRef.current !== null) {
+      window.clearTimeout(sidechatWatchTimerRef.current);
+    }
+    const provider = sidechatProviderBySession[sessionId] ?? null;
+    sidechatWatchTimerRef.current = window.setTimeout(() => {
+      sidechatWatchTimerRef.current = null;
+      const liveSnapshot = (activeStreamsRef.current ?? []).map((s) => ({
+        provider: s.provider,
+        role: s.role ?? null,
+        thinking: s.thinking,
+        text: s.text,
+      }));
+      void runSidechatWatchDigest(sessionId, provider, liveSnapshot, {
+        msgCount: activeMainMsgCount,
+        lastMsgId: activeLastMainMsgId,
+        liveChars: liveSnapshot.reduce(
+          (sum, s) => sum + s.thinking.length + s.text.length,
+          0,
+        ),
+      });
+    }, delay);
+
+    return () => {
+      if (sidechatWatchTimerRef.current !== null) {
+        window.clearTimeout(sidechatWatchTimerRef.current);
+        sidechatWatchTimerRef.current = null;
+      }
+    };
+  }, [
+    active?.id,
+    activeMainMsgCount,
+    activeLastMainMsgId,
+    activeLiveChars,
+    sidechatWatchEnabled,
+    sidechatRunning,
+    sidechatWatching,
+    sidechatProviderBySession,
+    runSidechatWatchDigest,
+  ]);
 
   useEffect(() => {
     const onGlobalKeyDown = (event: KeyboardEvent) => {
@@ -7014,12 +7191,29 @@ function Studio({
             sidechatMessages={active?.sidechat_messages ?? EMPTY_MESSAGES}
             sidechatStream={active ? (sidechatStreams[active.id] ?? null) : null}
             sidechatRunning={Boolean(active && sidechatRunning[active.id])}
+            sidechatWatchEnabled={Boolean(
+              active && sidechatWatchEnabled[active.id],
+            )}
+            sidechatWatching={Boolean(active && sidechatWatching[active.id])}
+            sidechatProvider={
+              active ? (sidechatProviderBySession[active.id] ?? null) : null
+            }
             sidechatError={active ? (sidechatErrors[active.id] ?? "") : ""}
             sidechatRequest={sidechatRequest}
             workspacePath={active?.workspace_path ?? project?.path}
             refreshKey={`${active?.updated_at ?? ""}:${active?.messages.length ?? 0}`}
             bootstrap={bootstrap}
             previewRequest={previewRequest}
+            onSelectSidechatProvider={(provider) => {
+              if (!active) return;
+              setSidechatProviderBySession((current) => ({
+                ...current,
+                [active.id]: provider,
+              }));
+            }}
+            onToggleSidechatWatch={() => {
+              if (active) toggleSidechatWatch(active.id);
+            }}
             onSendSidechat={(content, provider, includeMainContext) => {
               if (!active) return;
               void sendSidechatMessage(

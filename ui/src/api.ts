@@ -10,6 +10,7 @@ import type {
   DiscoveredSkill,
   FileOpenWithInfo,
   ImageDataUrl,
+  LiveStreamSnapshot,
   PipelineRun,
   PreviewFileData,
   ProviderHealth,
@@ -89,6 +90,18 @@ export const api = {
     invoke("cancel_sidechat_run", { sessionId }),
   clearSidechat: (sessionId: string) =>
     invoke<Session>("clear_sidechat", { sessionId }),
+  summarizeSidechatWatch: (
+    sessionId: string,
+    provider?: Provider | null,
+    liveStreams: LiveStreamSnapshot[] = [],
+  ) =>
+    invoke<Session | null>("summarize_sidechat_watch", {
+      sessionId,
+      provider: provider ?? null,
+      liveStreams,
+    }),
+  cancelSidechatWatch: (sessionId: string): Promise<boolean> =>
+    invoke("cancel_sidechat_watch", { sessionId }),
   steerSessionMessage: (
     sessionId: string,
     content: string,

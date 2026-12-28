@@ -5,6 +5,7 @@ import {
   Brain,
   Link2,
   MessagesSquare,
+  Radio,
   Square,
   Terminal,
   Trash2,
@@ -117,13 +118,28 @@ const SidechatMessageItem = memo(function SidechatMessageItem({
   const provider =
     typeof message.author === "object" ? message.author.agent : null;
   const isUser = message.author === "user";
+  const isLiveSummary = message.role === "LiveSummary";
+  const clock = (() => {
+    const dt = new Date(message.created_at);
+    if (Number.isNaN(dt.getTime())) return "";
+    return `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+  })();
 
   return (
     <article
-      className={"sidechat-msg " + (isUser ? "user" : (provider ?? "assistant"))}
+      className={
+        "sidechat-msg " +
+        (isUser ? "user" : (provider ?? "assistant")) +
+        (isLiveSummary ? " live-summary" : "")
+      }
     >
       <header className="sidechat-msg-head">
-        {provider ? (
+        {isLiveSummary ? (
+          <span className="sidechat-live-pill">
+            <Radio size={11} />
+            <span>{t.sidechatLiveBadge}</span>
+          </span>
+        ) : provider ? (
           <span className="sidechat-avatar" title={names[provider]}>
             <ProviderMark provider={provider} />
           </span>
@@ -132,10 +148,15 @@ const SidechatMessageItem = memo(function SidechatMessageItem({
             <User size={12} />
           </span>
         )}
-        <span className="sidechat-author">
-          {provider ? names[provider] : t.you}
-        </span>
-        {message.latency_ms !== null && (
+        {!isLiveSummary && (
+          <span className="sidechat-author">
+            {provider ? names[provider] : t.you}
+          </span>
+        )}
+        {isLiveSummary && clock && (
+          <span className="sidechat-latency">{clock}</span>
+        )}
+        {!isLiveSummary && message.latency_ms !== null && (
           <span className="sidechat-latency">
             {formatDuration(message.latency_ms)}
           </span>
@@ -180,10 +201,15 @@ export const SidechatPanel = memo(function SidechatPanel({
   messages,
   stream,
   running,
+  watchEnabled,
+  watching,
   error,
   bootstrap,
   workspacePath,
   draftRequest,
+  selectedProvider,
+  onSelectProvider,
+  onToggleWatch,
   onSend,
   onCancel,
   onClear,
@@ -193,10 +219,15 @@ export const SidechatPanel = memo(function SidechatPanel({
   messages: Message[];
   stream?: SidechatStream | null;
   running: boolean;
+  watchEnabled: boolean;
+  watching: boolean;
   error: string;
   bootstrap: Bootstrap | null;
   workspacePath?: string;
   draftRequest?: { text: string; seq: number } | null;
+  selectedProvider: Provider | null;
+  onSelectProvider: (provider: Provider | null) => void;
+  onToggleWatch: () => void;
   onSend: (
     content: string,
     provider: Provider | null,
@@ -209,9 +240,6 @@ export const SidechatPanel = memo(function SidechatPanel({
   const t = useTranslations();
   const [draft, setDraft] = useState("");
   const [includeMainContext, setIncludeMainContext] = useState(true);
-  const [selectedProvider, setSelectedProvider] = useState<Provider | null>(
-    null,
-  );
   const [now, setNow] = useState(Date.now);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -232,9 +260,9 @@ export const SidechatPanel = memo(function SidechatPanel({
 
   useEffect(() => {
     if (selectedProvider && !enabledProviders.includes(selectedProvider)) {
-      setSelectedProvider(null);
+      onSelectProvider(null);
     }
-  }, [selectedProvider, enabledProviders]);
+  }, [selectedProvider, enabledProviders, onSelectProvider]);
 
   useEffect(() => {
     if (!running) return;
@@ -269,7 +297,7 @@ export const SidechatPanel = memo(function SidechatPanel({
     const el = listRef.current;
     if (!el || !followRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [messages.length, stream?.text, stream?.thinking, running]);
+  }, [messages.length, stream?.text, stream?.thinking, running, watching]);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -320,6 +348,27 @@ export const SidechatPanel = memo(function SidechatPanel({
             <Link2 size={12} />
             <span>{t.sidechatContextOn}</span>
           </button>
+          <button
+            type="button"
+            className={
+              "sidechat-watch-toggle" +
+              (watchEnabled ? " active" : "") +
+              (watching ? " busy" : "")
+            }
+            aria-pressed={watchEnabled}
+            title={
+              watchEnabled
+                ? t.sidechatLiveWatchOnHint
+                : t.sidechatLiveWatchOffHint
+            }
+            onClick={onToggleWatch}
+          >
+            <Radio size={12} />
+            <span>{t.sidechatLiveWatch}</span>
+            {watchEnabled && (
+              <i className="sidechat-watch-dot" aria-hidden="true" />
+            )}
+          </button>
         </div>
         <button
           type="button"
@@ -341,7 +390,7 @@ export const SidechatPanel = memo(function SidechatPanel({
           followRef.current = scrollHeight - clientHeight - scrollTop < 40;
         }}
       >
-        {messages.length === 0 && !stream && !running ? (
+        {messages.length === 0 && !stream && !running && !watching ? (
           <div className="sidechat-welcome">
             <span className="inspector-empty-icon" aria-hidden="true">
               <MessagesSquare size={20} />
@@ -359,6 +408,12 @@ export const SidechatPanel = memo(function SidechatPanel({
                 onInsertToMain={onInsertToMain}
               />
             ))}
+            {watching && !running && (
+              <div className="sidechat-watching-pill" role="status">
+                <Radio size={12} />
+                <span>{t.sidechatWatchingStatus}</span>
+              </div>
+            )}
             {running && (
               <article
                 className={
@@ -458,7 +513,7 @@ export const SidechatPanel = memo(function SidechatPanel({
                   title={names[provider]}
                   aria-label={names[provider]}
                   aria-pressed={isSelected}
-                  onClick={() => setSelectedProvider(provider)}
+                  onClick={() => onSelectProvider(provider)}
                 >
                   <ProviderIcon provider={provider} size={13} />
                 </button>

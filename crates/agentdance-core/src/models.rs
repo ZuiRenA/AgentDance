@@ -254,6 +254,17 @@ pub struct ProviderUsage {
     pub checked_at: DateTime<Utc>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LiveStreamSnapshot {
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub thinking: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingSteer {
     pub id: String,
     pub content: String,

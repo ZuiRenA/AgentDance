@@ -1,6 +1,9 @@
 use agentdance_core::{
     config::{AppConfig, CliPreset, McpSnippets},
-    models::{Attachment, ProviderHealth, ProviderKind, ProviderUsage, Session, SteerResult},
+    models::{
+        Attachment, LiveStreamSnapshot, ProviderHealth, ProviderKind, ProviderUsage, Session,
+        SteerResult,
+    },
     pipeline::{PipelineDefinition, PipelineRun},
     presets::built_in_presets,
     AgentEngine,
@@ -581,6 +584,24 @@ pub(crate) fn cancel_sidechat_run(engine: Engine<'_>, session_id: String) -> Com
 #[tauri::command]
 pub(crate) fn clear_sidechat(engine: Engine<'_>, session_id: String) -> CommandResult<Session> {
     engine.clear_sidechat(&session_id).map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) async fn summarize_sidechat_watch(
+    engine: Engine<'_>,
+    session_id: String,
+    provider: Option<ProviderKind>,
+    live_streams: Option<Vec<LiveStreamSnapshot>>,
+) -> CommandResult<Option<Session>> {
+    engine
+        .summarize_main_activity(&session_id, provider, live_streams.unwrap_or_default())
+        .await
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn cancel_sidechat_watch(engine: Engine<'_>, session_id: String) -> CommandResult<bool> {
+    Ok(engine.cancel_sidechat_watch(&session_id))
 }
 
 #[tauri::command]

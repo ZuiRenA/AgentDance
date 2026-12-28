@@ -237,6 +237,13 @@ const en = {
   sidechatAskSelection: "Ask in Sidechat",
   sidechatAutoLead: "Lead",
   sidechatErrorPrefix: "Sidechat error",
+  sidechatLiveWatch: "Live watch",
+  sidechatLiveWatchOnHint:
+    "Auto-summarizing what the left agent is doing in real time — click to pause (you can chime in anytime)",
+  sidechatLiveWatchOffHint:
+    "Auto-summarize what the left main session is doing in real time",
+  sidechatLiveBadge: "Live summary",
+  sidechatWatchingStatus: "Summarizing left activity…",
   diffUnified: "Unified",
   diffSplit: "Split",
   diffWrap: "Wrap",
@@ -579,6 +586,12 @@ const zh: typeof en = {
   sidechatAskSelection: "在 Sidechat 中追问",
   sidechatAutoLead: "主控",
   sidechatErrorPrefix: "Sidechat 请求失败",
+  sidechatLiveWatch: "实时总结",
+  sidechatLiveWatchOnHint:
+    "已开启实时播报左侧 Agent 动态（随时可直接插话追问，点击关闭）",
+  sidechatLiveWatchOffHint: "开启后自动实时总结左侧主会话正在做什么",
+  sidechatLiveBadge: "实时总结",
+  sidechatWatchingStatus: "正在总结左侧动态…",
   diffUnified: "合并视图",
   diffSplit: "分栏对比",
   diffWrap: "自动换行",
