@@ -89,6 +89,16 @@ import {
 import { isPreviewablePath } from "./LivePreview";
 import type { SidechatStream } from "./SidechatPanel";
 import {
+  SIDEBAR_COMPACT_WIDTH,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_WIDTH_STORAGE_KEY,
+  clampSidebarWidth,
+  isCompactSidebarWidth,
+  loadSavedSidebarWidth,
+  sessionSummaryGlyph,
+  sessionSummaryTone,
+} from "./sidebarUtils";
+import {
   names,
   PresetIcon,
   ProviderIcon,
@@ -396,26 +406,98 @@ function formatSessionRelativeTime(
   return `${String(date.getFullYear()).slice(-2)}-${m}-${d}`;
 }
 
+function SessionGlyphSvg({
+  title,
+  sessionId,
+  active,
+  running,
+  hasSidechat,
+}: {
+  title: string;
+  sessionId: string;
+  active: boolean;
+  running: boolean;
+  hasSidechat: boolean;
+}) {
+  const glyph = useMemo(() => sessionSummaryGlyph(title), [title]);
+  const tone = useMemo(() => sessionSummaryTone(sessionId), [sessionId]);
+  const isCjk = /\p{Script=Han}/u.test(glyph);
+  const fontSize = glyph.length <= 1 ? 15.5 : isCjk ? 12.5 : 13;
+
+  return (
+    <svg
+      className={
+        `session-glyph-svg tone-${tone}` +
+        (active ? " active" : "") +
+        (running ? " running" : "")
+      }
+      viewBox="0 0 40 40"
+      width="38"
+      height="38"
+      aria-hidden="true"
+    >
+      <rect
+        className="session-glyph-bg"
+        x="2"
+        y="2"
+        width="36"
+        height="36"
+        rx="11"
+      />
+      <rect
+        className="session-glyph-inner"
+        x="3.5"
+        y="3.5"
+        width="33"
+        height="33"
+        rx="9.5"
+      />
+      <text
+        className="session-glyph-text"
+        x="20"
+        y={isCjk ? "20.6" : "20.8"}
+        textAnchor="middle"
+        dominantBaseline="central"
+        fontSize={fontSize}
+        fontWeight="650"
+        letterSpacing={isCjk ? "0.02em" : "-0.02em"}
+      >
+        {glyph}
+      </text>
+      {running && (
+        <circle className="session-glyph-running-dot" cx="33" cy="7" r="4" />
+      )}
+      {!running && hasSidechat && (
+        <circle className="session-glyph-sidechat-dot" cx="33" cy="33" r="3.2" />
+      )}
+    </svg>
+  );
+}
+
 function SessionRow({
   session,
   active,
   running,
   regenerating,
+  compact = false,
   nowMs,
   select,
   remove,
   rename,
   regenerateTitle,
+  onExpandSidebar,
 }: {
   session: Session;
   active: boolean;
   running: boolean;
   regenerating: boolean;
+  compact?: boolean;
   nowMs: number;
   select: () => void;
   remove: () => void;
   rename: (title: string) => void;
   regenerateTitle: () => void;
+  onExpandSidebar?: () => void;
 }) {
   const t = useTranslations();
   const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(
@@ -474,9 +556,10 @@ function SessionRow({
     }
   }, [editing]);
 
-  function openMenu(event: React.MouseEvent<HTMLButtonElement>) {
+  function openMenu(event: React.MouseEvent<HTMLElement>) {
+    event.preventDefault();
     event.stopPropagation();
-    if (menuOpen) {
+    if (menuOpen && event.type === "click") {
       setMenuPos(null);
       setConfirmDelete(false);
       return;
@@ -484,14 +567,22 @@ function SessionRow({
     const rect = event.currentTarget.getBoundingClientRect();
     const menuWidth = 216;
     const menuHeight = 200;
+    const anchorX =
+      event.type === "contextmenu"
+        ? event.clientX
+        : compact
+          ? rect.right + 6
+          : rect.left;
+    const anchorY =
+      event.type === "contextmenu" ? event.clientY : rect.bottom + 6;
     const left = Math.min(
-      Math.max(8, rect.left),
+      Math.max(8, anchorX),
       Math.max(8, window.innerWidth - menuWidth - 8),
     );
     const top =
-      rect.bottom + 6 + menuHeight > window.innerHeight
-        ? Math.max(8, rect.top - menuHeight - 6)
-        : rect.bottom + 6;
+      anchorY + menuHeight > window.innerHeight
+        ? Math.max(8, (event.type === "contextmenu" ? event.clientY : rect.top) - menuHeight - 6)
+        : anchorY;
     setConfirmDelete(false);
     setMenuPos({ left, top });
   }
@@ -499,6 +590,7 @@ function SessionRow({
   function startRename() {
     setMenuPos(null);
     setConfirmDelete(false);
+    if (compact) onExpandSidebar?.();
     setTitle(session.title);
     editOpen.current = true;
     setEditing(true);
@@ -529,12 +621,21 @@ function SessionRow({
   const lastAt = sessionLastActivityAt(session);
   const relativeTime = formatSessionRelativeTime(lastAt, t, nowMs);
   const hasMessages = session.messages.some((m) => m.author !== "system");
+  const hasSidechat = (session.sidechat_messages?.length ?? 0) > 0;
+  const tooltip = [
+    session.title,
+    relativeTime || null,
+    `${session.messages.length}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <div
       ref={root}
       className={
         "session-row" +
         (active ? " active" : "") +
+        (compact ? " compact" : "") +
         (menuOpen ? " menu-open" : "") +
         (regenerating ? " regenerating" : "")
       }
@@ -555,11 +656,28 @@ function SessionRow({
             }
           }}
         />
+      ) : compact ? (
+        <button
+          className="session-select session-select-compact"
+          aria-current={active ? "true" : undefined}
+          aria-label={session.title}
+          title={tooltip}
+          onClick={select}
+          onContextMenu={openMenu}
+        >
+          <SessionGlyphSvg
+            title={session.title}
+            sessionId={session.id}
+            active={active}
+            running={running}
+            hasSidechat={hasSidechat}
+          />
+        </button>
       ) : (
         <button
           className="session-select"
           aria-current={active ? "true" : undefined}
-          title={`${session.title} · ${session.messages.length}`}
+          title={tooltip}
           onClick={select}
         >
           {running ? (
@@ -577,7 +695,7 @@ function SessionRow({
           )}
         </button>
       )}
-      {!editing && (
+      {!editing && !compact && (
         <div className="session-row-actions">
           <button
             ref={triggerRef}
@@ -3280,6 +3398,16 @@ function Studio({
     >
   >({});
   const sidechatWatchTimerRef = useRef<number | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      return loadSavedSidebarWidth(
+        localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY),
+      );
+    } catch {
+      return SIDEBAR_DEFAULT_WIDTH;
+    }
+  });
+  const sidebarCompact = isCompactSidebarWidth(sidebarWidth);
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem("agentdance:inspector-width"));
@@ -3501,6 +3629,63 @@ function Studio({
           });
       })
       .catch((error) => setError(explain(error)));
+  }
+
+  function startSidebarResize(event: React.PointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = sidebarWidth;
+    document.body.classList.add("resizing-sidebar");
+    const onMove = (moveEvent: PointerEvent) => {
+      const next = clampSidebarWidth(
+        startWidth + (moveEvent.clientX - startX),
+        window.innerWidth,
+      );
+      setSidebarWidth(next);
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      document.body.classList.remove("resizing-sidebar");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      const finalWidth = clampSidebarWidth(
+        startWidth + (upEvent.clientX - startX),
+        window.innerWidth,
+      );
+      setSidebarWidth(finalWidth);
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(finalWidth));
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }
+
+  function resetSidebarWidth() {
+    const next =
+      sidebarCompact || sidebarWidth !== SIDEBAR_DEFAULT_WIDTH
+        ? SIDEBAR_DEFAULT_WIDTH
+        : SIDEBAR_COMPACT_WIDTH;
+    setSidebarWidth(next);
+    try {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(next));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function expandSidebar() {
+    if (!sidebarCompact) return;
+    setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    try {
+      localStorage.setItem(
+        SIDEBAR_WIDTH_STORAGE_KEY,
+        String(SIDEBAR_DEFAULT_WIDTH),
+      );
+    } catch {
+      /* ignore */
+    }
   }
 
   function startInspectorResize(event: React.PointerEvent<HTMLDivElement>) {
@@ -4029,6 +4214,8 @@ function Studio({
     if (id === activeId) return;
     follow.current = true;
     setActiveId(id);
+    setSidechatRequest(null);
+    setPreviewRequest(null);
     setCaret(null);
     setDismissedMention(true);
     setError("");
@@ -5680,20 +5867,36 @@ function Studio({
           });
         }}
         style={
-          inspector
-            ? ({
-                "--inspector-width": `${inspectorWidth}px`,
-              } as React.CSSProperties)
-            : undefined
+          {
+            "--sidebar-width": `${sidebarWidth}px`,
+            ...(inspector ? { "--inspector-width": `${inspectorWidth}px` } : {}),
+          } as React.CSSProperties
         }
       >
-        <aside className="sidebar" aria-label={t.sidebar}>
+        <aside
+          className={"sidebar" + (sidebarCompact ? " compact" : "")}
+          aria-label={t.sidebar}
+        >
+          <div
+            className="sidebar-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t.resizeSidebar}
+            title={t.resizeSidebar}
+            onPointerDown={startSidebarResize}
+            onDoubleClick={resetSidebarWidth}
+          />
           {config && (
             <div className="project-switcher" ref={projectSwitcher}>
               <button
                 className="project-trigger"
                 type="button"
                 aria-expanded={projectOpen}
+                title={
+                  project
+                    ? `${project.name} · ${shortPath(project.path)}`
+                    : t.allProjects
+                }
                 onClick={() => setProjectOpen(!projectOpen)}
               >
                 <FolderOpen size={17} />
@@ -5970,7 +6173,7 @@ function Studio({
                 </button>
               </div>
             </div>
-            {(sessionSearchOpen || sessionQuery) && (
+            {!sidebarCompact && (sessionSearchOpen || sessionQuery) && (
               <div className="session-search-bar">
                 <Search size={12} />
                 <input
@@ -6010,8 +6213,10 @@ function Studio({
                   active={activeId === session.id}
                   running={Boolean(runningSessions[session.id])}
                   regenerating={Boolean(regeneratingTitleIds[session.id])}
+                  compact={sidebarCompact}
                   nowMs={clockNowMs}
                   select={() => selectSession(session.id)}
+                  onExpandSidebar={expandSidebar}
                   remove={() => deleteSession(session)}
                   rename={(title) =>
                     void change(async () => {
@@ -6087,12 +6292,15 @@ function Studio({
                   provider.provider === "gemini" && provider.binary === "agy"
                     ? "Antigravity"
                     : names[provider.provider];
+                const activeModel =
+                  bootstrap.config.providers[provider.provider]?.model ??
+                  t.defaultModel;
                 return (
                   <div className="provider-row" key={provider.provider}>
                     <span
                       className="provider-avatar-badge"
-                      title={`${displayName} · ${t[provider.status]}`}
-                      aria-label={`${displayName} · ${t[provider.status]}`}
+                      title={`${displayName} · ${activeModel} · ${t[provider.status]}`}
+                      aria-label={`${displayName} · ${activeModel} · ${t[provider.status]}`}
                     >
                       <ProviderMark provider={provider.provider} />
                       <Health health={provider} />

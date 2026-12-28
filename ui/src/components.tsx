@@ -59,6 +59,11 @@ import {
   LivePreviewPane,
 } from "./LivePreview";
 import { SidechatPanel, type SidechatStream } from "./SidechatPanel";
+import {
+  defaultInspectorTab,
+  hasSidechatActivity,
+  type InspectorTab,
+} from "./sidebarUtils";
 import { names, PresetIcon, ProviderIcon, ProviderMark } from "./ProviderMark";
 import { defaultProvider } from "./providerDefaults";
 import { providerKinds } from "./types";
@@ -271,9 +276,29 @@ export function Inspector({
   close: () => void;
 }) {
   const t = useTranslations();
-  const [tab, setTab] = useState<
-    "sidechat" | "changes" | "preview" | "artifacts" | "mcp"
-  >(() => (sidechatRequest ? "sidechat" : "changes"));
+  const hasSidechat = hasSidechatActivity({
+    sidechatCount: sidechatMessages.length,
+    sidechatRunning,
+    sidechatWatching,
+    sidechatWatchEnabled,
+    hasSidechatStream: Boolean(sidechatStream),
+  });
+  const userPickedTabRef = useRef(false);
+  const [tab, setTab] = useState<InspectorTab>(() =>
+    defaultInspectorTab({
+      sidechatCount: sidechatMessages.length,
+      sidechatRunning,
+      sidechatWatching,
+      sidechatWatchEnabled,
+      hasSidechatStream: Boolean(sidechatStream),
+      hasSidechatRequest: Boolean(sidechatRequest),
+      hasPreviewRequest: Boolean(previewRequest?.path),
+    }),
+  );
+  function selectTab(next: InspectorTab) {
+    userPickedTabRef.current = true;
+    setTab(next);
+  }
   const [previewMounted, setPreviewMounted] = useState(false);
   const [selected, setSelected] = useState("");
   const [previewTargetPath, setPreviewTargetPath] = useState<string | null>(
@@ -333,6 +358,7 @@ export function Inspector({
 
   useEffect(() => {
     if (!previewRequest?.path) return;
+    userPickedTabRef.current = true;
     setPreviewTargetPath(previewRequest.path);
     setPreviewMounted(true);
     setTab("preview");
@@ -340,8 +366,15 @@ export function Inspector({
 
   useEffect(() => {
     if (!sidechatRequest?.seq) return;
+    userPickedTabRef.current = true;
     setTab("sidechat");
   }, [sidechatRequest?.seq]);
+
+  useEffect(() => {
+    if (!userPickedTabRef.current && hasSidechat && tab !== "sidechat") {
+      setTab("sidechat");
+    }
+  }, [hasSidechat, tab]);
 
   useEffect(() => {
     void loadChanges();
@@ -422,7 +455,7 @@ export function Inspector({
               (sidechatMessages.length ? ` (${sidechatMessages.length})` : "")
             }
             aria-label={t.sidechatTab}
-            onClick={() => setTab("sidechat")}
+            onClick={() => selectTab("sidechat")}
           >
             <MessagesSquare size={15} />
             {sidechatRunning || sidechatWatching ? (
@@ -444,7 +477,7 @@ export function Inspector({
             }
             aria-label={t.changes}
             onClick={() => {
-              setTab("changes");
+              selectTab("changes");
               void loadChanges();
             }}
           >
@@ -460,7 +493,7 @@ export function Inspector({
             aria-pressed={tab === "preview"}
             title={t.previewTab}
             aria-label={t.previewTab}
-            onClick={() => setTab("preview")}
+            onClick={() => selectTab("preview")}
           >
             <Eye size={15} />
           </button>
@@ -474,7 +507,7 @@ export function Inspector({
               (visibleArtifacts.length ? ` (${visibleArtifacts.length})` : "")
             }
             aria-label={t.artifacts}
-            onClick={() => setTab("artifacts")}
+            onClick={() => selectTab("artifacts")}
           >
             <Layers size={15} />
             {visibleArtifacts.length > 0 && (
@@ -488,7 +521,7 @@ export function Inspector({
             aria-pressed={tab === "mcp"}
             title={t.mcp}
             aria-label={t.mcp}
-            onClick={() => setTab("mcp")}
+            onClick={() => selectTab("mcp")}
           >
             <Plug size={15} />
           </button>

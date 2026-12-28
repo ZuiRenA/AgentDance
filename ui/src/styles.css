@@ -196,11 +196,12 @@ svg {
 }
 .studio {
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width, 260px) minmax(0, 1fr);
   min-height: 0;
 }
 .studio.with-inspector {
-  grid-template-columns: 260px minmax(0, 1fr) var(--inspector-width, 420px);
+  grid-template-columns:
+    var(--sidebar-width, 260px) minmax(0, 1fr) var(--inspector-width, 420px);
 }
 
 .sidebar,
@@ -1643,7 +1644,7 @@ pre {
 @media (max-width: 850px) {
   .studio,
   .studio.with-inspector {
-    grid-template-columns: 185px minmax(0, 1fr);
+    grid-template-columns: min(var(--sidebar-width, 185px), 185px) minmax(0, 1fr);
   }
   .preset-grid {
     grid-template-columns: 1fr;
@@ -6364,4 +6365,246 @@ article.turn-jump-flash {
   .composer-wrap {
     padding: 8px 14px 10px;
   }
+}
+
+/* ==========================================================================
+   Resizable Left Sidebar & Compact SVG Summary Icon Rail
+   ========================================================================== */
+.sidebar {
+  position: relative;
+}
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -3px;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 8;
+}
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background 140ms ease;
+}
+.sidebar-resizer:hover::after,
+body.resizing-sidebar .sidebar-resizer::after {
+  background: var(--accent);
+}
+body.resizing-sidebar {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.sidebar.compact {
+  padding: 12px 8px 10px;
+  align-items: center;
+}
+.sidebar.compact .project-switcher {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  margin-bottom: 6px;
+}
+.sidebar.compact .project-trigger {
+  width: 42px;
+  height: 40px;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+  position: relative;
+  border-radius: 11px;
+}
+.sidebar.compact .project-trigger > span:not(.project-running-badge),
+.sidebar.compact .project-trigger > svg:last-child {
+  display: none;
+}
+.sidebar.compact .project-trigger .project-running-badge {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  font-size: 9px;
+  line-height: 15px;
+}
+.sidebar.compact .project-popover {
+  width: 256px;
+  left: 0;
+  right: auto;
+  z-index: 60;
+}
+
+.sidebar.compact .session-section {
+  width: 100%;
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  scrollbar-width: none;
+}
+.sidebar.compact .session-section::-webkit-scrollbar {
+  display: none;
+}
+.sidebar.compact .session-heading {
+  width: 100%;
+  justify-content: center;
+  padding: 0 0 4px;
+}
+.sidebar.compact .session-heading-icon,
+.sidebar.compact .session-heading-actions .new-session-icon:first-child {
+  display: none;
+}
+.sidebar.compact .session-heading-actions .new-session-icon {
+  width: 38px;
+  height: 32px;
+  min-height: 32px;
+  border-radius: 10px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+.sidebar.compact .session-heading-actions .new-session-icon:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  color: var(--accent);
+}
+.sidebar.compact .session-section > p.muted {
+  display: none;
+}
+
+.session-row.compact {
+  width: 100%;
+  min-height: 44px;
+  justify-content: center;
+  border-radius: 12px;
+  background: transparent;
+}
+.session-row.compact:hover,
+.session-row.compact.active {
+  background: transparent;
+}
+.session-row.compact.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.session-select-compact {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 12px;
+}
+.session-glyph-svg {
+  display: block;
+  overflow: visible;
+  transition: transform 140ms ease, filter 140ms ease;
+}
+.session-select-compact:hover .session-glyph-svg {
+  transform: translateY(-1px) scale(1.04);
+}
+.session-select-compact:active .session-glyph-svg {
+  transform: scale(0.97);
+}
+.session-glyph-svg.tone-indigo {
+  --glyph-color: #6366f1;
+}
+.session-glyph-svg.tone-blue {
+  --glyph-color: #3b82f6;
+}
+.session-glyph-svg.tone-emerald {
+  --glyph-color: #10b981;
+}
+.session-glyph-svg.tone-amber {
+  --glyph-color: #f59e0b;
+}
+.session-glyph-svg.tone-rose {
+  --glyph-color: #f43f5e;
+}
+.session-glyph-svg.tone-violet {
+  --glyph-color: #8b5cf6;
+}
+.session-glyph-svg.tone-cyan {
+  --glyph-color: #06b6d4;
+}
+.session-glyph-svg.tone-teal {
+  --glyph-color: #14b8a6;
+}
+.session-glyph-bg {
+  fill: color-mix(in srgb, var(--glyph-color) 13%, var(--card));
+  stroke: color-mix(in srgb, var(--glyph-color) 32%, var(--line));
+  stroke-width: 1.1;
+  transition: fill 140ms ease, stroke 140ms ease;
+}
+.session-glyph-inner {
+  fill: none;
+  stroke: color-mix(in srgb, #ffffff 12%, transparent);
+  stroke-width: 0.75;
+}
+.session-glyph-text {
+  fill: color-mix(in srgb, var(--glyph-color) 72%, var(--text));
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Inter", sans-serif;
+  user-select: none;
+}
+.session-select-compact:hover .session-glyph-bg {
+  fill: color-mix(in srgb, var(--glyph-color) 20%, var(--card));
+  stroke: color-mix(in srgb, var(--glyph-color) 52%, var(--line));
+}
+.session-glyph-svg.active .session-glyph-bg {
+  fill: color-mix(in srgb, var(--glyph-color) 24%, var(--selection));
+  stroke: var(--accent);
+  stroke-width: 1.7;
+}
+.session-glyph-svg.active .session-glyph-text {
+  fill: var(--text);
+}
+.session-glyph-running-dot {
+  fill: var(--codex);
+  stroke: var(--sidebar);
+  stroke-width: 1.8;
+  animation: pulse 1.6s ease-in-out infinite;
+}
+.session-glyph-sidechat-dot {
+  fill: var(--accent);
+  stroke: var(--sidebar);
+  stroke-width: 1.6;
+}
+
+.sidebar.compact .providers {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 0 8px;
+}
+.sidebar.compact .providers .provider-row {
+  justify-content: center;
+  padding: 2px 0;
+  min-height: 28px;
+}
+.sidebar.compact .providers .agent-model {
+  display: none;
+}
+.sidebar.compact .sidebar-footer {
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding-top: 8px;
 }

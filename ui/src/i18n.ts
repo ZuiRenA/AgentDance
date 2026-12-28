@@ -259,6 +259,8 @@ const en = {
   diffDeletedFile: "Deleted file",
   diffBinaryFile: "Binary file changed",
   resizeInspector: "Drag to resize inspector (double-click to reset)",
+  resizeSidebar:
+    "Drag to resize sidebar (narrow for icon rail, double-click to reset)",
   attachFiles: "Attach files",
   removeAttachment: "Remove attachment",
   allAgents: "All enabled agents",
@@ -607,6 +609,7 @@ const zh: typeof en = {
   diffDeletedFile: "已删除文件",
   diffBinaryFile: "二进制文件改动",
   resizeInspector: "拖拽调整检查器宽度（双击重置）",
+  resizeSidebar: "拖拽调整会话栏宽度（拖窄切换图标模式，双击重置）",
   attachFiles: "附加文件",
   removeAttachment: "移除附件",
   allAgents: "所有已启用的智能体",
