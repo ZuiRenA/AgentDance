@@ -259,10 +259,14 @@ export const SidechatPanel = memo(function SidechatPanel({
   }, [bootstrap?.config.lead_provider, enabledProviders]);
 
   useEffect(() => {
-    if (selectedProvider && !enabledProviders.includes(selectedProvider)) {
+    if (
+      bootstrap &&
+      selectedProvider &&
+      !enabledProviders.includes(selectedProvider)
+    ) {
       onSelectProvider(null);
     }
-  }, [selectedProvider, enabledProviders, onSelectProvider]);
+  }, [bootstrap, selectedProvider, enabledProviders, onSelectProvider]);
 
   useEffect(() => {
     if (!running) return;

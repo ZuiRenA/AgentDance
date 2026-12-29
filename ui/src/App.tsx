@@ -92,9 +92,13 @@ import {
   SIDEBAR_COMPACT_WIDTH,
   SIDEBAR_DEFAULT_WIDTH,
   SIDEBAR_WIDTH_STORAGE_KEY,
+  SIDECHAT_LAST_PROVIDER_STORAGE_KEY,
   clampSidebarWidth,
+  extractLastSidechatAgentProvider,
   isCompactSidebarWidth,
+  loadSavedSidechatProvider,
   loadSavedSidebarWidth,
+  resolveSidechatProvider,
   sessionSummaryGlyph,
   sessionSummaryTone,
 } from "./sidebarUtils";
@@ -3388,9 +3392,28 @@ function Studio({
   >({});
   const sidechatWatchingRef = useRef<Record<string, boolean>>({});
   sidechatWatchingRef.current = sidechatWatching;
-  const [sidechatProviderBySession, setSidechatProviderBySession] = useState<
-    Record<string, Provider | null>
-  >({});
+  const [lastSidechatProvider, setLastSidechatProvider] =
+    useState<Provider | null>(() => {
+      try {
+        return loadSavedSidechatProvider(
+          localStorage.getItem(SIDECHAT_LAST_PROVIDER_STORAGE_KEY),
+        );
+      } catch {
+        return null;
+      }
+    });
+  const rememberSidechatProvider = useCallback((provider: Provider | null) => {
+    setLastSidechatProvider(provider);
+    try {
+      if (provider) {
+        localStorage.setItem(SIDECHAT_LAST_PROVIDER_STORAGE_KEY, provider);
+      } else {
+        localStorage.removeItem(SIDECHAT_LAST_PROVIDER_STORAGE_KEY);
+      }
+    } catch {
+      /* ignore */
+    }
+  }, []);
   const sidechatWatchLastRef = useRef<
     Record<
       string,
@@ -4718,6 +4741,16 @@ function Studio({
   const enabledProviders = providerKinds.filter(
     (p) => bootstrap?.config.providers[p]?.enabled === true,
   );
+  const effectiveLeadProvider =
+    enabledProviders.find((p) => p === bootstrap?.config.lead_provider) ??
+    enabledProviders[0] ??
+    null;
+  const activeSidechatProvider = resolveSidechatProvider({
+    lastUsedProvider: lastSidechatProvider,
+    sessionMessages: active?.sidechat_messages,
+    enabledProviders,
+    effectiveLead: effectiveLeadProvider,
+  });
   const mentionToken =
     caret === null || dismissedMention
       ? null
@@ -5172,6 +5205,9 @@ function Studio({
             : s,
         ),
       );
+      if (provider) {
+        rememberSidechatProvider(provider);
+      }
       try {
         const updated = await api.postSidechatMessage(
           sessionId,
@@ -5180,6 +5216,12 @@ function Studio({
           includeMainContext,
         );
         mergeSidechatSession(updated);
+        const repliedBy = extractLastSidechatAgentProvider(
+          updated.sidechat_messages ?? [],
+        );
+        if (repliedBy) {
+          rememberSidechatProvider(repliedBy);
+        }
       } catch (err) {
         const fresh = await api.getSession(sessionId).catch(() => null);
         if (fresh) {
@@ -5201,7 +5243,7 @@ function Studio({
         sidechatRunningRef.current = nextRef;
       }
     },
-    [mergeSidechatSession],
+    [mergeSidechatSession, rememberSidechatProvider],
   );
 
   const cancelSidechat = useCallback((sessionId: string) => {
@@ -5271,6 +5313,9 @@ function Studio({
         ...sidechatWatchingRef.current,
         [sessionId]: true,
       };
+      if (provider) {
+        rememberSidechatProvider(provider);
+      }
       try {
         const updated = await api.summarizeSidechatWatch(
           sessionId,
@@ -5279,6 +5324,12 @@ function Studio({
         );
         if (updated) {
           mergeSidechatSession(updated);
+          const summarizedBy = extractLastSidechatAgentProvider(
+            updated.sidechat_messages ?? [],
+          );
+          if (summarizedBy) {
+            rememberSidechatProvider(summarizedBy);
+          }
         }
       } catch {
         // Silent ignore for cancelled or transient background live digests.
@@ -5293,7 +5344,7 @@ function Studio({
         sidechatWatchingRef.current = nextRef;
       }
     },
-    [mergeSidechatSession],
+    [mergeSidechatSession, rememberSidechatProvider],
   );
 
   const activeMainMsgCount = useMemo(
@@ -5341,7 +5392,7 @@ function Studio({
     if (sidechatWatchTimerRef.current !== null) {
       window.clearTimeout(sidechatWatchTimerRef.current);
     }
-    const provider = sidechatProviderBySession[sessionId] ?? null;
+    const provider = activeSidechatProvider;
     sidechatWatchTimerRef.current = window.setTimeout(() => {
       sidechatWatchTimerRef.current = null;
       const liveSnapshot = (activeStreamsRef.current ?? []).map((s) => ({
@@ -5374,7 +5425,7 @@ function Studio({
     sidechatWatchEnabled,
     sidechatRunning,
     sidechatWatching,
-    sidechatProviderBySession,
+    activeSidechatProvider,
     runSidechatWatchDigest,
   ]);
 
@@ -7403,9 +7454,7 @@ function Studio({
               active && sidechatWatchEnabled[active.id],
             )}
             sidechatWatching={Boolean(active && sidechatWatching[active.id])}
-            sidechatProvider={
-              active ? (sidechatProviderBySession[active.id] ?? null) : null
-            }
+            sidechatProvider={active ? activeSidechatProvider : null}
             sidechatError={active ? (sidechatErrors[active.id] ?? "") : ""}
             sidechatRequest={sidechatRequest}
             workspacePath={active?.workspace_path ?? project?.path}
@@ -7413,11 +7462,7 @@ function Studio({
             bootstrap={bootstrap}
             previewRequest={previewRequest}
             onSelectSidechatProvider={(provider) => {
-              if (!active) return;
-              setSidechatProviderBySession((current) => ({
-                ...current,
-                [active.id]: provider,
-              }));
+              rememberSidechatProvider(provider);
             }}
             onToggleSidechatWatch={() => {
               if (active) toggleSidechatWatch(active.id);

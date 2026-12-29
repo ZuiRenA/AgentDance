@@ -4,6 +4,69 @@ export const SIDEBAR_COMPACT_SNAP_THRESHOLD = 132;
 export const SIDEBAR_MIN_EXPANDED_WIDTH = 172;
 export const SIDEBAR_MAX_WIDTH = 440;
 export const SIDEBAR_WIDTH_STORAGE_KEY = "agentdance:sidebar-width";
+export const SIDECHAT_LAST_PROVIDER_STORAGE_KEY =
+  "agentdance:sidechat-last-provider";
+
+export type SidechatProvider = "gemini" | "codex" | "claude";
+
+const VALID_SIDECHAT_PROVIDERS: readonly SidechatProvider[] = [
+  "gemini",
+  "codex",
+  "claude",
+];
+
+export function loadSavedSidechatProvider(
+  raw: string | null,
+): SidechatProvider | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  return (VALID_SIDECHAT_PROVIDERS as readonly string[]).includes(trimmed)
+    ? (trimmed as SidechatProvider)
+    : null;
+}
+
+export function extractLastSidechatAgentProvider(
+  messages: ReadonlyArray<{
+    author: "user" | "system" | { agent: SidechatProvider };
+  }>,
+): SidechatProvider | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const author = messages[i]?.author;
+    if (author && typeof author === "object" && "agent" in author) {
+      if (
+        (VALID_SIDECHAT_PROVIDERS as readonly string[]).includes(author.agent)
+      ) {
+        return author.agent;
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveSidechatProvider(input: {
+  lastUsedProvider: SidechatProvider | null;
+  sessionMessages?: ReadonlyArray<{
+    author: "user" | "system" | { agent: SidechatProvider };
+  }>;
+  enabledProviders: readonly SidechatProvider[];
+  effectiveLead: SidechatProvider | null;
+}): SidechatProvider | null {
+  const { lastUsedProvider, sessionMessages, enabledProviders, effectiveLead } =
+    input;
+  if (lastUsedProvider && enabledProviders.includes(lastUsedProvider)) {
+    return lastUsedProvider;
+  }
+  if (sessionMessages?.length) {
+    const fromHistory = extractLastSidechatAgentProvider(sessionMessages);
+    if (fromHistory && enabledProviders.includes(fromHistory)) {
+      return fromHistory;
+    }
+  }
+  if (effectiveLead && enabledProviders.includes(effectiveLead)) {
+    return effectiveLead;
+  }
+  return enabledProviders[0] ?? null;
+}
 
 export type InspectorTab =
   | "sidechat"

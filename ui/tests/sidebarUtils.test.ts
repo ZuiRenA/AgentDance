@@ -8,9 +8,12 @@ import {
   SIDEBAR_MIN_EXPANDED_WIDTH,
   clampSidebarWidth,
   defaultInspectorTab,
+  extractLastSidechatAgentProvider,
   hasSidechatActivity,
   isCompactSidebarWidth,
+  loadSavedSidechatProvider,
   loadSavedSidebarWidth,
+  resolveSidechatProvider,
   sessionSummaryGlyph,
   sessionSummaryTone,
 } from "../src/sidebarUtils.ts";
@@ -88,4 +91,84 @@ test("sessionSummaryTone is deterministic across identical seeds", () => {
   const toneA = sessionSummaryTone("session-abc-123");
   const toneB = sessionSummaryTone("session-abc-123");
   assert.equal(toneA, toneB);
+});
+
+test("sidechat provider persistence remembers last model across session switches for manual replies and live watch", () => {
+  // Parsing saved localStorage values handles valid providers and rejects invalid/empty values.
+  assert.equal(loadSavedSidechatProvider("gemini"), "gemini");
+  assert.equal(loadSavedSidechatProvider(" codex "), "codex");
+  assert.equal(loadSavedSidechatProvider("claude"), "claude");
+  assert.equal(loadSavedSidechatProvider("unknown"), null);
+  assert.equal(loadSavedSidechatProvider(""), null);
+  assert.equal(loadSavedSidechatProvider(null), null);
+
+  // Switching to a fresh session (no sidechat messages yet) keeps the last used Sidechat model
+  // instead of reverting to the global default lead provider.
+  assert.equal(
+    resolveSidechatProvider({
+      lastUsedProvider: "gemini",
+      sessionMessages: [],
+      enabledProviders: ["gemini", "codex", "claude"],
+      effectiveLead: "codex",
+    }),
+    "gemini",
+  );
+
+  // Switching to another session that previously used a different provider still honors
+  // the most recently used Sidechat model as long as it is enabled.
+  assert.equal(
+    resolveSidechatProvider({
+      lastUsedProvider: "claude",
+      sessionMessages: [{ author: { agent: "codex" } }],
+      enabledProviders: ["gemini", "codex", "claude"],
+      effectiveLead: "codex",
+    }),
+    "claude",
+  );
+
+  // If the remembered provider is later disabled in Settings, fall back cleanly to the
+  // session's last enabled Sidechat agent, then effectiveLead, then first enabled provider.
+  assert.equal(
+    resolveSidechatProvider({
+      lastUsedProvider: "claude",
+      sessionMessages: [{ author: "user" }, { author: { agent: "gemini" } }],
+      enabledProviders: ["gemini", "codex"],
+      effectiveLead: "codex",
+    }),
+    "gemini",
+  );
+  assert.equal(
+    resolveSidechatProvider({
+      lastUsedProvider: "claude",
+      sessionMessages: [],
+      enabledProviders: ["gemini", "codex"],
+      effectiveLead: "codex",
+    }),
+    "codex",
+  );
+  assert.equal(
+    resolveSidechatProvider({
+      lastUsedProvider: null,
+      sessionMessages: [],
+      enabledProviders: [],
+      effectiveLead: null,
+    }),
+    null,
+  );
+
+  // Extracting the last Sidechat agent works for both manual replies and LiveSummary digests
+  // while ignoring trailing user/system entries.
+  assert.equal(
+    extractLastSidechatAgentProvider([
+      { author: "user" },
+      { author: { agent: "codex" } },
+      { author: { agent: "gemini" } },
+      { author: "user" },
+    ]),
+    "gemini",
+  );
+  assert.equal(
+    extractLastSidechatAgentProvider([{ author: "user" }, { author: "system" }]),
+    null,
+  );
 });
