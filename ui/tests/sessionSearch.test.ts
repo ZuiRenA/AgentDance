@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Session } from "../src/types.ts";
 import {
   extractBestSnippet,
@@ -144,5 +147,28 @@ test("extractBestSnippet and splitHighlightSegments produce clean highlighted ra
   assert.deepEqual(
     segs.filter((s) => s.hit).map((s) => s.text),
     ["V5", "智能任务中心"],
+  );
+});
+
+test("modal-backdrop defines fixed full-viewport overlay so command palette floats from top instead of document bottom", () => {
+  const stylesPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../src/styles.css",
+  );
+  const css = fs.readFileSync(stylesPath, "utf8");
+  const backdropBlock = css.match(/\.modal-backdrop\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(
+    backdropBlock.includes("position: fixed"),
+    "expected .modal-backdrop to use position: fixed",
+  );
+  assert.ok(
+    backdropBlock.includes("inset: 0"),
+    "expected .modal-backdrop to cover full viewport with inset: 0",
+  );
+  const ragBackdropBlock =
+    css.match(/\.rag-search-backdrop\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.ok(
+    ragBackdropBlock.includes("align-items: flex-start"),
+    "expected .rag-search-backdrop to anchor command palette near top center",
   );
 });

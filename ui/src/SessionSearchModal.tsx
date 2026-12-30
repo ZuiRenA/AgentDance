@@ -299,12 +299,6 @@ export const SessionSearchModal = memo(function SessionSearchModal({
 
   function renderLocalHit(hit: RankedSessionHit, index: number) {
     const isActive = index === selectedIndex;
-    const relevanceLabel =
-      hit.relevance === "high"
-        ? t.searchRelevanceHigh
-        : hit.relevance === "medium"
-          ? t.searchRelevanceMedium
-          : null;
     return (
       <button
         key={hit.session.id}
@@ -324,19 +318,15 @@ export const SessionSearchModal = memo(function SessionSearchModal({
               terms={hit.highlightTerms}
             />
           </strong>
-          <span className="rag-hit-badges">
-            {relevanceLabel && (
-              <span className={"rag-rel-badge " + hit.relevance}>
-                {relevanceLabel}
-              </span>
-            )}
-            <span className="rag-source-badge">
-              {sourceLabel(t, hit.matchedSource)}
-            </span>
-            {hit.isCrossProject && (
-              <span className="rag-project-badge">
+          <span className="rag-hit-meta">
+            {hit.isCrossProject ? (
+              <span className="rag-project-tag">
                 <FolderOpen size={10} />
                 <span>{hit.projectName}</span>
+              </span>
+            ) : (
+              <span className="rag-source-tag">
+                {sourceLabel(t, hit.matchedSource)}
               </span>
             )}
           </span>
@@ -421,7 +411,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
           {query && (
             <button
               type="button"
-              className="icon-button"
+              className="icon-button rag-clear-btn"
               title={t.cancelDelete}
               aria-label={t.cancelDelete}
               onClick={() => {
@@ -440,7 +430,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
               className="rag-ai-btn stop"
               onClick={cancelRagSearch}
             >
-              <Square size={11} />
+              <Square size={10} />
               <span>{t.stop}</span>
             </button>
           ) : (
@@ -454,58 +444,6 @@ export const SessionSearchModal = memo(function SessionSearchModal({
               <Sparkles size={13} />
               <span>{t.ragSearchAiButton}</span>
             </button>
-          )}
-        </div>
-
-        <div className="rag-search-toolbar">
-          <div className="rag-scope-group">
-            {activeWorkspacePath && (
-              <>
-                <button
-                  type="button"
-                  className={
-                    "rag-scope-pill" + (includeCrossProject ? " active" : "")
-                  }
-                  onClick={() => setIncludeCrossProject(true)}
-                >
-                  {t.allProjects}
-                </button>
-                <button
-                  type="button"
-                  className={
-                    "rag-scope-pill" + (!includeCrossProject ? " active" : "")
-                  }
-                  onClick={() => setIncludeCrossProject(false)}
-                >
-                  {t.ragScopeCurrentProject}
-                </button>
-              </>
-            )}
-            <span className="rag-shortcut-hint">{t.ragShortcutHint}</span>
-          </div>
-          {enabledProviders.length > 0 && (
-            <div
-              className="rag-provider-pills"
-              role="group"
-              aria-label={t.providers}
-            >
-              {enabledProviders.map((prov) => (
-                <button
-                  key={prov}
-                  type="button"
-                  className={
-                    "rag-prov-pill" +
-                    (effectiveProvider === prov ? " active" : "")
-                  }
-                  title={names[prov]}
-                  aria-label={names[prov]}
-                  aria-pressed={effectiveProvider === prov}
-                  onClick={() => setSelectedProvider(prov)}
-                >
-                  <ProviderIcon provider={prov} size={12} />
-                </button>
-              ))}
-            </div>
           )}
         </div>
 
@@ -534,7 +472,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
             <section className="rag-ai-section">
               <div className="rag-section-header">
                 <span className="rag-section-title ai">
-                  <Sparkles size={12} />
+                  <Sparkles size={11} />
                   <span>{t.ragAiResultsHeader}</span>
                 </span>
                 <span className="rag-section-meta">
@@ -561,7 +499,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
                     const relLabel =
                       entry.match.relevance === "high"
                         ? t.searchRelevanceHigh
-                        : t.searchRelevanceMedium;
+                        : null;
                     return (
                       <button
                         key={entry.session.id}
@@ -583,15 +521,13 @@ export const SessionSearchModal = memo(function SessionSearchModal({
                           <strong className="rag-hit-title">
                             {entry.session.title}
                           </strong>
-                          <span className="rag-hit-badges">
-                            <span
-                              className={
-                                "rag-rel-badge " + entry.match.relevance
-                              }
-                            >
-                              {relLabel}
-                            </span>
-                            <span className="rag-project-badge">
+                          <span className="rag-hit-meta">
+                            {relLabel && (
+                              <span className="rag-rel-dot" title={relLabel}>
+                                {relLabel}
+                              </span>
+                            )}
+                            <span className="rag-project-tag">
                               <FolderOpen size={10} />
                               <span>{entry.projectName}</span>
                             </span>
@@ -669,7 +605,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
                       ragQueryUsed !== query.trim() && (
                         <button
                           type="button"
-                          className="secondary rag-empty-ai-btn"
+                          className="rag-ai-btn"
                           onClick={() => void runRagSearch(query)}
                         >
                           <Sparkles size={13} />
@@ -728,8 +664,8 @@ export const SessionSearchModal = memo(function SessionSearchModal({
                         <strong className="rag-hit-title">
                           {session.title}
                         </strong>
-                        <span className="rag-hit-badges">
-                          <span className="rag-project-badge">
+                        <span className="rag-hit-meta">
+                          <span className="rag-project-tag">
                             <FolderOpen size={10} />
                             <span>{projectName}</span>
                           </span>
@@ -742,6 +678,54 @@ export const SessionSearchModal = memo(function SessionSearchModal({
             </section>
           )}
         </div>
+
+        <footer className="rag-search-footer">
+          <div className="rag-footer-left">
+            {activeWorkspacePath && (
+              <div className="rag-scope-seg" role="group">
+                <button
+                  type="button"
+                  className={includeCrossProject ? "active" : ""}
+                  onClick={() => setIncludeCrossProject(true)}
+                >
+                  {t.allProjects}
+                </button>
+                <button
+                  type="button"
+                  className={!includeCrossProject ? "active" : ""}
+                  onClick={() => setIncludeCrossProject(false)}
+                >
+                  {t.ragScopeCurrentProject}
+                </button>
+              </div>
+            )}
+            <span className="rag-shortcut-hint">{t.ragShortcutHint}</span>
+          </div>
+          {enabledProviders.length > 0 && (
+            <div
+              className="rag-provider-pills"
+              role="group"
+              aria-label={t.providers}
+            >
+              {enabledProviders.map((prov) => (
+                <button
+                  key={prov}
+                  type="button"
+                  className={
+                    "rag-prov-pill" +
+                    (effectiveProvider === prov ? " active" : "")
+                  }
+                  title={names[prov]}
+                  aria-label={names[prov]}
+                  aria-pressed={effectiveProvider === prov}
+                  onClick={() => setSelectedProvider(prov)}
+                >
+                  <ProviderIcon provider={prov} size={12} />
+                </button>
+              ))}
+            </div>
+          )}
+        </footer>
       </div>
     </div>
   );
