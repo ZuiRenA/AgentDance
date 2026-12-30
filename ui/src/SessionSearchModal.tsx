@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
+  Clock,
   FolderOpen,
   Loader2,
   MessageSquare,
@@ -14,7 +15,12 @@ import { formatDuration } from "./duration";
 import { useTranslations } from "./i18n";
 import { names, ProviderIcon, ProviderMark } from "./ProviderMark";
 import {
+  RAG_SEARCH_MEMORY_STORAGE_KEY,
+  loadSavedSearchMemory,
+  pushRecentSearchQuery,
   rankSessionsByRelevance,
+  resolveInitialSearchState,
+  serializeSearchMemory,
   splitHighlightSegments,
   type RankedSessionHit,
   type SearchHitSource,
@@ -95,8 +101,20 @@ export const SessionSearchModal = memo(function SessionSearchModal({
   onClose: () => void;
 }) {
   const t = useTranslations();
+  const readMemory = useCallback(() => {
+    try {
+      return loadSavedSearchMemory(
+        localStorage.getItem(RAG_SEARCH_MEMORY_STORAGE_KEY),
+      );
+    } catch {
+      return loadSavedSearchMemory(null);
+    }
+  }, []);
+
   const [query, setQuery] = useState(initialQuery);
-  const [includeCrossProject, setIncludeCrossProject] = useState(true);
+  const [includeCrossProject, setIncludeCrossProject] = useState(
+    () => readMemory().includeCrossProject,
+  );
   const [selectedProvider, setSelectedProvider] = useState<Provider | null>(
     defaultProvider,
   );
@@ -106,9 +124,52 @@ export const SessionSearchModal = memo(function SessionSearchModal({
     null,
   );
   const [ragQueryUsed, setRagQueryUsed] = useState("");
+  const [recentQueries, setRecentQueries] = useState<string[]>(
+    () => readMemory().recentQueries,
+  );
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const runSeqRef = useRef(0);
+  const hydratedRef = useRef(false);
+
+  const persistMemory = useCallback(
+    (next: {
+      query: string;
+      includeCrossProject: boolean;
+      ragQueryUsed: string;
+      ragResult: SessionRagSearchResult | null;
+      recentQueries: string[];
+    }) => {
+      try {
+        localStorage.setItem(
+          RAG_SEARCH_MEMORY_STORAGE_KEY,
+          serializeSearchMemory(next),
+        );
+      } catch {
+        /* ignore storage quota errors */
+      }
+    },
+    [],
+  );
+
+  const rememberCurrentQuery = useCallback(
+    (value: string) => {
+      const cleaned = value.trim();
+      if (!cleaned) return;
+      setRecentQueries((prev) => {
+        const nextRecent = pushRecentSearchQuery(prev, cleaned);
+        persistMemory({
+          query: value,
+          includeCrossProject,
+          ragQueryUsed,
+          ragResult,
+          recentQueries: nextRecent,
+        });
+        return nextRecent;
+      });
+    },
+    [includeCrossProject, persistMemory, ragQueryUsed, ragResult],
+  );
 
   const sessionsById = useMemo(() => {
     const map = new Map<string, Session>();
@@ -134,6 +195,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
       setRagLoading(true);
       setRagError("");
       setRagQueryUsed(cleaned);
+      rememberCurrentQuery(cleaned);
       try {
         const result = await api.searchSessionsRag(
           cleaned,
@@ -155,7 +217,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
         }
       }
     },
-    [activeWorkspacePath, effectiveProvider],
+    [activeWorkspacePath, effectiveProvider, rememberCurrentQuery],
   );
 
   const cancelRagSearch = useCallback(() => {
@@ -167,19 +229,31 @@ export const SessionSearchModal = memo(function SessionSearchModal({
   }, []);
 
   useEffect(() => {
-    if (!open) return;
-    setQuery(initialQuery);
-    setRagResult(null);
+    if (!open) {
+      hydratedRef.current = false;
+      return;
+    }
+    const saved = readMemory();
+    const initial = resolveInitialSearchState({
+      initialQuery,
+      autoRunRag,
+      saved,
+    });
+    setQuery(initial.query);
+    setIncludeCrossProject(saved.includeCrossProject);
+    setRagResult(initial.ragResult);
+    setRagQueryUsed(initial.ragQueryUsed);
+    setRecentQueries(saved.recentQueries);
     setRagError("");
-    setRagQueryUsed("");
     setSelectedIndex(0);
     setSelectedProvider(defaultProvider);
+    hydratedRef.current = true;
     requestAnimationFrame(() => {
       inputRef.current?.focus();
       inputRef.current?.select();
     });
-    if (autoRunRag && initialQuery.trim()) {
-      void runRagSearch(initialQuery, defaultProvider);
+    if (initial.shouldAutoRun && initial.query.trim()) {
+      void runRagSearch(initial.query, defaultProvider);
     }
     return () => {
       runSeqRef.current++;
@@ -187,6 +261,25 @@ export const SessionSearchModal = memo(function SessionSearchModal({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialQuery, autoRunRag]);
+
+  useEffect(() => {
+    if (!open || !hydratedRef.current) return;
+    persistMemory({
+      query,
+      includeCrossProject,
+      ragQueryUsed,
+      ragResult,
+      recentQueries,
+    });
+  }, [
+    open,
+    query,
+    includeCrossProject,
+    ragQueryUsed,
+    ragResult,
+    recentQueries,
+    persistMemory,
+  ]);
 
   const localBuckets = useMemo(() => {
     if (!open || !query.trim()) {
@@ -306,6 +399,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
         className={"rag-hit-row" + (isActive ? " selected" : "")}
         onMouseEnter={() => setSelectedIndex(index)}
         onClick={() => {
+          rememberCurrentQuery(query);
           onSelectResult(hit.session.id, hit.messageId);
           onClose();
         }}
@@ -385,6 +479,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
             const target = navigableItems[selectedIndex];
             if (target) {
               event.preventDefault();
+              rememberCurrentQuery(query);
               onSelectResult(target.sessionId, target.messageId);
               onClose();
             } else if (query.trim() && !ragLoading) {
@@ -417,6 +512,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
               onClick={() => {
                 setQuery("");
                 setRagResult(null);
+                setRagQueryUsed("");
                 setRagError("");
                 inputRef.current?.focus();
               }}
@@ -509,6 +605,7 @@ export const SessionSearchModal = memo(function SessionSearchModal({
                         }
                         onMouseEnter={() => setSelectedIndex(idx)}
                         onClick={() => {
+                          rememberCurrentQuery(query);
                           onSelectResult(
                             entry.session.id,
                             entry.match.message_id ?? null,
@@ -634,48 +731,76 @@ export const SessionSearchModal = memo(function SessionSearchModal({
                 )}
             </>
           ) : (
-            <section className="rag-local-section">
-              <div className="rag-section-header">
-                <span className="rag-section-title">
-                  {t.ragRecentSessions}
-                </span>
-              </div>
-              <div className="rag-hit-list">
-                {recentSessions.map((session) => {
-                  const idx = navCursor++;
-                  const isActive = idx === selectedIndex;
-                  const projectName =
-                    workspaceNames.get(session.workspace_path) ??
-                    session.workspace_path.split("/").filter(Boolean).at(-1) ??
-                    t.allProjects;
-                  return (
-                    <button
-                      key={session.id}
-                      type="button"
-                      className={"rag-hit-row" + (isActive ? " selected" : "")}
-                      onMouseEnter={() => setSelectedIndex(idx)}
-                      onClick={() => {
-                        onSelectResult(session.id, null);
-                        onClose();
-                      }}
-                    >
-                      <div className="rag-hit-top">
-                        <MessageSquare size={14} className="rag-hit-icon" />
-                        <strong className="rag-hit-title">
-                          {session.title}
-                        </strong>
-                        <span className="rag-hit-meta">
-                          <span className="rag-project-tag">
-                            <FolderOpen size={10} />
-                            <span>{projectName}</span>
+            <>
+              {recentQueries.length > 0 && (
+                <section className="rag-local-section">
+                  <div className="rag-section-header">
+                    <span className="rag-section-title">
+                      <Clock size={11} />
+                      <span>{t.ragRecentQueries}</span>
+                    </span>
+                  </div>
+                  <div className="rag-recent-chips">
+                    {recentQueries.map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        className="rag-recent-chip"
+                        onClick={() => {
+                          setQuery(item);
+                          setSelectedIndex(0);
+                          inputRef.current?.focus();
+                        }}
+                      >
+                        <span>{item}</span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+              <section className="rag-local-section">
+                <div className="rag-section-header">
+                  <span className="rag-section-title">
+                    {t.ragRecentSessions}
+                  </span>
+                </div>
+                <div className="rag-hit-list">
+                  {recentSessions.map((session) => {
+                    const idx = navCursor++;
+                    const isActive = idx === selectedIndex;
+                    const projectName =
+                      workspaceNames.get(session.workspace_path) ??
+                      session.workspace_path.split("/").filter(Boolean).at(-1) ??
+                      t.allProjects;
+                    return (
+                      <button
+                        key={session.id}
+                        type="button"
+                        className={"rag-hit-row" + (isActive ? " selected" : "")}
+                        onMouseEnter={() => setSelectedIndex(idx)}
+                        onClick={() => {
+                          onSelectResult(session.id, null);
+                          onClose();
+                        }}
+                      >
+                        <div className="rag-hit-top">
+                          <MessageSquare size={14} className="rag-hit-icon" />
+                          <strong className="rag-hit-title">
+                            {session.title}
+                          </strong>
+                          <span className="rag-hit-meta">
+                            <span className="rag-project-tag">
+                              <FolderOpen size={10} />
+                              <span>{projectName}</span>
+                            </span>
                           </span>
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            </>
           )}
         </div>
 

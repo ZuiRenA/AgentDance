@@ -1,4 +1,126 @@
-import type { Session } from "./types";
+import type { Session, SessionRagSearchResult } from "./types";
+
+export const RAG_SEARCH_MEMORY_STORAGE_KEY = "agentdance:rag-search-memory";
+
+export interface SavedSearchMemory {
+  query: string;
+  includeCrossProject: boolean;
+  ragQueryUsed: string;
+  ragResult: SessionRagSearchResult | null;
+  recentQueries: string[];
+}
+
+export const EMPTY_SEARCH_MEMORY: SavedSearchMemory = {
+  query: "",
+  includeCrossProject: true,
+  ragQueryUsed: "",
+  ragResult: null,
+  recentQueries: [],
+};
+
+export function pushRecentSearchQuery(
+  recent: readonly string[],
+  query: string,
+  limit = 6,
+): string[] {
+  const cleaned = query.trim();
+  if (!cleaned) return [...recent];
+  const lower = cleaned.toLowerCase();
+  const deduped = recent.filter((item) => item.trim().toLowerCase() !== lower);
+  return [cleaned, ...deduped].slice(0, Math.max(1, limit));
+}
+
+export function loadSavedSearchMemory(raw: string | null): SavedSearchMemory {
+  if (!raw) return { ...EMPTY_SEARCH_MEMORY, recentQueries: [] };
+  try {
+    const parsed = JSON.parse(raw) as Partial<SavedSearchMemory> | null;
+    if (!parsed || typeof parsed !== "object") {
+      return { ...EMPTY_SEARCH_MEMORY, recentQueries: [] };
+    }
+    const query = typeof parsed.query === "string" ? parsed.query : "";
+    const includeCrossProject =
+      typeof parsed.includeCrossProject === "boolean"
+        ? parsed.includeCrossProject
+        : true;
+    const ragQueryUsed =
+      typeof parsed.ragQueryUsed === "string" ? parsed.ragQueryUsed : "";
+    const rawRag = parsed.ragResult;
+    const ragResult: SessionRagSearchResult | null =
+      rawRag &&
+      typeof rawRag === "object" &&
+      typeof rawRag.answer === "string" &&
+      Array.isArray(rawRag.matches) &&
+      typeof rawRag.provider === "string"
+        ? rawRag
+        : null;
+    const recentQueries = Array.isArray(parsed.recentQueries)
+      ? parsed.recentQueries
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .slice(0, 6)
+      : [];
+    return {
+      query,
+      includeCrossProject,
+      ragQueryUsed: ragResult ? ragQueryUsed : "",
+      ragResult,
+      recentQueries,
+    };
+  } catch {
+    return { ...EMPTY_SEARCH_MEMORY, recentQueries: [] };
+  }
+}
+
+export function serializeSearchMemory(memory: SavedSearchMemory): string {
+  return JSON.stringify({
+    query: memory.query,
+    includeCrossProject: memory.includeCrossProject,
+    ragQueryUsed: memory.ragResult ? memory.ragQueryUsed : "",
+    ragResult: memory.ragResult,
+    recentQueries: memory.recentQueries.slice(0, 6),
+  });
+}
+
+export function resolveInitialSearchState(input: {
+  initialQuery: string;
+  autoRunRag: boolean;
+  saved: SavedSearchMemory;
+}): {
+  query: string;
+  ragQueryUsed: string;
+  ragResult: SessionRagSearchResult | null;
+  shouldAutoRun: boolean;
+} {
+  const incoming = input.initialQuery.trim();
+  const savedQuery = input.saved.query.trim();
+  if (incoming) {
+    const sameAsCachedRag =
+      Boolean(input.saved.ragResult) &&
+      input.saved.ragQueryUsed.trim().toLowerCase() === incoming.toLowerCase();
+    return {
+      query: input.initialQuery,
+      ragQueryUsed: sameAsCachedRag ? input.saved.ragQueryUsed : "",
+      ragResult: sameAsCachedRag ? input.saved.ragResult : null,
+      shouldAutoRun: input.autoRunRag && !sameAsCachedRag,
+    };
+  }
+  if (savedQuery) {
+    const ragMatchesSaved =
+      Boolean(input.saved.ragResult) &&
+      input.saved.ragQueryUsed.trim().toLowerCase() === savedQuery.toLowerCase();
+    return {
+      query: input.saved.query,
+      ragQueryUsed: ragMatchesSaved ? input.saved.ragQueryUsed : "",
+      ragResult: ragMatchesSaved ? input.saved.ragResult : null,
+      shouldAutoRun: false,
+    };
+  }
+  return {
+    query: "",
+    ragQueryUsed: "",
+    ragResult: null,
+    shouldAutoRun: false,
+  };
+}
 
 export type SearchHitSource =
   | "title"

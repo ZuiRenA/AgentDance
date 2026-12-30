@@ -5933,25 +5933,18 @@ function Studio({
         <div className="titlebar-actions">
           <button
             type="button"
-            className="titlebar-rag-trigger"
+            className="icon-button"
             title={t.ragSearchTitle}
             aria-label={t.ragSearchTitle}
+            aria-pressed={ragModal.open}
             disabled={!bootstrap || settings}
             onClick={() =>
-              setRagModal({ open: true, query: sessionQuery, autoRun: false })
+              setRagModal((prev) =>
+                prev.open
+                  ? { ...prev, open: false }
+                  : { open: true, query: sessionQuery, autoRun: false },
+              )
             }
-          >
-            <Sparkles size={13} />
-            <kbd>⌘K</kbd>
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            title={t.findInSession}
-            aria-label={t.findInSession}
-            aria-pressed={chatFindOpen}
-            disabled={!active || settings}
-            onClick={() => (chatFindOpen ? closeChatFind() : openChatFind())}
           >
             <Search size={15} />
           </button>

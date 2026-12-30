@@ -87,6 +87,7 @@ const en = {
   ragLocalCurrentProject: "Current project matches",
   ragLocalMatches: "Instant relevance matches",
   ragCrossProjectMatches: "Related in other projects",
+  ragRecentQueries: "Recent searches",
   ragRecentSessions: "Recent sessions",
   ragTryAiFallback:
     "No exact hits — try AI Semantic RAG search across all sessions",
@@ -462,6 +463,7 @@ const zh: typeof en = {
   ragLocalCurrentProject: "当前项目相关会话",
   ragLocalMatches: "即时相关性匹配",
   ragCrossProjectMatches: "其他项目相关会话",
+  ragRecentQueries: "最近搜索",
   ragRecentSessions: "最近会话",
   ragTryAiFallback: "字面未命中，试试 ✨ AI 语义 RAG 跨项目找会话",
   ragUpgradeToAiHint: "记不清原词？点此用 ✨ AI 语义 RAG 跨项目深度关联 (⌘↵)",

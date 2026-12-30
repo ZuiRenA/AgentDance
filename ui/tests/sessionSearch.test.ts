@@ -6,7 +6,11 @@ import { fileURLToPath } from "node:url";
 import type { Session } from "../src/types.ts";
 import {
   extractBestSnippet,
+  loadSavedSearchMemory,
+  pushRecentSearchQuery,
   rankSessionsByRelevance,
+  resolveInitialSearchState,
+  serializeSearchMemory,
   splitHighlightSegments,
   tokenizeSearchQuery,
 } from "../src/sessionSearch.ts";
@@ -171,4 +175,77 @@ test("modal-backdrop defines fixed full-viewport overlay so command palette floa
     ragBackdropBlock.includes("align-items: flex-start"),
     "expected .rag-search-backdrop to anchor command palette near top center",
   );
+});
+
+test("search memory persists last query, AI RAG results, scope, and recent queries across reopen", () => {
+  const sampleRag = {
+    answer: "在智教耘 V5 会话中整理了智能任务中心缺失功能汇总。",
+    matches: [
+      {
+        session_id: "sess-1",
+        relevance: "high",
+        reason: "汇总了缺失能力",
+        matched_excerpt: "智能任务中心缺失功能",
+        message_id: "msg-1",
+      },
+    ],
+    provider: "gemini" as const,
+    scanned_sessions: 12,
+    latency_ms: 1450,
+  };
+
+  const recent = pushRecentSearchQuery(
+    pushRecentSearchQuery(["旧查询", "V5的智能任务中心"], "v5的智能任务中心"),
+    "Sidechat 实时总结",
+  );
+  assert.deepEqual(recent, ["Sidechat 实时总结", "v5的智能任务中心", "旧查询"]);
+
+  const raw = serializeSearchMemory({
+    query: "v5的智能任务中心缺失功能汇总",
+    includeCrossProject: false,
+    ragQueryUsed: "v5的智能任务中心缺失功能汇总",
+    ragResult: sampleRag,
+    recentQueries: recent,
+  });
+  const loaded = loadSavedSearchMemory(raw);
+  assert.equal(loaded.query, "v5的智能任务中心缺失功能汇总");
+  assert.equal(loaded.includeCrossProject, false);
+  assert.equal(loaded.ragResult?.matches.length, 1);
+  assert.deepEqual(loaded.recentQueries, recent);
+
+  // Reopening Cmd+K with empty initialQuery restores the exact last query and AI RAG result.
+  const reopened = resolveInitialSearchState({
+    initialQuery: "",
+    autoRunRag: false,
+    saved: loaded,
+  });
+  assert.equal(reopened.query, "v5的智能任务中心缺失功能汇总");
+  assert.equal(reopened.ragResult?.answer, sampleRag.answer);
+  assert.equal(reopened.shouldAutoRun, false);
+
+  // Opening with the same query from sidebar reuses cached AI RAG result without re-running.
+  const sameSidebar = resolveInitialSearchState({
+    initialQuery: "V5的智能任务中心缺失功能汇总",
+    autoRunRag: true,
+    saved: loaded,
+  });
+  assert.equal(sameSidebar.ragResult?.matches[0]?.session_id, "sess-1");
+  assert.equal(sameSidebar.shouldAutoRun, false);
+
+  // Opening with a brand new query clears stale AI result and allows autoRunRag.
+  const freshSidebar = resolveInitialSearchState({
+    initialQuery: "支付回调超时",
+    autoRunRag: true,
+    saved: loaded,
+  });
+  assert.equal(freshSidebar.query, "支付回调超时");
+  assert.equal(freshSidebar.ragResult, null);
+  assert.equal(freshSidebar.shouldAutoRun, true);
+
+  // Malformed JSON falls back safely to defaults.
+  const corrupt = loadSavedSearchMemory("{not valid json");
+  assert.equal(corrupt.query, "");
+  assert.equal(corrupt.includeCrossProject, true);
+  assert.equal(corrupt.ragResult, null);
+  assert.deepEqual(corrupt.recentQueries, []);
 });

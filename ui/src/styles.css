@@ -6624,34 +6624,6 @@ body.resizing-sidebar {
   -webkit-backdrop-filter: blur(8px);
 }
 
-.titlebar-rag-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  min-height: 26px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11px;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-.titlebar-rag-trigger:hover:not(:disabled) {
-  background: var(--raised);
-  border-color: var(--line);
-  color: var(--text);
-}
-.titlebar-rag-trigger svg {
-  color: var(--accent);
-}
-.titlebar-rag-trigger kbd {
-  font-size: 10px;
-  color: var(--dim);
-  opacity: 0.85;
-}
-
 .session-search-ai-btn {
   width: 22px;
   height: 22px;
@@ -7069,6 +7041,35 @@ body.resizing-sidebar {
 .rag-empty-note {
   padding: 6px 10px;
   font-size: 12px;
+}
+.rag-recent-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 10px 4px;
+}
+.rag-recent-chip {
+  max-width: 240px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--muted);
+  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+.rag-recent-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rag-recent-chip:hover {
+  background: var(--hover);
+  border-color: var(--line-strong);
+  color: var(--text);
 }
 
 .rag-search-footer {
