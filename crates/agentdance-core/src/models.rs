@@ -351,3 +351,23 @@ pub enum WorkflowEvent {
         error: String,
     },
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RagSessionMatch {
+    pub session_id: String,
+    pub relevance: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionRagSearchResult {
+    pub answer: String,
+    pub matches: Vec<RagSessionMatch>,
+    pub provider: ProviderKind,
+    pub scanned_sessions: usize,
+    pub latency_ms: u64,
+}

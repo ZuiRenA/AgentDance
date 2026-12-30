@@ -88,6 +88,12 @@ import {
 } from "./components";
 import { isPreviewablePath } from "./LivePreview";
 import type { SidechatStream } from "./SidechatPanel";
+import { SessionSearchModal } from "./SessionSearchModal";
+import {
+  rankSessionsByRelevance,
+  splitHighlightSegments,
+  type RankedSessionHit,
+} from "./sessionSearch";
 import {
   SIDEBAR_COMPACT_WIDTH,
   SIDEBAR_DEFAULT_WIDTH,
@@ -3317,6 +3323,15 @@ function Studio({
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   const [sessionQuery, setSessionQuery] = useState("");
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const [ragModal, setRagModal] = useState<{
+    open: boolean;
+    query: string;
+    autoRun: boolean;
+  }>({ open: false, query: "", autoRun: false });
+  const [pendingJump, setPendingJump] = useState<{
+    sessionId: string;
+    messageId: string;
+  } | null>(null);
   const [chatFindOpen, setChatFindOpen] = useState(false);
   const [chatFindQuery, setChatFindQuery] = useState("");
   const [chatFindIndex, setChatFindIndex] = useState(0);
@@ -3528,23 +3543,44 @@ function Studio({
   const project = config?.workspaces.find(
     (item) => item.id === config.active_workspace_id,
   );
+  const workspaceNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const w of config?.workspaces ?? []) {
+      map.set(w.path, w.name);
+    }
+    return map;
+  }, [config?.workspaces]);
+  const sortedAllSessions = useMemo(
+    () => [...sessions].sort(compareSessionsByActivity),
+    [sessions],
+  );
   const visibleSessions = useMemo(() => {
-    const scoped = project
-      ? sessions.filter((session) => session.workspace_path === project.path)
-      : sessions;
-    return [...scoped].sort(compareSessionsByActivity);
-  }, [project, sessions]);
+    return project
+      ? sortedAllSessions.filter(
+          (session) => session.workspace_path === project.path,
+        )
+      : sortedAllSessions;
+  }, [project, sortedAllSessions]);
+  const sidebarSearchBuckets = useMemo(() => {
+    if (!sessionQuery.trim()) return null;
+    return rankSessionsByRelevance(sortedAllSessions, sessionQuery, {
+      activeWorkspacePath: project?.path ?? null,
+      workspaceNames: workspaceNameMap,
+      includeCrossProject: true,
+    });
+  }, [sortedAllSessions, sessionQuery, project?.path, workspaceNameMap]);
+  const sidebarHitsById = useMemo(() => {
+    const map = new Map<string, RankedSessionHit>();
+    if (!sidebarSearchBuckets) return map;
+    for (const h of sidebarSearchBuckets.primary) map.set(h.session.id, h);
+    for (const h of sidebarSearchBuckets.crossProject) map.set(h.session.id, h);
+    return map;
+  }, [sidebarSearchBuckets]);
   const filteredSessions = useMemo(() => {
-    const q = sessionQuery.trim().toLowerCase();
-    if (!q) return visibleSessions;
-    return visibleSessions.filter(
-      (session) =>
-        session.title.toLowerCase().includes(q) ||
-        session.messages.some((message) =>
-          message.content.toLowerCase().includes(q),
-        ),
-    );
-  }, [visibleSessions, sessionQuery]);
+    if (!sidebarSearchBuckets) return visibleSessions;
+    return sidebarSearchBuckets.primary.map((h) => h.session);
+  }, [sidebarSearchBuckets, visibleSessions]);
+  const crossProjectSearchHits = sidebarSearchBuckets?.crossProject ?? [];
   const active = visibleSessions.find((session) => session.id === activeId);
   const activeRunning = Boolean(activeId && runningSessions[activeId]);
   const runningCount = Object.keys(runningSessions).length;
@@ -5429,11 +5465,64 @@ function Studio({
     runSidechatWatchDigest,
   ]);
 
+  const jumpToSession = useCallback(
+    (targetId: string, messageId?: string | null) => {
+      const target = sessions.find((s) => s.id === targetId);
+      if (target && config) {
+        const ws = config.workspaces.find(
+          (w) => w.path === target.workspace_path,
+        );
+        if (ws && ws.id !== config.active_workspace_id) {
+          void persistConfig({ ...config, active_workspace_id: ws.id });
+        } else if (!ws && config.active_workspace_id !== null) {
+          void persistConfig({ ...config, active_workspace_id: null });
+        }
+      }
+      selectSession(targetId);
+      if (messageId) {
+        setPendingJump({ sessionId: targetId, messageId });
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessions, config, activeId],
+  );
+
+  useEffect(() => {
+    if (!pendingJump || active?.id !== pendingJump.sessionId) return;
+    const targetMsgId = pendingJump.messageId;
+    const timer = window.setTimeout(() => {
+      const container = timeline.current;
+      const el = container?.querySelector<HTMLElement>(
+        `article[data-message-id="${CSS.escape(targetMsgId)}"]`,
+      );
+      if (el) {
+        follow.current = false;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        el.classList.remove("message-search-flash");
+        void el.offsetWidth;
+        el.classList.add("message-search-flash");
+        window.setTimeout(() => el.classList.remove("message-search-flash"), 2000);
+        setPendingJump(null);
+      }
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [pendingJump, active?.id, active?.messages.length]);
+
   useEffect(() => {
     const onGlobalKeyDown = (event: KeyboardEvent) => {
       if (settings) return;
       const isMod = event.metaKey || event.ctrlKey;
       const key = event.key.toLowerCase();
+      if (isMod && !event.altKey && !event.shiftKey && key === "k") {
+        event.preventDefault();
+        setRagModal((prev) =>
+          prev.open
+            ? { ...prev, open: false }
+            : { open: true, query: sessionQuery, autoRun: false },
+        );
+        return;
+      }
+      if (ragModal.open) return;
       if (isMod && !event.altKey && event.shiftKey && key === "l") {
         event.preventDefault();
         openSidechat("");
@@ -5457,7 +5546,7 @@ function Studio({
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings, active, chatFindOpen, chatFindIndex]);
+  }, [settings, active, chatFindOpen, chatFindIndex, ragModal.open, sessionQuery]);
 
   useEffect(() => {
     if (!chatFindOpen) {
@@ -5842,6 +5931,19 @@ function Studio({
           <GitFork size={16} /> AgentDance
         </span>
         <div className="titlebar-actions">
+          <button
+            type="button"
+            className="titlebar-rag-trigger"
+            title={t.ragSearchTitle}
+            aria-label={t.ragSearchTitle}
+            disabled={!bootstrap || settings}
+            onClick={() =>
+              setRagModal({ open: true, query: sessionQuery, autoRun: false })
+            }
+          >
+            <Sparkles size={13} />
+            <kbd>⌘K</kbd>
+          </button>
           <button
             type="button"
             className="icon-button"
@@ -6238,6 +6340,17 @@ function Studio({
                     if (event.key === "Escape") {
                       setSessionQuery("");
                       setSessionSearchOpen(false);
+                    } else if (
+                      event.key === "Enter" &&
+                      (event.metaKey || event.ctrlKey || filteredSessions.length === 0) &&
+                      sessionQuery.trim()
+                    ) {
+                      event.preventDefault();
+                      setRagModal({
+                        open: true,
+                        query: sessionQuery,
+                        autoRun: true,
+                      });
                     }
                   }}
                 />
@@ -6254,86 +6367,198 @@ function Studio({
                     <X size={12} />
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="icon-button session-search-ai-btn"
+                  title={t.ragSearchAiHint}
+                  aria-label={t.ragSearchAiButton}
+                  disabled={!bootstrap}
+                  onClick={() =>
+                    setRagModal({
+                      open: true,
+                      query: sessionQuery,
+                      autoRun: Boolean(sessionQuery.trim()),
+                    })
+                  }
+                >
+                  <Sparkles size={12} />
+                </button>
               </div>
             )}
             {filteredSessions.length ? (
-              filteredSessions.map((session) => (
-                <SessionRow
-                  key={session.id}
-                  session={session}
-                  active={activeId === session.id}
-                  running={Boolean(runningSessions[session.id])}
-                  regenerating={Boolean(regeneratingTitleIds[session.id])}
-                  compact={sidebarCompact}
-                  nowMs={clockNowMs}
-                  select={() => selectSession(session.id)}
-                  onExpandSidebar={expandSidebar}
-                  remove={() => deleteSession(session)}
-                  rename={(title) =>
-                    void change(async () => {
-                      const updated = await api.renameSession(
-                        session.id,
-                        title,
-                      );
-                      setSessions((current) =>
-                        current.map((item) =>
-                          item.id === session.id
-                            ? {
-                                ...item,
-                                title: updated.title,
-                                title_source: updated.title_source,
-                                updated_at: updated.updated_at,
-                              }
-                            : item,
-                        ),
-                      );
-                    })
-                  }
-                  regenerateTitle={() => {
-                    if (regeneratingTitleIds[session.id]) return;
-                    setRegeneratingTitleIds((prev) => ({
-                      ...prev,
-                      [session.id]: true,
-                    }));
-                    void change(async () => {
-                      try {
-                        const updated = await api.regenerateSessionTitle(
-                          session.id,
-                        );
-                        setSessions((current) =>
-                          current.map((item) =>
-                            item.id === session.id
-                              ? {
-                                  ...item,
-                                  title: updated.title,
-                                  title_source: updated.title_source,
-                                  updated_at: updated.updated_at,
-                                }
-                              : item,
-                          ),
-                        );
-                      } finally {
-                        setRegeneratingTitleIds((prev) => {
-                          const next = { ...prev };
-                          delete next[session.id];
-                          return next;
-                        });
+              filteredSessions.map((session) => {
+                const hit = sidebarHitsById.get(session.id);
+                return (
+                  <div key={session.id} className="session-item-wrap">
+                    <SessionRow
+                      session={session}
+                      active={activeId === session.id}
+                      running={Boolean(runningSessions[session.id])}
+                      regenerating={Boolean(regeneratingTitleIds[session.id])}
+                      compact={sidebarCompact}
+                      nowMs={clockNowMs}
+                      select={() =>
+                        jumpToSession(session.id, hit?.messageId ?? null)
                       }
-                    });
-                  }}
-                />
-              ))
+                      onExpandSidebar={expandSidebar}
+                      remove={() => deleteSession(session)}
+                      rename={(title) =>
+                        void change(async () => {
+                          const updated = await api.renameSession(
+                            session.id,
+                            title,
+                          );
+                          setSessions((current) =>
+                            current.map((item) =>
+                              item.id === session.id
+                                ? {
+                                    ...item,
+                                    title: updated.title,
+                                    title_source: updated.title_source,
+                                    updated_at: updated.updated_at,
+                                  }
+                                : item,
+                            ),
+                          );
+                        })
+                      }
+                      regenerateTitle={() => {
+                        if (regeneratingTitleIds[session.id]) return;
+                        setRegeneratingTitleIds((prev) => ({
+                          ...prev,
+                          [session.id]: true,
+                        }));
+                        void change(async () => {
+                          try {
+                            const updated = await api.regenerateSessionTitle(
+                              session.id,
+                            );
+                            setSessions((current) =>
+                              current.map((item) =>
+                                item.id === session.id
+                                  ? {
+                                      ...item,
+                                      title: updated.title,
+                                      title_source: updated.title_source,
+                                      updated_at: updated.updated_at,
+                                    }
+                                  : item,
+                              ),
+                            );
+                          } finally {
+                            setRegeneratingTitleIds((prev) => {
+                              const next = { ...prev };
+                              delete next[session.id];
+                              return next;
+                            });
+                          }
+                        });
+                      }}
+                    />
+                    {!sidebarCompact &&
+                      hit &&
+                      hit.snippet &&
+                      hit.matchedSource !== "title" && (
+                        <button
+                          type="button"
+                          className="session-hit-snippet"
+                          title={hit.snippet}
+                          onClick={() =>
+                            jumpToSession(session.id, hit.messageId)
+                          }
+                        >
+                          {splitHighlightSegments(
+                            hit.snippet,
+                            hit.highlightTerms,
+                          ).map((seg, i) =>
+                            seg.hit ? (
+                              <mark key={i} className="rag-mark">
+                                {seg.text}
+                              </mark>
+                            ) : (
+                              <span key={i}>{seg.text}</span>
+                            ),
+                          )}
+                        </button>
+                      )}
+                  </div>
+                );
+              })
             ) : (
-              <p className="muted">
-                {sessionQuery.trim()
-                  ? t.noMatchingSessions
-                  : bootstrap
-                    ? t.noSessions
-                    : error
-                      ? t.sessionsUnavailable
-                      : t.loadingSessions}
-              </p>
+              !crossProjectSearchHits.length && (
+                <div className="sidebar-empty-search">
+                  <p className="muted">
+                    {sessionQuery.trim()
+                      ? t.noMatchingSessions
+                      : bootstrap
+                        ? t.noSessions
+                        : error
+                          ? t.sessionsUnavailable
+                          : t.loadingSessions}
+                  </p>
+                  {!sidebarCompact && sessionQuery.trim() && bootstrap && (
+                    <button
+                      type="button"
+                      className="secondary sidebar-ai-rag-btn"
+                      onClick={() =>
+                        setRagModal({
+                          open: true,
+                          query: sessionQuery,
+                          autoRun: true,
+                        })
+                      }
+                    >
+                      <Sparkles size={12} />
+                      <span>{t.ragSearchAiButton}</span>
+                    </button>
+                  )}
+                </div>
+              )
             )}
+            {!sidebarCompact &&
+              sessionQuery.trim() &&
+              crossProjectSearchHits.length > 0 && (
+                <div className="sidebar-cross-project">
+                  <div className="sidebar-cross-header">
+                    <span>{t.ragCrossProjectMatches}</span>
+                    <span>{crossProjectSearchHits.length}</span>
+                  </div>
+                  {crossProjectSearchHits.slice(0, 6).map((hit) => (
+                    <button
+                      key={hit.session.id}
+                      type="button"
+                      className="sidebar-cross-row"
+                      onClick={() =>
+                        jumpToSession(hit.session.id, hit.messageId)
+                      }
+                    >
+                      <div className="sidebar-cross-top">
+                        <strong>{hit.session.title}</strong>
+                        <span className="rag-project-badge">
+                          <FolderOpen size={9} />
+                          <span>{hit.projectName}</span>
+                        </span>
+                      </div>
+                      {hit.snippet && (
+                        <p className="sidebar-cross-snippet">
+                          {splitHighlightSegments(
+                            hit.snippet,
+                            hit.highlightTerms,
+                          ).map((seg, i) =>
+                            seg.hit ? (
+                              <mark key={i} className="rag-mark">
+                                {seg.text}
+                              </mark>
+                            ) : (
+                              <span key={i}>{seg.text}</span>
+                            ),
+                          )}
+                        </p>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
           </div>
           <div className="sidebar-section providers" aria-label={t.providers}>
             {bootstrap?.providers
@@ -7810,6 +8035,20 @@ function Studio({
           save={saveConfig}
         />
       )}
+      <SessionSearchModal
+        open={ragModal.open}
+        initialQuery={ragModal.query}
+        autoRunRag={ragModal.autoRun}
+        sessions={sortedAllSessions}
+        activeWorkspacePath={project?.path ?? null}
+        workspaceNames={workspaceNameMap}
+        enabledProviders={enabledProviders}
+        defaultProvider={activeSidechatProvider}
+        onSelectResult={(sessionId, messageId) => {
+          jumpToSession(sessionId, messageId);
+        }}
+        onClose={() => setRagModal((prev) => ({ ...prev, open: false }))}
+      />
       </div>
     </WorkspacePathContext.Provider>
   );

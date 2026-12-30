@@ -16,6 +16,7 @@ import type {
   ProviderHealth,
   ProviderUsage,
   Session,
+  SessionRagSearchResult,
   SteerResult,
   VoiceEvent,
   WorkspaceChanges,
@@ -124,6 +125,18 @@ export const api = {
     invoke<string>("read_clipboard_text"),
   compactSession: (sessionId: string): Promise<Session> =>
     invoke<Session>("compact_session", { sessionId }),
+  searchSessionsRag: (
+    query: string,
+    workspacePath: string | null,
+    provider: Provider | null,
+  ): Promise<SessionRagSearchResult> =>
+    invoke<SessionRagSearchResult>("search_sessions_rag", {
+      query,
+      workspacePath,
+      provider,
+    }),
+  cancelSessionRagSearch: (): Promise<boolean> =>
+    invoke<boolean>("cancel_session_rag_search"),
   getWorkspaceChanges: (workspacePath: string): Promise<WorkspaceChanges> =>
     invoke<WorkspaceChanges>("get_workspace_changes", { workspacePath }),
   listWorkspaceFiles: (workspacePath: string): Promise<string[]> =>

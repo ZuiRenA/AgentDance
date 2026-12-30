@@ -56,6 +56,8 @@ pub fn run() {
             commands::clear_sidechat,
             commands::summarize_sidechat_watch,
             commands::cancel_sidechat_watch,
+            commands::search_sessions_rag,
+            commands::cancel_session_rag_search,
             commands::steer_session_message,
             commands::promote_pending_steers,
             commands::remove_pending_steer,

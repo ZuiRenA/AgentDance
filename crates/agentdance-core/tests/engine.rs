@@ -4559,3 +4559,145 @@ printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_messag
         "after clear_sidechat, next watch must start a fresh thread:\n{post_clear_log}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_sessions_rag_retrieves_cross_project_candidates_and_verifies_llm_json() {
+    use agentdance_core::board::{parse_session_rag_response, tokenize_rag_query};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    // 1. Tokenizer breaks Chinese+English natural language queries into useful terms.
+    let terms = tokenize_rag_query("v5的智能任务中心缺失功能汇总");
+    assert!(terms.contains(&"v5".to_owned()), "terms={terms:?}");
+    assert!(terms.contains(&"智能".to_owned()), "terms={terms:?}");
+    assert!(terms.contains(&"任务".to_owned()), "terms={terms:?}");
+    assert!(terms.contains(&"中心".to_owned()), "terms={terms:?}");
+    assert!(terms.contains(&"缺失".to_owned()), "terms={terms:?}");
+    assert!(terms.contains(&"汇总".to_owned()), "terms={terms:?}");
+    assert!(!terms.contains(&"的".to_owned()), "terms={terms:?}");
+
+    let temp = tempfile::tempdir().unwrap();
+    let proj_v5 = temp.path().join("wflaiedu-v5");
+    let proj_other = temp.path().join("other-repo");
+    fs::create_dir_all(&proj_v5).unwrap();
+    fs::create_dir_all(&proj_other).unwrap();
+
+    let prompt_log = temp.path().join("rag-prompt.log");
+    let fake_cli = temp.path().join("codex");
+    let response_file = temp.path().join("rag-response.txt");
+    fs::write(
+        &fake_cli,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" > "{}"
+BODY=$(cat "{}")
+printf '{{"type":"item.completed","item":{{"id":"r1","type":"agent_message","text":%s}}}}\n' "$BODY"
+"#,
+            prompt_log.display(),
+            response_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut config = fixture_config();
+    config.lead_provider = Some(Codex);
+    config.providers.get_mut(&Gemini).unwrap().enabled = false;
+    config.providers.get_mut(&Claude).unwrap().enabled = false;
+    config.workspaces = vec![
+        agentdance_core::config::ProjectWorkspace {
+            id: "ws-v5".into(),
+            name: "智教耘 V5".into(),
+            path: proj_v5.clone(),
+            extra_dirs: vec![],
+            agy_project_id: None,
+            codex_project_id: None,
+        },
+        agentdance_core::config::ProjectWorkspace {
+            id: "ws-other".into(),
+            name: "基础工具".into(),
+            path: proj_other.clone(),
+            extra_dirs: vec![],
+            agy_project_id: None,
+            codex_project_id: None,
+        },
+    ];
+    let c = config.providers.get_mut(&Codex).unwrap();
+    c.enabled = true;
+    c.binary = fake_cli.display().to_string();
+    c.args = vec!["exec".into(), "--skip-git-repo-check".into(), "{prompt}".into()];
+
+    let engine = AgentEngine::new(Store::new(temp.path().join("state")), config);
+    let target = engine
+        .create_session("工作台流程编排评审", proj_v5.clone())
+        .unwrap();
+    // Seed a message in the V5 project session (using store via post_message would invoke fake_cli,
+    // so write a valid JSON string to response_file first).
+    fs::write(&response_file, r#""已整理智能任务中心 5 项未实现能力与缺口清单""#).unwrap();
+    engine
+        .post_message(&target.id, "梳理智能任务中心目前缺失的核心能力并汇总")
+        .await
+        .unwrap();
+    let target_loaded = engine.get_session(&target.id).unwrap();
+    let first_msg_id = target_loaded.messages[0].id.clone();
+
+    let unrelated = engine
+        .create_session("CSS 按钮样式调整", proj_other.clone())
+        .unwrap();
+
+    // Empty query is rejected.
+    assert!(engine
+        .search_sessions_rag("   ", Some(proj_other.clone()), Some(Codex))
+        .await
+        .is_err());
+
+    // Prepare fenced JSON LLM RAG response containing one valid match, one hallucinated ID, and one duplicate.
+    let llm_json = format!(
+        "```json\n{{\n  \"answer\": \"在「智教耘 V5」项目的「工作台流程编排评审」会话中，整理了智能任务中心 5 项缺失能力汇总。\",\n  \"matches\": [\n    {{\n      \"session_id\": \"{}\",\n      \"relevance\": \"high\",\n      \"reason\": \"该会话汇总了 V5 智能任务中心缺失能力清单\",\n      \"matched_excerpt\": \"智能任务中心 5 项未实现能力\",\n      \"message_id\": \"{}\"\n    }},\n    {{\n      \"session_id\": \"00000000-0000-0000-0000-000000000000\",\n      \"relevance\": \"high\",\n      \"reason\": \"hallucinated\"\n    }},\n    {{\n      \"session_id\": \"{}\",\n      \"relevance\": \"medium\",\n      \"reason\": \"duplicate\"\n    }}\n  ]\n}}\n```",
+        target.id, first_msg_id, target.id
+    );
+    fs::write(
+        &response_file,
+        serde_json::to_string(&llm_json).unwrap(),
+    )
+    .unwrap();
+
+    // Search while currently sitting in `proj_other` -> still finds `proj_v5` session cross-project!
+    let rag = engine
+        .search_sessions_rag(
+            "v5的智能任务中心缺失功能汇总",
+            Some(proj_other.clone()),
+            Some(Codex),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rag.scanned_sessions, 2);
+    assert_eq!(rag.provider, Codex);
+    assert!(rag.answer.contains("智能任务中心"));
+    assert_eq!(rag.matches.len(), 1, "hallucinated and duplicate IDs must be filtered");
+    assert_eq!(rag.matches[0].session_id, target.id);
+    assert_eq!(rag.matches[0].relevance, "high");
+    assert_eq!(rag.matches[0].message_id.as_deref(), Some(first_msg_id.as_str()));
+
+    let sent_prompt = fs::read_to_string(&prompt_log).unwrap();
+    assert!(sent_prompt.contains("[Session Search] v5的智能任务中心缺失功能汇总"));
+    assert!(sent_prompt.contains("智教耘 V5"));
+    assert!(sent_prompt.contains(&target.id));
+    assert!(sent_prompt.contains(&unrelated.id));
+
+    // Verify graceful fallback when LLM returns plain non-JSON text.
+    let fallback = vec![agentdance_core::models::RagSessionMatch {
+        session_id: target.id.clone(),
+        relevance: "medium".into(),
+        reason: "lexical fallback".into(),
+        matched_excerpt: None,
+        message_id: None,
+    }];
+    let (plain_answer, plain_matches) = parse_session_rag_response(
+        "找到一个最相关的会话：工作台流程编排评审",
+        &[target_loaded, unrelated],
+        fallback.clone(),
+    );
+    assert!(plain_answer.contains("工作台流程编排评审"));
+    assert_eq!(plain_matches, fallback);
+}

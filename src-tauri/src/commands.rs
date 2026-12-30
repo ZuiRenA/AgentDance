@@ -2,7 +2,7 @@ use agentdance_core::{
     config::{AppConfig, CliPreset, McpSnippets},
     models::{
         Attachment, LiveStreamSnapshot, ProviderHealth, ProviderKind, ProviderUsage, Session,
-        SteerResult,
+        SessionRagSearchResult, SteerResult,
     },
     pipeline::{PipelineDefinition, PipelineRun},
     presets::built_in_presets,
@@ -602,6 +602,24 @@ pub(crate) async fn summarize_sidechat_watch(
 #[tauri::command]
 pub(crate) fn cancel_sidechat_watch(engine: Engine<'_>, session_id: String) -> CommandResult<bool> {
     Ok(engine.cancel_sidechat_watch(&session_id))
+}
+
+#[tauri::command]
+pub(crate) async fn search_sessions_rag(
+    engine: Engine<'_>,
+    query: String,
+    workspace_path: Option<String>,
+    provider: Option<ProviderKind>,
+) -> CommandResult<SessionRagSearchResult> {
+    engine
+        .search_sessions_rag(&query, workspace_path.map(PathBuf::from), provider)
+        .await
+        .map_err(error_text)
+}
+
+#[tauri::command]
+pub(crate) fn cancel_session_rag_search(engine: Engine<'_>) -> CommandResult<bool> {
+    Ok(engine.cancel_session_rag_search())
 }
 
 #[tauri::command]

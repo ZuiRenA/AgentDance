@@ -340,3 +340,19 @@ export type ProviderModelCatalog = {
   models: ModelOption[];
   default_efforts: string[];
 };
+
+export interface RagSessionMatch {
+  session_id: string;
+  relevance: "high" | "medium" | "low" | string;
+  reason: string;
+  matched_excerpt?: string | null;
+  message_id?: string | null;
+}
+
+export interface SessionRagSearchResult {
+  answer: string;
+  matches: RagSessionMatch[];
+  provider: Provider;
+  scanned_sessions: number;
+  latency_ms: number;
+}

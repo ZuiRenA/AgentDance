@@ -1970,6 +1970,112 @@ impl AgentEngine {
         self.cancel_session(&sidechat_watch_run_key(session_id))
     }
 
+    pub fn cancel_session_rag_search(&self) -> bool {
+        self.cancel_session(SESSION_RAG_SEARCH_RUN_KEY)
+    }
+
+    pub async fn search_sessions_rag(
+        &self,
+        query: &str,
+        workspace_path: Option<PathBuf>,
+        explicit_provider: Option<ProviderKind>,
+    ) -> Result<SessionRagSearchResult> {
+        let query = query.trim();
+        if query.is_empty() {
+            anyhow::bail!("Search query cannot be empty");
+        }
+
+        // Cancel any previous in-flight RAG search so rapid re-queries never pile up.
+        self.cancel_session_rag_search();
+
+        let config = self.config();
+        let enabled = config.enabled_providers();
+        if enabled.is_empty() {
+            anyhow::bail!("Enable at least one CLI provider in Settings");
+        }
+        let provider = explicit_provider
+            .filter(|p| enabled.contains(p))
+            .or_else(|| config.effective_lead())
+            .ok_or_else(|| anyhow::anyhow!("No enabled CLI provider available"))?;
+
+        let sessions = self.list_sessions()?;
+        let scanned_sessions = sessions.len();
+        if sessions.is_empty() {
+            return Ok(SessionRagSearchResult {
+                answer: String::new(),
+                matches: Vec::new(),
+                provider,
+                scanned_sessions: 0,
+                latency_ms: 0,
+            });
+        }
+
+        let ws_names: HashMap<PathBuf, String> = config
+            .workspaces
+            .iter()
+            .map(|w| (w.path.clone(), w.name.clone()))
+            .collect();
+
+        let (prompt, fallback_matches) = build_session_rag_prompt(
+            query,
+            &sessions,
+            &ws_names,
+            workspace_path.as_deref(),
+        );
+
+        let cwd = workspace_path
+            .filter(|p| p.exists())
+            .or_else(|| {
+                config
+                    .active_workspace_id
+                    .as_deref()
+                    .and_then(|id| config.workspaces.iter().find(|w| w.id == id))
+                    .map(|w| w.path.clone())
+                    .filter(|p| p.exists())
+            })
+            .or_else(|| self.store.general_workspace_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let (cancel, _active_turn) = self.register_session_run(SESSION_RAG_SEARCH_RUN_KEY, false);
+        let started = std::time::Instant::now();
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(60),
+            self.registry.execute(
+                provider,
+                AgentRequest {
+                    prompt,
+                    fresh_prompt: None,
+                    thread_id: None,
+                    system_role: None,
+                    cwd,
+                    agy_project_id: None,
+                    extra_dirs: Vec::new(),
+                    attachments: Vec::new(),
+                },
+                &broadcast::channel(1).0,
+                SESSION_RAG_SEARCH_RUN_KEY,
+                Some(cancel),
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("AI session search timed out"))??;
+
+        let latency_ms = response
+            .latency_ms
+            .max(started.elapsed().as_millis() as u64);
+        let (answer, matches) =
+            parse_session_rag_response(&response.content, &sessions, fallback_matches);
+
+        Ok(SessionRagSearchResult {
+            answer,
+            matches,
+            provider,
+            scanned_sessions,
+            latency_ms,
+        })
+    }
+
     fn clear_sidechat_cursors(&self, session_id: &str) {
         self.sidechat_cursors
             .lock()
@@ -2362,6 +2468,7 @@ fn supports_native_compact(provider: ProviderKind, config: &AppConfig) -> bool {
 pub const SIDECHAT_PREFIX: &str = "sidechat:";
 pub const SIDECHAT_WATCH_PREFIX: &str = "sidechat-watch:";
 pub const SIDECHAT_LIVE_SUMMARY_ROLE: &str = "LiveSummary";
+pub const SESSION_RAG_SEARCH_RUN_KEY: &str = "session-rag-search";
 
 const SIDECHAT_UNIFIED_ROLE: &str = "You are the user's isolated Sidechat companion for the main session on the left.\n\
 - You handle TWO modes seamlessly in this single persistent thread: (1) [Live Watch] ultra-concise 2-4 bullet progress summaries when given incremental updates from the main session, and (2) direct, concise answers whenever the user chimes in with a question.\n\
@@ -3188,4 +3295,553 @@ pub fn parse_delegations(content: &str) -> Vec<DelegationTask> {
         .into_iter()
         .filter_map(Result::ok)
         .collect()
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+    )
+}
+
+fn is_cjk_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '和' | '在' | '是' | '我' | '你' | '要' | '找' | '个' | '这' | '那' | '吗'
+            | '呢' | '把' | '给' | '让' | '与' | '及' | '之' | '么' | '啥' | '啊' | '吧'
+    )
+}
+
+pub fn tokenize_rag_query(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |term: String| {
+        let trimmed = term.trim().to_owned();
+        if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+            terms.push(trimmed);
+        }
+    };
+
+    let mut latin_buf = String::new();
+    let mut cjk_buf: Vec<char> = Vec::new();
+
+    let flush_latin = |buf: &mut String, push: &mut dyn FnMut(String)| {
+        if !buf.is_empty() {
+            let tok = std::mem::take(buf).to_ascii_lowercase();
+            if tok.len() >= 2 || tok.chars().all(|c| c.is_ascii_digit()) {
+                push(tok);
+            }
+        }
+    };
+    let flush_cjk = |buf: &mut Vec<char>, push: &mut dyn FnMut(String)| {
+        if buf.is_empty() {
+            return;
+        }
+        let chars = std::mem::take(buf);
+        if chars.len() >= 2 {
+            let whole: String = chars.iter().collect();
+            push(whole);
+            for window in chars.windows(2) {
+                let bigram: String = window.iter().collect();
+                push(bigram);
+            }
+        } else if chars.len() == 1 && !is_cjk_stop_char(chars[0]) {
+            push(chars[0].to_string());
+        }
+    };
+
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            flush_cjk(&mut cjk_buf, &mut push);
+            if ch == '-' || ch == '_' || ch == '.' {
+                flush_latin(&mut latin_buf, &mut push);
+            } else {
+                latin_buf.push(ch);
+            }
+        } else if is_cjk_char(ch) {
+            flush_latin(&mut latin_buf, &mut push);
+            if is_cjk_stop_char(ch) {
+                flush_cjk(&mut cjk_buf, &mut push);
+            } else {
+                cjk_buf.push(ch);
+            }
+        } else {
+            flush_latin(&mut latin_buf, &mut push);
+            flush_cjk(&mut cjk_buf, &mut push);
+        }
+    }
+    flush_latin(&mut latin_buf, &mut push);
+    flush_cjk(&mut cjk_buf, &mut push);
+
+    terms
+}
+
+fn collapse_and_truncate(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut last_ws = false;
+    let mut count = 0usize;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !last_ws && count > 0 {
+                out.push(' ');
+                count += 1;
+                last_ws = true;
+            }
+        } else {
+            out.push(ch);
+            count += 1;
+            last_ws = false;
+        }
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+    }
+    out
+}
+
+fn snippet_around_terms(text: &str, terms: &[String], max_chars: usize) -> String {
+    let collapsed = collapse_and_truncate(text, 8_000);
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let lower = collapsed.to_lowercase();
+    let mut best_byte: Option<usize> = None;
+    for term in terms {
+        if let Some(pos) = lower.find(term.as_str()) {
+            best_byte = Some(best_byte.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    let Some(hit_byte) = best_byte else {
+        return collapse_and_truncate(&collapsed, max_chars);
+    };
+    let chars: Vec<(usize, char)> = collapsed.char_indices().collect();
+    let hit_char_idx = chars
+        .binary_search_by_key(&hit_byte, |(idx, _)| *idx)
+        .unwrap_or_else(|i| i.saturating_sub(1));
+    let lead = max_chars / 3;
+    let start_char = hit_char_idx.saturating_sub(lead);
+    let end_char = (start_char + max_chars).min(chars.len());
+    let start_byte = chars.get(start_char).map(|(b, _)| *b).unwrap_or(0);
+    let end_byte = chars
+        .get(end_char)
+        .map(|(b, _)| *b)
+        .unwrap_or(collapsed.len());
+    let mut snippet = String::new();
+    if start_char > 0 {
+        snippet.push('…');
+    }
+    snippet.push_str(collapsed[start_byte..end_byte].trim());
+    if end_char < chars.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
+struct ScoredRagCandidate<'a> {
+    session: &'a Session,
+    project_name: String,
+    score: f64,
+    best_msg: Option<(&'a Message, String)>,
+}
+
+fn score_text_against_terms(text: &str, terms: &[String], full_lower: &str) -> (f64, usize) {
+    if text.trim().is_empty() {
+        return (0.0, 0);
+    }
+    let lower = text.to_lowercase();
+    let mut score = 0.0;
+    let mut matched = 0usize;
+    if full_lower.chars().count() >= 2 && lower.contains(full_lower) {
+        score += 12.0;
+    }
+    for term in terms {
+        if lower.contains(term.as_str()) {
+            matched += 1;
+            let len_bonus = (term.chars().count().min(6) as f64) * 0.6;
+            score += 1.0 + len_bonus;
+        }
+    }
+    (score, matched)
+}
+
+fn build_session_rag_prompt(
+    query: &str,
+    sessions: &[Session],
+    ws_names: &HashMap<PathBuf, String>,
+    active_workspace: Option<&std::path::Path>,
+) -> (String, Vec<RagSessionMatch>) {
+    use std::fmt::Write;
+    let terms = tokenize_rag_query(query);
+    let full_lower = query.trim().to_lowercase();
+
+    let scored: Vec<ScoredRagCandidate<'_>> = sessions
+        .iter()
+        .map(|session| {
+            let project_name = ws_names
+                .get(&session.workspace_path)
+                .cloned()
+                .or_else(|| {
+                    session
+                        .workspace_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "All Projects".into());
+
+            let mut total = 0.0;
+            let (title_s, _) = score_text_against_terms(&session.title, &terms, &full_lower);
+            total += title_s * 5.0;
+
+            let (proj_s, _) = score_text_against_terms(&project_name, &terms, &full_lower);
+            total += proj_s * 2.6;
+
+            if let Some(summary) = session.summary.as_deref() {
+                let (sum_s, _) = score_text_against_terms(summary, &terms, &full_lower);
+                total += sum_s * 3.2;
+            }
+
+            for msg in &session.sidechat_messages {
+                let (sc_s, _) = score_text_against_terms(&msg.content, &terms, &full_lower);
+                if sc_s > 0.0 {
+                    total += sc_s * 2.8;
+                }
+            }
+
+            for art in &session.artifacts {
+                let (at_s, _) = score_text_against_terms(&art.title, &terms, &full_lower);
+                let (ac_s, _) = score_text_against_terms(&art.content, &terms, &full_lower);
+                total += at_s * 2.5 + ac_s * 0.8;
+            }
+
+            let mut best_msg: Option<(&Message, f64)> = None;
+            let mut msg_total = 0.0;
+            for msg in &session.messages {
+                if matches!(msg.author, Author::System) {
+                    continue;
+                }
+                let (ms, _) = score_text_against_terms(&msg.content, &terms, &full_lower);
+                let att_s: f64 = msg
+                    .attachments
+                    .iter()
+                    .map(|a| score_text_against_terms(&a.name, &terms, &full_lower).0 * 2.2)
+                    .sum();
+                let combined = ms + att_s;
+                if combined > 0.0 {
+                    msg_total += combined;
+                    if best_msg.as_ref().is_none_or(|(_, prev)| combined > *prev) {
+                        best_msg = Some((msg, combined));
+                    }
+                }
+            }
+            total += msg_total.min(40.0) * 1.4;
+
+            if active_workspace.is_some_and(|w| w == session.workspace_path) && total > 0.0 {
+                total += 1.5;
+            }
+
+            let best_msg_snippet = best_msg.map(|(m, _)| {
+                let snippet = snippet_around_terms(&m.content, &terms, 240);
+                (m, snippet)
+            });
+
+            ScoredRagCandidate {
+                session,
+                project_name,
+                score: total,
+                best_msg: best_msg_snippet,
+            }
+        })
+        .collect();
+
+    // Build lexical fallback matches (top 5 with positive score) in case LLM output is non-JSON.
+    let mut by_score_indices: Vec<usize> = (0..scored.len()).collect();
+    by_score_indices.sort_by(|&a, &b| {
+        scored[b]
+            .score
+            .partial_cmp(&scored[a].score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let fallback_matches: Vec<RagSessionMatch> = by_score_indices
+        .iter()
+        .copied()
+        .filter(|&i| scored[i].score > 0.0)
+        .take(5)
+        .map(|i| {
+            let item = &scored[i];
+            RagSessionMatch {
+                session_id: item.session.id.clone(),
+                relevance: if item.score >= 12.0 {
+                    "high".into()
+                } else {
+                    "medium".into()
+                },
+                reason: format!("Matched keywords in {} ({})", item.session.title, item.project_name),
+                matched_excerpt: item.best_msg.as_ref().map(|(_, s)| s.clone()),
+                message_id: item.best_msg.as_ref().map(|(m, _)| m.id.clone()),
+            }
+        })
+        .collect();
+
+    // Hybrid candidate pool: top 26 lexical hits + most recent sessions up to 40 total,
+    // so zero-keyword-overlap semantic matches are still evaluated by the LLM.
+    const MAX_CANDIDATES: usize = 40;
+    let mut selected_indices = Vec::new();
+    let mut picked = HashSet::new();
+    for &idx in by_score_indices.iter().take(26) {
+        if scored[idx].score > 0.0 && picked.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+    for idx in 0..scored.len() {
+        if selected_indices.len() >= MAX_CANDIDATES {
+            break;
+        }
+        if picked.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+
+    let mut prompt = String::new();
+    let _ = writeln!(prompt, "[Session Search] {query}");
+    prompt.push_str(
+        "You are a semantic RAG search & retrieval engine for the user's AgentDance chat sessions.\n\
+         Task: Given the user's search query and the candidate session index below, identify the most relevant sessions by semantic meaning, synonyms, abbreviations, and project context (e.g., \"缺失功能汇总\" matches \"未实现清单 / 缺口 / Gap / 待补齐\", \"v5\" matches project names containing V5).\n\
+         Rules:\n\
+         - Do NOT run tools, shell commands, or read external files. Use ONLY the candidate index below.\n\
+         - Return ONLY a single valid JSON object (no surrounding prose) with this exact schema:\n\
+         {\n\
+           \"answer\": \"2-3 concise sentences summarizing what was found across the matching sessions (match the query language, Chinese if Chinese). If nothing matches, briefly say so.\",\n\
+           \"matches\": [\n\
+             {\n\
+               \"session_id\": \"exact UUID from the candidate list\",\n\
+               \"relevance\": \"high\" | \"medium\",\n\
+               \"reason\": \"1 concise sentence explaining why this session is relevant\",\n\
+               \"matched_excerpt\": \"short relevant phrase or topic from that session\",\n\
+               \"message_id\": \"exact msg_id from that session if a specific message matched, else null\"\n\
+             }\n\
+           ]\n\
+         }\n\
+         - Return at most 6 matches sorted from most relevant to least relevant. Omit clearly unrelated sessions.\n\
+         - NEVER invent a session_id or message_id that does not appear verbatim below.\n\n\
+         Candidate sessions:\n",
+    );
+
+    const MAX_INDEX_BYTES: usize = 28_000;
+    for &idx in &selected_indices {
+        if prompt.len() >= MAX_INDEX_BYTES {
+            break;
+        }
+        let item = &scored[idx];
+        let s = item.session;
+        let updated = s.last_activity_at().format("%Y-%m-%d");
+        let _ = writeln!(
+            prompt,
+            "- id: {} | project: {} | updated: {} | title: {}",
+            s.id, item.project_name, updated, s.title
+        );
+        if let Some(summary) = s.summary.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            let _ = writeln!(prompt, "  summary: {}", collapse_and_truncate(summary, 240));
+        }
+        let sidechat_highlights: Vec<String> = s
+            .sidechat_messages
+            .iter()
+            .filter(|m| !matches!(m.author, Author::System) && !m.content.trim().is_empty())
+            .rev()
+            .take(2)
+            .map(|m| collapse_and_truncate(&m.content, 160))
+            .collect();
+        if !sidechat_highlights.is_empty() {
+            let _ = writeln!(prompt, "  sidechat: {}", sidechat_highlights.join(" | "));
+        }
+        if !s.artifacts.is_empty() {
+            let titles: Vec<&str> = s.artifacts.iter().take(4).map(|a| a.title.as_str()).collect();
+            let _ = writeln!(prompt, "  artifacts: {}", titles.join(", "));
+        }
+        if let Some((msg, snippet)) = &item.best_msg {
+            let _ = writeln!(prompt, "  hit[msg_id={}]: {}", msg.id, snippet);
+        }
+        let non_sys: Vec<&Message> = s
+            .messages
+            .iter()
+            .filter(|m| !matches!(m.author, Author::System) && !m.content.trim().is_empty())
+            .collect();
+        if let Some(first) = non_sys.first() {
+            if item
+                .best_msg
+                .as_ref()
+                .is_none_or(|(hit, _)| hit.id != first.id)
+            {
+                let _ = writeln!(
+                    prompt,
+                    "  first[msg_id={}]: {}",
+                    first.id,
+                    collapse_and_truncate(&first.content, 160)
+                );
+            }
+        }
+        if let Some(last) = non_sys.last() {
+            let already_shown = non_sys.first().is_some_and(|f| f.id == last.id)
+                || item
+                    .best_msg
+                    .as_ref()
+                    .is_some_and(|(hit, _)| hit.id == last.id);
+            if !already_shown {
+                let _ = writeln!(
+                    prompt,
+                    "  latest[msg_id={}]: {}",
+                    last.id,
+                    collapse_and_truncate(&last.content, 160)
+                );
+            }
+        }
+    }
+
+    // Consume `scored` cleanly so compiler knows nothing dangles.
+    drop(scored);
+    (prompt, fallback_matches)
+}
+
+fn extract_json_object_balanced(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    // Prefer ```json ... ``` fenced block if present.
+    if let Some(fence_start) = trimmed.find("```") {
+        let after_fence = &trimmed[fence_start + 3..];
+        let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
+        let body = &after_fence[body_start..];
+        if let Some(fence_end) = body.find("```") {
+            let inner = body[..fence_end].trim();
+            if let Some(obj) = scan_first_json_object(inner) {
+                return Some(obj);
+            }
+        }
+    }
+    scan_first_json_object(trimmed)
+}
+
+fn scan_first_json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (offset, ch) in text[start..].char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..start + offset + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+struct RawRagResponse {
+    #[serde(default)]
+    answer: String,
+    #[serde(default)]
+    matches: Vec<RawRagMatch>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRagMatch {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    relevance: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    matched_excerpt: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+}
+
+pub fn parse_session_rag_response(
+    raw: &str,
+    sessions: &[Session],
+    fallback_matches: Vec<RagSessionMatch>,
+) -> (String, Vec<RagSessionMatch>) {
+    let by_id: HashMap<&str, &Session> = sessions.iter().map(|s| (s.id.as_str(), s)).collect();
+
+    let parsed = extract_json_object_balanced(raw)
+        .and_then(|json| serde_json::from_str::<RawRagResponse>(json).ok());
+
+    let Some(parsed) = parsed else {
+        return (collapse_and_truncate(raw, 600), fallback_matches);
+    };
+
+    let mut seen = HashSet::new();
+    let mut verified = Vec::new();
+    for item in parsed.matches {
+        let raw_id = item.session_id.trim();
+        if raw_id.is_empty() {
+            continue;
+        }
+        let resolved = by_id.get(raw_id).copied().or_else(|| {
+            if raw_id.len() >= 8 {
+                let mut hits = sessions.iter().filter(|s| s.id.starts_with(raw_id));
+                let first = hits.next()?;
+                if hits.next().is_none() {
+                    Some(first)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        let Some(session) = resolved else {
+            continue;
+        };
+        if !seen.insert(session.id.clone()) {
+            continue;
+        }
+        let relevance = match item.relevance.trim().to_ascii_lowercase().as_str() {
+            "high" => "high".into(),
+            "low" => "low".into(),
+            _ => "medium".into(),
+        };
+        let reason = item.reason.trim().to_owned();
+        let matched_excerpt = item
+            .matched_excerpt
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let message_id = item
+            .message_id
+            .map(|s| s.trim().to_owned())
+            .filter(|mid| {
+                !mid.is_empty()
+                    && (session.messages.iter().any(|m| m.id == *mid)
+                        || session.sidechat_messages.iter().any(|m| m.id == *mid))
+            });
+        verified.push(RagSessionMatch {
+            session_id: session.id.clone(),
+            relevance,
+            reason,
+            matched_excerpt,
+            message_id,
+        });
+        if verified.len() >= 6 {
+            break;
+        }
+    }
+
+    (parsed.answer.trim().to_owned(), verified)
 }
